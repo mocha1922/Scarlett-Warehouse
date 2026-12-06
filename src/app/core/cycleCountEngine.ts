@@ -10,7 +10,7 @@ export function formatIndoDateUpper(iso) {
   return p[2] + ' ' + (INDO_MONTHS_UPPER[p[1] - 1] || '') + ' ' + p[0];
 }
 
-export function getPrevCycleVariance(cycleCounts, targetTgl, currentSessionId, sku, currentCreatedAt) {
+export function getPrevCycleVariance(cycleCounts, targetTgl, currentSessionId, sku, currentCreatedAt, lok = '', barcode = '') {
   var wantSku = normSku(sku);
   if (!wantSku || !Array.isArray(cycleCounts)) return null;
   var ordered = filterActiveRecords(cycleCounts).sort(function (a, b) {
@@ -26,7 +26,8 @@ export function getPrevCycleVariance(cycleCounts, targetTgl, currentSessionId, s
     var items = filterActiveRecords(s.items);
     for (var j = 0; j < items.length; j++) {
       var it = items[j];
-      if (normSku(it.sku) !== wantSku) continue;
+      if (normSku(it.sku) !== wantSku || (it.lok || '') !== (lok || '') ||
+          (lok && (it.barcode || '') !== (barcode || ''))) continue;
       if (it.stokFisik !== null && it.stokFisik !== undefined && it.stokFisik !== '' && isFinite(Number(it.stokFisik))) {
         return Number(it.stokFisik) - Number(it.stokWms || 0);
       }
@@ -53,7 +54,7 @@ export function computeCycleSessionMetrics(session, cycleCounts) {
     var fisik = hasFisik ? Number(it.stokFisik) : null;
     var selisihTotal = hasFisik ? (fisik - wms) : null;
     var hasPrevOverride = it.selisihSebelumnya !== null && it.selisihSebelumnya !== undefined && it.selisihSebelumnya !== '' && isFinite(Number(it.selisihSebelumnya));
-    var selisihSebelumnya = hasPrevOverride ? Number(it.selisihSebelumnya) : getPrevCycleVariance(cycleCounts, session.tgl, session.id, it.sku, session.createdAt);
+    var selisihSebelumnya = hasPrevOverride ? Number(it.selisihSebelumnya) : getPrevCycleVariance(cycleCounts, session.tgl, session.id, it.sku, session.createdAt, it.lok, it.barcode);
     var selisihHariIni = hasFisik ? (selisihSebelumnya !== null ? (selisihTotal - selisihSebelumnya) : selisihTotal) : null;
     var isExactMatch = hasFisik && selisihTotal === 0;
 
@@ -194,11 +195,11 @@ export function buildCycleCountCSV(session, cycleCounts, whName) {
   var title = 'STOK AKHIR ' + String(whName || 'ONLINE WAREHOUSE').toUpperCase() + ' ' + formatIndoDateUpper(session.tgl);
   var lines = [
     [title, '', '', '', '', ''].map(csvCell).join(','),
-    ['SKU', 'NAMA PRODUK', 'STOK WMS', 'STOK FISIK', 'SELISIH HARI INI', 'SELISIH SEBELUMNYA'].map(csvCell).join(',')
+    ['LOKASI', 'BARCODE', 'SKU', 'NAMA PRODUK', 'STOK WMS', 'STOK FISIK', 'SELISIH HARI INI', 'SELISIH SEBELUMNYA'].map(csvCell).join(',')
   ];
   metrics.rows.forEach(function (r) {
     lines.push([
-      r.sku,
+      r.lok || '', r.barcode || '', r.sku,
       r.nama || '',
       r.stokWms,
       r.counted ? r.stokFisik : '',

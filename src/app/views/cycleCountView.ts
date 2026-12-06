@@ -1,3 +1,4 @@
+import { cycleLineKey, cycleLocationStock } from '../core/cycleLocationStock.ts';
 import {
   filterActiveRecords,
   formatLegacyOrWibTimestamp,
@@ -18,20 +19,17 @@ import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/wa
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { closeTextModal, confirmDialog, openCopyTSV, openTextModal, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
-import { addDaysISO, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, parseDate, parseQty, resolveProductCategory, todayISO, uid } from '../utils/format.ts';
+import { esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseQty, todayISO, uid } from '../utils/format.ts';
 import { byId, qsa, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 6B: CYCLE COUNT HARIAN & AKURASI ===
+let cycleLocation = '';
+let cycleLocationSession = '';
 let cycleRole = 'admin'; // 'admin' | 'petugas'
 let cycleAdminTab = 'pantau'; // 'pantau' | 'pilih' | 'akurasi'
 let cycleSelectedSessionId = '';
 let cyclePetugasFilter = 'all'; // 'all' | 'pending' | 'done' | 'mine'
 let cycleAdminSearch = '';
-let cyclePickerSearch = '';
-let cyclePickerCat = '';
-let cyclePickerFilter = 'all'; // 'all' | 'unscheduled'
-let cycleAssignPetugas = 'Semua Petugas';
-let cycleSelectedSkus = new Set();
 let cycleScanAutoInc = false;
 
 export function renderCycleCount(root, d, an) {
@@ -48,50 +46,19 @@ export function renderCycleCount(root, d, an) {
   var metrics = activeSession ? computeCycleSessionMetrics(activeSession, sessions) : null;
   var overview = an.cycleOverview || { trend: [], byPetugas: [], topDiffSkus: [] };
   var whMeta = getWhMeta(appState.W.cur);
-  var masterLookups = buildMasterLookups(activeMaster);
 
-  var skuLocHintMap = Object.create(null);
-  an.rows.forEach(function (r) {
-    if (r.qty === 0) return;
-    var s = normSku(r.sku);
-    if (!skuLocHintMap[s]) skuLocHintMap[s] = [];
-    skuLocHintMap[s].push(r.lok + ': ' + fmtNum(r.qty));
-  });
-
-  var catalogMap = Object.create(null);
-  activeMaster.forEach(function (m) {
-    var s = normSku(m.sku);
-    if (!s) return;
-    if (!catalogMap[s]) {
-      catalogMap[s] = {
-        sku: s,
-        barcode: normBarcode(m.barcode),
-        nama: String(m.nama || '').trim(),
-        kategori: inferProductCategory(m.nama, m.kategori),
-        stokWms: an.skuMap[s] ? Number(an.skuMap[s].qty || 0) : 0
-      };
-    }
-  });
-  Object.keys(an.skuMap).forEach(function (s) {
-    var item = an.skuMap[s];
-    if (!catalogMap[s]) {
-      catalogMap[s] = {
-        sku: s,
-        barcode: normBarcode(item.barcode),
-        nama: String(item.nama || '').trim(),
-        kategori: resolveProductCategory(s, item.barcode, item.nama, masterLookups),
-        stokWms: Number(item.qty || 0)
-      };
-    } else {
-      catalogMap[s].stokWms = Number(item.qty || 0);
-      if (!catalogMap[s].nama && item.nama) catalogMap[s].nama = item.nama;
-      if (!catalogMap[s].barcode && item.barcode) catalogMap[s].barcode = normBarcode(item.barcode);
-    }
-  });
-  var catalogList = Object.keys(catalogMap).map(function (k) { return catalogMap[k]; }).sort(function (a, b) {
-    return String(a.nama || a.sku).localeCompare(String(b.nama || b.sku));
-  });
-
+  const stock = cycleLocationStock(d);
+  const locations = [...new Set<string>([...(d.lokasi || []).map(normLoc), ...Array.from(stock.values(), r => r.lok),
+    ...filterActiveRecords(activeSession?.items).map(r => normLoc(r.lok))].filter(Boolean))].sort();
+  const scopedLocation = cycleLocationSession === activeSession?.id ? cycleLocation : '';
+  const locationOptions = locations.map(l => '<option value="' + esc(l) + '">').join('');
+  const locationForm = '<div class="card"><h2>Lokasi Cycle Count</h2><form id="cc-location-form" class="form-grid">' +
+    '<label class="field">Lokasi<input class="input" name="lok" required maxlength="128" list="cc-locations" value="' + esc(scopedLocation) + '" placeholder="Scan atau ketik lokasi"></label>' +
+    '<datalist id="cc-locations">' + locationOptions + '</datalist>' +
+    '<label class="field">Barcode varian temuan<input class="input" name="barcode" maxlength="128" placeholder="Kosongkan untuk mengambil semua barang di rak"></label>' +
+    '<label class="field">SKU untuk barcode baru<input class="input" name="sku" maxlength="128" placeholder="Isi jika barcode belum dikenal"></label>' +
+    (cycleRole === 'admin' ? '<label class="field">Tugaskan ke petugas<input class="input" name="petugas" placeholder="Semua Petugas"></label>' : '') +
+    '<button class="btn btn-primary" ' + (activeSession?.status === 'SELESAI' ? 'disabled' : '') + '>Tambah lokasi / varian</button></form></div>';
   function ensureSessionForDate(targetDate: string, opts?: any) {
     var dt = parseDate(targetDate) || todayISO();
     var dNow = curData();
@@ -135,7 +102,7 @@ export function renderCycleCount(root, d, an) {
 
   var html = pageHeaderHtml(
     'Cycle Count Harian & Akurasi',
-    'Admin menentukan produk target harian dan memantau akurasi stok, sementara petugas lapangan menghitung fisik via HP/scanner lalu unduh laporan CSV.',
+    'Admin menentukan lokasi target harian dan memantau akurasi stok, sementara petugas lapangan menghitung fisik via HP/scanner lalu unduh laporan CSV.',
     headerActions
   );
 
@@ -205,7 +172,7 @@ export function renderCycleCount(root, d, an) {
         ensureSessionForDate(today);
         cycleRole = 'admin';
         cycleAdminTab = 'pilih';
-        showToast('Sesi Cycle Count hari ini dibuat. Pilih produk target.', 'ok');
+        showToast('Sesi Cycle Count hari ini dibuat. Pilih lokasi target.', 'ok');
         renderApp();
       });
     }
@@ -216,7 +183,7 @@ export function renderCycleCount(root, d, an) {
     html += '<div class="toolbar" style="margin-bottom:16px">' +
       '<div class="seg-group" role="tablist">' +
       '<button type="button" class="seg-btn' + (cycleAdminTab === 'pantau' ? ' active' : '') + '" data-cc-atab="pantau">Pantau &amp; Laporan (' + metrics.countedItems + '/' + metrics.totalItems + ')</button>' +
-      '<button type="button" class="seg-btn' + (cycleAdminTab === 'pilih' ? ' active' : '') + '" data-cc-atab="pilih">Tentukan Produk (' + catalogList.length + ')</button>' +
+      '<button type="button" class="seg-btn' + (cycleAdminTab === 'pilih' ? ' active' : '') + '" data-cc-atab="pilih">Tentukan Lokasi (' + locations.length + ')</button>' +
       '<button type="button" class="seg-btn' + (cycleAdminTab === 'akurasi' ? ' active' : '') + '" data-cc-atab="akurasi">Tren Akurasi (' + overview.trend.length + ' hari)</button>' +
       '</div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
@@ -244,7 +211,7 @@ export function renderCycleCount(root, d, an) {
         '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
         '<label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer"><input id="cc-blind-chk" type="checkbox"' + (activeSession.blindCount ? ' checked' : '') + ' /> Mode Hitung Buta (Sembunyikan WMS ke Petugas)</label>' +
         '<button type="button" class="btn btn-sm" id="cc-sync-wms-btn">Refresh Stok WMS</button>' +
-        '<button type="button" class="btn btn-sm" id="cc-goto-pick-btn">+ Tambah Produk</button>' +
+        '<button type="button" class="btn btn-sm" id="cc-goto-pick-btn">+ Tambah Lokasi</button>' +
         '<button type="button" class="btn btn-sm" id="cc-apply-opname-btn">Terapkan Opname Selisih</button>' +
         '<button type="button" class="btn btn-sm ' + (activeSession.status === 'SELESAI' ? '' : 'btn-primary') + '" id="cc-toggle-status-btn">' + (activeSession.status === 'SELESAI' ? 'Buka Kembali Sesi' : 'Tutup / Selesaikan Sesi') + '</button>' +
         '<button type="button" class="btn btn-danger btn-sm" id="cc-delete-session-btn">Hapus Sesi</button>' +
@@ -253,7 +220,7 @@ export function renderCycleCount(root, d, an) {
       var aq = cycleAdminSearch.trim().toUpperCase();
       var filteredAdminRows = metrics.rows.filter(function (r) {
         if (!aq) return true;
-        return [r.sku, r.barcode, r.nama, r.assignedTo, r.countedBy, r.catatan].join(' ').toUpperCase().indexOf(aq) >= 0;
+        return [r.lok, r.sku, r.barcode, r.nama, r.assignedTo, r.countedBy, r.catatan].join(' ').toUpperCase().indexOf(aq) >= 0;
       });
 
       html += '<div class="muted" style="font-size:12.5px;margin-bottom:10px">' +
@@ -261,12 +228,12 @@ export function renderCycleCount(root, d, an) {
         '</div>';
 
       html += '<div class="table-wrap"><table><thead><tr>' +
-        '<th>SKU</th><th>Nama Produk</th><th>Waktu (WIB)</th><th>Petugas</th><th>Dibuat Oleh</th><th class="right">Stok WMS</th><th class="right">Stok Fisik</th><th class="right">Selisih Hari Ini</th><th class="right">Selisih Sebelumnya</th><th>Status</th><th class="right">Aksi</th>' +
+        '<th>Lokasi / Barcode</th><th>SKU</th><th>Nama Produk</th><th>Waktu (WIB)</th><th>Petugas</th><th>Dibuat Oleh</th><th class="right">Stok WMS</th><th class="right">Stok Fisik</th><th class="right">Selisih Hari Ini</th><th class="right">Selisih Sebelumnya</th><th>Status</th><th class="right">Aksi</th>' +
         '</tr></thead><tbody>';
 
       if (filteredAdminRows.length === 0) {
         html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">' +
-          (metrics.totalItems === 0 ? 'Belum ada produk di jadwal ini. Klik "+ Tambah Produk" untuk menentukan produk yang mau di-cycle count.' : 'Tidak ada baris yang cocok dengan pencarian.') +
+          (metrics.totalItems === 0 ? 'Belum ada produk di jadwal ini. Klik "+ Tambah Lokasi" untuk menentukan produk yang mau di-cycle count.' : 'Tidak ada baris yang cocok dengan pencarian.') +
           '</td></tr>';
       } else {
         filteredAdminRows.forEach(function (r) {
@@ -281,7 +248,7 @@ export function renderCycleCount(root, d, an) {
           var updTs = getRecordUpdatedTimestamp(r);
           var whoLabel = r.countedBy ? ('Hitung: ' + r.countedBy) : (r.assignedTo || 'Semua Petugas');
           html += '<tr class="' + (isNewSku ? 'cc-row-new' : '') + '">' +
-            '<td class="mono">' + esc(r.sku) + '</td>' +
+            '<td>' + esc(r.lok || 'Tanpa lokasi') + '<br>' + esc(r.barcode) + '</td><td class="mono">' + esc(r.sku) + '</td>' +
             '<td><div><strong>' + esc(r.nama || '-') + '</strong></div>' + (r.catatan ? '<div class="muted" style="font-size:11.5px">' + esc(r.catatan) + '</div>' : '') + '</td>' +
             '<td class="ts-cell">' + esc(countTs) + (updTs && updTs !== '-' && updTs !== countTs ? '<div class="muted" style="font-size:11px">Ubah: ' + esc(updTs) + '</div>' : '') + '</td>' +
             '<td>' + esc(whoLabel) + '</td>' +
@@ -300,67 +267,7 @@ export function renderCycleCount(root, d, an) {
       }
       html += '</tbody></table></div></div>';
     } else if (cycleAdminTab === 'pilih') {
-      var scheduledSet = new Set((activeSession.items || []).filter(function (it) { return !isRecordDeleted(it); }).map(function (it) { return normSku(it.sku); }));
-      var pickCats = Array.from(new Set(catalogList.map(function (c) { return c.kategori; }))).sort();
-      var pq = cyclePickerSearch.trim().toUpperCase();
-      var filteredCatalog = catalogList.filter(function (c) {
-        if (cyclePickerFilter === 'unscheduled' && scheduledSet.has(c.sku)) return false;
-        if (cyclePickerCat && c.kategori !== cyclePickerCat) return false;
-        if (!pq) return true;
-        return [c.sku, c.barcode, c.nama, c.kategori].join(' ').toUpperCase().indexOf(pq) >= 0;
-      });
-
-      html += '<div class="card"><div class="card-header"><h2 class="card-title">Pilih Produk Cycle Count (' + esc(activeSession.tgl) + ')</h2><span class="badge badge-info">' + scheduledSet.size + ' SKU sudah terjadwal</span></div>' +
-        '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px">' +
-        '<button type="button" class="btn btn-sm" data-cc-preset="topmover">Preset: Top Mover 30Hr</button>' +
-        '<button type="button" class="btn btn-sm" data-cc-preset="low">Preset: Stok Menipis (≤' + fmtNum(d.min) + ')</button>' +
-        '<button type="button" class="btn btn-sm" data-cc-preset="prevdiff">Preset: Selisih Sebelumnya</button>' +
-        '<button type="button" class="btn btn-sm" data-cc-preset="expire">Preset: Expire &lt; ' + fmtNum(d.expMonths || 7) + ' Bln</button>' +
-        '<button type="button" class="btn btn-sm" data-cc-preset="random10">Preset: Acak 10 SKU</button>' +
-        '<button type="button" class="btn btn-sm" data-cc-preset="all">Pilih Semua Aktif</button>' +
-        '<button type="button" class="btn btn-sm" id="cc-paste-skus-btn">Tempel Daftar SKU</button>' +
-        '</div>' +
-        '<div class="toolbar">' +
-        '<div class="search-wrap"><input id="cc-pick-search" type="search" class="input" placeholder="Cari SKU, barcode, nama produk…" value="' + esc(cyclePickerSearch) + '" /><span class="search-kbd">/</span></div>' +
-        '<select id="cc-pick-cat" class="input filter-select"><option value="">Semua Kategori</option>' +
-        pickCats.map(function (cat) { return '<option value="' + esc(cat) + '"' + (cyclePickerCat === cat ? ' selected' : '') + '>' + esc(cat) + '</option>'; }).join('') +
-        '</select>' +
-        '<div class="seg-group">' +
-        '<button type="button" class="seg-btn' + (cyclePickerFilter === 'all' ? ' active' : '') + '" data-cc-pfilt="all">Semua</button>' +
-        '<button type="button" class="seg-btn' + (cyclePickerFilter === 'unscheduled' ? ' active' : '') + '" data-cc-pfilt="unscheduled">Belum Terjadwal</button>' +
-        '</div>' +
-        '</div>' +
-        '<div class="form-grid" style="margin-bottom:14px">' +
-        '<div class="field"><label for="cc-assign-petugas">Tugaskan ke Petugas Lapangan</label><input id="cc-assign-petugas" type="text" class="input" value="' + esc(cycleAssignPetugas) + '" placeholder="Mis. Budi / Sari / Semua Petugas" /></div>' +
-        '<div class="field"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
-        '<button type="button" class="btn btn-sm" id="cc-pick-select-all">Centang Semua Terlihat</button>' +
-        '<button type="button" class="btn btn-sm" id="cc-pick-clear">Bersihkan Centang</button>' +
-        '<button type="button" class="btn btn-primary" id="cc-add-selected-btn">Tambahkan Terpilih (' + cycleSelectedSkus.size + ')</button>' +
-        '</div></div></div>';
-
-      html += '<div class="table-wrap" style="max-height:420px"><table><thead><tr>' +
-        '<th style="width:42px"><input type="checkbox" id="cc-pick-head-chk" aria-label="Pilih semua" /></th>' +
-        '<th>SKU</th><th>Barcode</th><th>Nama Produk</th><th>Kategori</th><th class="right">Stok WMS</th><th>Status Jadwal</th>' +
-        '</tr></thead><tbody>';
-
-      if (filteredCatalog.length === 0) {
-        html += '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">Tidak ada produk yang sesuai filter (pastikan Master Barang atau Stok sudah terisi).</td></tr>';
-      } else {
-        filteredCatalog.forEach(function (c) {
-          var isSched = scheduledSet.has(c.sku);
-          var isChk = cycleSelectedSkus.has(c.sku);
-          html += '<tr>' +
-            '<td><input type="checkbox" class="cc-pick-chk" data-sku="' + esc(c.sku) + '"' + (isChk ? ' checked' : '') + ' /></td>' +
-            '<td class="mono">' + esc(c.sku) + '</td>' +
-            '<td class="mono">' + esc(c.barcode || '-') + '</td>' +
-            '<td>' + esc(c.nama || '-') + '</td>' +
-            '<td>' + esc(c.kategori) + '</td>' +
-            '<td class="right num">' + fmtNum(c.stokWms) + '</td>' +
-            '<td>' + (isSched ? '<span class="badge badge-ok">Sudah di Jadwal</span>' : '<span class="badge badge-neutral">Belum</span>') + '</td>' +
-            '</tr>';
-        });
-      }
-      html += '</tbody></table></div></div>';
+      html += locationForm;
     } else {
       var trend = overview.trend.slice(-14);
       html += '<div class="card"><div class="card-header"><h2 class="card-title">Grafik Tren Akurasi Cycle Count</h2>' +
@@ -458,8 +365,11 @@ export function renderCycleCount(root, d, an) {
       (isClosed ? '<div class="inline-alert warn">Sesi tanggal ' + esc(activeSession.tgl) + ' sudah ditutup Admin. Minta Admin membuka kembali sesi jika masih ada perubahan hitungan.</div>' : '') +
       '</div>';
 
+    html += locationForm + '<label class="field">Tampilkan lokasi<select class="input" id="cc-field-location"><option value="">Semua lokasi</option>' +
+      locations.map(l => '<option value="' + esc(l) + '"' + (l === scopedLocation ? ' selected' : '') + '>' + esc(l) + '</option>').join('') + '</select></label>';
     var userUpper = String(appState.W.user || '').trim().toUpperCase();
     var fieldItems = metrics.rows.filter(function (r) {
+      if (scopedLocation && normLoc(r.lok) !== scopedLocation) return false;
       if (cyclePetugasFilter === 'pending' && r.counted) return false;
       if (cyclePetugasFilter === 'done' && !r.counted) return false;
       if (cyclePetugasFilter === 'mine') {
@@ -474,12 +384,12 @@ export function renderCycleCount(root, d, an) {
       html += '<div class="empty-state"><h3>' +
         (metrics.totalItems === 0 ? 'Belum Ada Produk yang Ditugaskan' : 'Semua Tugas di Filter Ini Sudah Selesai') +
         '</h3><p>' +
-        (metrics.totalItems === 0 ? 'Minta Admin menentukan produk target pada tab Admin → Tentukan Produk.' : 'Ganti filter ke "Semua" untuk melihat seluruh daftar produk hari ini.') +
+        (metrics.totalItems === 0 ? 'Minta Admin menentukan produk target pada tab Admin → Tentukan Lokasi.' : 'Ganti filter ke "Semua" untuk melihat seluruh daftar produk hari ini.') +
         '</p></div>';
     } else {
       html += '<div class="cc-field-grid">';
       fieldItems.forEach(function (r) {
-        var locHints = skuLocHintMap[normSku(r.sku)] || [];
+        var locHints = [r.lok || "Jadwal lama tanpa lokasi"];
         var cardCls = r.counted ? (r.selisihTotal === 0 || isBlind ? ' done' : ' diff') : '';
         var valStr = r.counted ? String(r.stokFisik) : '';
         html += '<div class="cc-count-card' + cardCls + '" id="cc-card-' + esc(r.id) + '" data-cc-card-sku="' + esc(r.sku) + '" data-cc-card-bc="' + esc(r.barcode || '') + '">' +
@@ -532,89 +442,56 @@ export function renderCycleCount(root, d, an) {
         });
       }
     };
-    if (window.__sgpCloud && window.__sgpCloud.api && window.__sgpCloud.api.downloadCycleCountCsv) {
-      var metricsNow = computeCycleSessionMetrics(sess, dNow.cycleCounts);
-      var enrichedLines = metricsNow.rows.map(function (ln) {
-        return {
-          sku: ln.sku,
-          nama: ln.nama,
-          sysQty: ln.stokWms,
-          stokWms: ln.stokWms,
-          physQty: ln.stokFisik,
-          stokFisik: ln.stokFisik,
-          prevDiff: ln.selisihSebelumnya,
-          selisihSebelumnya: ln.selisihSebelumnya
-        };
-      });
-      window.__sgpCloud.api.downloadCycleCountCsv(enrichedLines, sess.tgl, whMeta.nama, appState.appAuthToken || null)
-        .then(function (csvText) {
-          var cleanCsv = String(csvText || '').replace(/^\uFEFF/, '');
-          var ok = downloadCSVFile('cycle-count-' + sess.tgl + '.csv', cleanCsv);
-          if (ok) showToast('File CSV diunduh dari server: cycle-count-' + sess.tgl + '.csv', 'ok');
-          else fallbackLocal();
-        })
-        .catch(fallbackLocal);
-      return;
-    }
+
     fallbackLocal();
   }
 
-  function addSkusToSession(skuArray, assignPetugas) {
-    if (!skuArray || skuArray.length === 0) {
-      showToast('Tidak ada produk yang dipilih', 'warn');
-      return;
-    }
-    var dNow = curData();
-    var sIdx = (dNow.cycleCounts || []).findIndex(function (s) { return s.id === activeSession.id; });
-    if (sIdx < 0) return;
-    var sess = dNow.cycleCounts[sIdx];
-    sess.items = Array.isArray(sess.items) ? sess.items : [];
-    var existingSkus = new Set(sess.items.filter(function (it) { return !isRecordDeleted(it); }).map(function (it) { return normSku(it.sku); }));
-    var added = 0;
-    var activeM = filterActiveRecords(dNow.master);
-    var actorName = getCurrentActorName(appState.W.user);
-    skuArray.forEach(function (sku) {
-      var ns = normSku(sku);
-      if (!ns || existingSkus.has(ns)) return;
-      var catItem = catalogMap[ns];
-      var masterItem = catItem || findMasterBySku(activeM, ns);
-      var newItem = stampCreateMetadata({
-        id: uid(),
-        sku: ns,
-        barcode: masterItem ? normBarcode(masterItem.barcode) : '',
-        nama: masterItem ? String(masterItem.nama || '').trim() : '',
-        kategori: masterItem ? (masterItem.kategori || inferProductCategory(masterItem.nama)) : 'Lainnya',
-        assignedTo: assignPetugas || 'Semua Petugas',
-        stokWms: an.skuMap[ns] ? Number(an.skuMap[ns].qty || 0) : 0,
-        stokFisik: null,
-        selisihSebelumnya: null,
-        status: 'MENUNGGU',
-        countedBy: '',
-        countedAt: '',
-        catatan: ''
-      }, { actor: actorName });
-      sess.items.push(newItem);
-      existingSkus.add(ns);
-      added += 1;
-    });
-    if (added > 0) {
-      stampUpdateMetadata(sess, sess, { actor: actorName });
-      recordAuditEvent(dNow, {
-        module: 'CYCLE_COUNT',
-        action: 'UPDATE_SCHEDULE',
-        entityId: sess.id,
-        entityLabel: 'Jadwal ' + sess.tgl,
-        summary: 'Menambahkan ' + added + ' SKU ke jadwal Cycle Count ' + sess.tgl,
-        before: null,
-        after: { tgl: sess.tgl, added: added, assignPetugas: assignPetugas || 'Semua Petugas' }
-      });
-    }
-    writeWarehouseData(appState.W.cur, dNow);
-    cycleSelectedSkus.clear();
-    if (added > 0) showToast(added + ' SKU ditambahkan ke jadwal Cycle Count ' + sess.tgl, 'ok');
-    else showToast('Semua SKU tersebut sudah ada di jadwal sesi ini', 'warn');
+  const locationFilter = byId('cc-field-location');
+  if (locationFilter) locationFilter.onchange = () => {
+    cycleLocationSession = activeSession.id;
+    cycleLocation = locationFilter.value;
     renderApp();
-  }
+  };
+  const locationEditor = byId('cc-location-form');
+  if (locationEditor) locationEditor.onsubmit = event => {
+    event.preventDefault();
+    const data = curData();
+    const session = filterActiveRecords(data.cycleCounts).find(row => row.id === activeSession.id);
+    if (!session || session.status === 'SELESAI') return;
+    const fields = locationEditor.elements;
+    const lok = normLoc(fields.lok.value);
+    if (!lok) return;
+    const live = cycleLocationStock(data);
+    const barcode = normBarcode(fields.barcode.value);
+    let lines = [...live.values()].filter(line => line.lok === lok && line.qty !== 0);
+    if (barcode) {
+      const product = findMasterByBarcode(filterActiveRecords(data.master), barcode) ||
+        [...live.values()].find(line => line.barcode === barcode);
+      const sku = normSku(product?.sku || fields.sku.value);
+      if (!sku) { showToast('Barcode baru. Isi SKU varian yang ditemukan.', 'warn'); return; }
+      const line = { lok, sku, barcode, nama: product?.nama || sku };
+      lines = [live.get(cycleLineKey(line)) || {...line, qty: 0}];
+    }
+    if (!lines.length) { showToast('Rak belum punya stok sistem. Tambahkan barcode barang yang ditemukan.', 'warn'); fields.barcode.focus(); return; }
+    session.items ||= [];
+    const existing = new Set(filterActiveRecords(session.items).map(cycleLineKey));
+    const added = lines.filter(line => !existing.has(cycleLineKey(line)));
+    const actor = getCurrentActorName(appState.W.user);
+    for (const line of added) {
+      session.items.push(stampCreateMetadata({id:uid(), lok, sku:line.sku, barcode:line.barcode, nama:line.nama,
+        assignedTo:fields.petugas?.value.trim() || 'Semua Petugas', stokWms:line.qty, stokFisik:null,
+        selisihSebelumnya:null, status:'MENUNGGU', countedBy:'', countedAt:'', catatan:''}, {actor}));
+    }
+    if (added.length) {
+      stampUpdateMetadata(session, session, {actor});
+      recordAuditEvent(data,{module:'CYCLE_COUNT',action:'UPDATE_SCHEDULE',entityId:session.id,
+        entityLabel:lok,summary:'Tambah '+added.length+' baris hitung di '+lok,actor});
+      writeWarehouseData(appState.W.cur,data);
+    }
+    cycleLocation = lok; cycleLocationSession = session.id;
+    showToast(added.length ? added.length+' baris ditambahkan di '+lok : 'Lokasi dan varian ini sudah ada di sesi','info');
+    renderApp();
+  };
 
   if (cycleRole === 'admin') {
     root.querySelectorAll('[data-cc-atab]').forEach(function (b) {
@@ -640,10 +517,10 @@ export function renderCycleCount(root, d, an) {
     byId('cc-copy-tsv-btn').addEventListener('click', function () {
       openCopyTSV(
         'Salin Laporan Cycle Count (' + activeSession.tgl + ')',
-        ['SKU', 'NAMA PRODUK', 'STOK WMS', 'STOK FISIK', 'SELISIH HARI INI', 'SELISIH SEBELUMNYA'],
+        ['LOKASI','BARCODE','SKU', 'NAMA PRODUK', 'STOK WMS', 'STOK FISIK', 'SELISIH HARI INI', 'SELISIH SEBELUMNYA'],
         metrics.rows.map(function (r) {
           return [
-            r.sku,
+            r.lok || '', r.barcode || '', r.sku,
             r.nama || '',
             r.stokWms,
             r.counted ? r.stokFisik : '',
@@ -687,13 +564,14 @@ export function renderCycleCount(root, d, an) {
       byId('cc-sync-wms-btn').addEventListener('click', function () {
         var dNow = curData();
         var anNow = computeWarehouseAnalysis(dNow);
+        const locationBalances = cycleLocationStock(dNow);
         var idx = dNow.cycleCounts.findIndex(function (s) { return s.id === activeSession.id; });
         if (idx < 0) return;
         var updated = 0;
         dNow.cycleCounts[idx].items.forEach(function (it) {
           if (isRecordDeleted(it)) return;
           var ns = normSku(it.sku);
-          var liveQty = anNow.skuMap[ns] ? Number(anNow.skuMap[ns].qty || 0) : 0;
+          var liveQty = it.lok ? (locationBalances.get(cycleLineKey(it))?.qty || 0) : (anNow.skuMap[ns]?.qty || 0);
           if (it.stokWms !== liveQty) {
             it.stokWms = liveQty;
             stampUpdateMetadata(it, it);
@@ -758,16 +636,17 @@ export function renderCycleCount(root, d, an) {
           function () {
             var dNow = curData();
             var anNow = computeWarehouseAnalysis(dNow);
+        const locationBalances = cycleLocationStock(dNow);
             var countAdj = 0;
             var actorName = getCurrentActorName(appState.W.user);
             diffItems.forEach(function (it) {
               var ns = normSku(it.sku);
-              var liveQty = anNow.skuMap[ns] ? Number(anNow.skuMap[ns].qty || 0) : 0;
+              var liveQty = it.lok ? (locationBalances.get(cycleLineKey(it))?.qty || 0) : (anNow.skuMap[ns]?.qty || 0);
               var adj = Number(it.stokFisik) - liveQty;
               if (adj === 0) return;
               var firstLocRow = anNow.rows.find(function (r) { return normSku(r.sku) === ns && r.qty !== 0; }) ||
                 anNow.rows.find(function (r) { return normSku(r.sku) === ns; });
-              var lokTarget = firstLocRow ? firstLocRow.lok : defaultLoc;
+              var lokTarget = it.lok || (firstLocRow ? firstLocRow.lok : defaultLoc);
               if (adj > 0) {
                 var inRow = stampCreateMetadata({
                   id: uid(), tgl: activeSession.tgl, barcode: it.barcode || '', sku: ns, nama: it.nama || '',
@@ -956,148 +835,6 @@ export function renderCycleCount(root, d, an) {
           });
         });
       });
-    } else if (cycleAdminTab === 'pilih') {
-      byId('cc-pick-search').addEventListener('input', function (e) {
-        cyclePickerSearch = targetEl(e).value;
-        renderApp();
-        var el = byId('cc-pick-search');
-        if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
-      });
-
-      byId('cc-pick-cat').addEventListener('change', function (e) {
-        cyclePickerCat = targetEl(e).value;
-        renderApp();
-      });
-
-      byId('cc-assign-petugas').addEventListener('input', function (e) {
-        cycleAssignPetugas = targetEl(e).value;
-      });
-
-      root.querySelectorAll('[data-cc-pfilt]').forEach(function (b) {
-        b.addEventListener('click', function () {
-          cyclePickerFilter = b.getAttribute('data-cc-pfilt');
-          renderApp();
-        });
-      });
-
-      root.querySelectorAll('.cc-pick-chk').forEach(function (chk) {
-        chk.addEventListener('change', function () {
-          var s = chk.getAttribute('data-sku');
-          if (chk.checked) cycleSelectedSkus.add(s);
-          else cycleSelectedSkus.delete(s);
-          var addBtn = byId('cc-add-selected-btn');
-          if (addBtn) addBtn.textContent = 'Tambahkan Terpilih (' + cycleSelectedSkus.size + ')';
-        });
-      });
-
-      var headChk = byId('cc-pick-head-chk');
-      if (headChk) {
-        headChk.addEventListener('change', function () {
-          var items = root.querySelectorAll('.cc-pick-chk');
-          items.forEach(function (chk) {
-            chk.checked = headChk.checked;
-            var s = chk.getAttribute('data-sku');
-            if (headChk.checked) cycleSelectedSkus.add(s);
-            else cycleSelectedSkus.delete(s);
-          });
-          var addBtn = byId('cc-add-selected-btn');
-          if (addBtn) addBtn.textContent = 'Tambahkan Terpilih (' + cycleSelectedSkus.size + ')';
-        });
-      }
-
-      byId('cc-pick-select-all').addEventListener('click', function () {
-        root.querySelectorAll('.cc-pick-chk').forEach(function (chk) {
-          chk.checked = true;
-          cycleSelectedSkus.add(chk.getAttribute('data-sku'));
-        });
-        var addBtn = byId('cc-add-selected-btn');
-        if (addBtn) addBtn.textContent = 'Tambahkan Terpilih (' + cycleSelectedSkus.size + ')';
-      });
-
-      byId('cc-pick-clear').addEventListener('click', function () {
-        cycleSelectedSkus.clear();
-        root.querySelectorAll('.cc-pick-chk').forEach(function (chk) { chk.checked = false; });
-        var addBtn = byId('cc-add-selected-btn');
-        if (addBtn) addBtn.textContent = 'Tambahkan Terpilih (0)';
-      });
-
-      byId('cc-add-selected-btn').addEventListener('click', function () {
-        var petugas = byId('cc-assign-petugas').value.trim() || 'Semua Petugas';
-        cycleAssignPetugas = petugas;
-        addSkusToSession(Array.from(cycleSelectedSkus), petugas);
-      });
-
-      byId('cc-paste-skus-btn').addEventListener('click', function () {
-        openTextModal({
-          title: 'Tempel Daftar SKU / Barcode untuk Cycle Count',
-          desc: 'Tempel daftar SKU atau Barcode (satu per baris atau dipisah koma/spasi) untuk langsung dimasukkan ke jadwal ' + activeSession.tgl + '.',
-          text: '',
-          actionLabel: 'Tambahkan ke Jadwal',
-          readonly: false,
-          onAction: function () {
-            var raw = byId('text-modal-area').value;
-            var tokens = raw.split(/[\r\n,;\t\s]+/).map(function (t) { return t.trim(); }).filter(Boolean);
-            var picked = [];
-            tokens.forEach(function (tok) {
-              var mf = findMasterByBarcode(activeMaster, tok) || findMasterBySku(activeMaster, tok);
-              if (mf) picked.push(normSku(mf.sku));
-              else if (catalogMap[normSku(tok)]) picked.push(normSku(tok));
-            });
-            closeTextModal();
-            var petugas = (byId('cc-assign-petugas') && byId('cc-assign-petugas').value.trim()) || cycleAssignPetugas || 'Semua Petugas';
-            addSkusToSession(picked, petugas);
-          }
-        });
-      });
-
-      root.querySelectorAll('[data-cc-preset]').forEach(function (b) {
-        b.addEventListener('click', function () {
-          var preset = b.getAttribute('data-cc-preset');
-          var petugas = byId('cc-assign-petugas').value.trim() || 'Semua Petugas';
-          cycleAssignPetugas = petugas;
-          var picked = [];
-
-          if (preset === 'low') {
-            an.lowList.forEach(function (r) { picked.push(normSku(r.sku)); });
-          } else if (preset === 'expire') {
-            an.expAlerts.forEach(function (eb) { if (eb.sku) picked.push(normSku(eb.sku)); });
-          } else if (preset === 'all') {
-            catalogList.forEach(function (c) { picked.push(c.sku); });
-          } else if (preset === 'prevdiff') {
-            var prevSess = sessions.find(function (s) { return s.id !== activeSession.id && s.tgl < activeSession.tgl; });
-            if (prevSess) {
-              var pm = computeCycleSessionMetrics(prevSess, sessions);
-              pm.rows.forEach(function (r) {
-                if (r.counted && r.selisihTotal !== 0) picked.push(normSku(r.sku));
-              });
-            }
-          } else if (preset === 'topmover') {
-            var start30 = addDaysISO(todayISO(), -29);
-            var cut = d.cutoff || '';
-            var outMap = Object.create(null);
-            filterActiveRecords(d.keluar).forEach(function (r) {
-              if (!r.tgl || r.tgl < start30 || (cut && r.tgl < cut)) return;
-              var s = normSku(r.sku);
-              if (s) outMap[s] = (outMap[s] || 0) + Number(r.qty || 0);
-            });
-            picked = Object.keys(outMap).sort(function (a, b) { return outMap[b] - outMap[a]; }).slice(0, 15);
-          } else if (preset === 'random10') {
-            var pool = catalogList.filter(function (c) { return !scheduledSet.has(c.sku); }).map(function (c) { return c.sku; });
-            for (var i = pool.length - 1; i > 0; i--) {
-              var j = Math.floor(Math.random() * (i + 1));
-              var tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
-            }
-            picked = pool.slice(0, 10);
-          }
-
-          picked = Array.from(new Set(picked));
-          if (picked.length === 0) {
-            showToast('Tidak ada produk yang cocok untuk preset ini', 'warn');
-            return;
-          }
-          addSkusToSession(picked, petugas);
-        });
-      });
     } else {
       root.querySelectorAll('[data-cc-open-sess]').forEach(function (b) {
         b.addEventListener('click', function () {
@@ -1230,9 +967,10 @@ export function renderCycleCount(root, d, an) {
       var mf = findMasterByBarcode(activeMaster, bc) || findMasterBySku(activeMaster, bc);
       var skuTarget = mf ? normSku(mf.sku) : normSku(bc);
       var cards = qsa<HTMLElement>(root, '[data-cc-card-sku]');
-      var targetCard = cards.find(function (el) {
-        return normBarcode(el.getAttribute('data-cc-card-bc')) === bc || normSku(el.getAttribute('data-cc-card-sku')) === skuTarget;
-      });
+      const exact = cards.filter(el => normBarcode(el.getAttribute('data-cc-card-bc')) === bc);
+      const matches = exact.length ? exact : cards.filter(el => normSku(el.getAttribute('data-cc-card-sku')) === skuTarget);
+      if (matches.length > 1) { showToast('Pilih lokasi atau kartu varian yang sesuai sebelum menghitung.', 'warn'); return; }
+      var targetCard = matches[0];
       if (!targetCard) {
         playBeep(false);
         showToast('Produk tidak ada di jadwal Cycle Count yang tampil saat ini', 'warn');

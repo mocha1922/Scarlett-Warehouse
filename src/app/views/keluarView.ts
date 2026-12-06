@@ -7,7 +7,7 @@ import { buildKeluarWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from '
 import { exportFilteredOutboundExcel } from '../services/xlsxService.ts';
 import { SOUND_KEY, appState, renderApp, safeSet } from '../state/store.ts';
 import { openBulkTxModal } from '../ui/bulkTxModal.ts';
-import { confirmDialog, iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { classifyExpiry, esc, fmtNum, getPeriodFileSlug, getPeriodLabel, matchesDatePeriod, normBarcode, normLoc, normSku, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
@@ -219,7 +219,7 @@ export function renderKeluar(root, d, an) {
     });
 
     function buildEffectiveStockMap(data, stockMap) {
-      var currentEdit = editItem && (data.keluar || []).find(function (row) { return row.id === editItem.id; });
+      var currentEdit = editItem && (data.keluar || []).find(function (row) { return row.id === editItem.id && !isRecordDeleted(row); });
       if (!currentEdit || !currentEdit.tgl || (data.cutoff && currentEdit.tgl < data.cutoff) ||
           (data.mode === 'all' && currentEdit.n !== 1)) return stockMap;
       var copy = Object.assign(Object.create(null), stockMap);
@@ -698,6 +698,8 @@ export function renderKeluar(root, d, an) {
             renderApp();
             return;
           }
+          showToast('Baris barang keluar sudah tidak tersedia', 'warn');
+          return;
         }
 
         var newOutId = uid();
@@ -741,15 +743,10 @@ export function renderKeluar(root, d, an) {
 
       if (!check.ok) {
         playBeep(false);
-        confirmDialog(
-          'Konfirmasi Simpan Barang Keluar',
-          '<p style="margin:0">Validasi stok menunjukkan: <strong>' + esc(check.text) + '</strong>.<br/>Tetap simpan data barang keluar ini?</p>',
-          commitOut,
-          true
-        );
-      } else {
-        commitOut();
+        showToast(check.text, 'err');
+        return;
       }
+      commitOut();
     });
 
     root.querySelectorAll('[data-keluar-done]').forEach(function (b) {

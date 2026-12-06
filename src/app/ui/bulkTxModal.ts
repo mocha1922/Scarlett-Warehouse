@@ -433,6 +433,16 @@ export function openBulkTxModal(mode) {
   if (defExpEl) defExpEl.addEventListener('change', recomputeBulkPreview);
 
   appState.bulkTxSubmitCb = function () {
+    if (!isMasuk) {
+      const preview = JSON.stringify(parsedValidRows);
+      d = curData();
+      an = computeWarehouseAnalysis(d);
+      recomputeBulkPreview();
+      if (preview !== JSON.stringify(parsedValidRows)) {
+        showToast('Stok atau data barang berubah. Periksa kembali baris yang valid.', 'warn');
+        return;
+      }
+    }
     if (!parsedValidRows.length) {
       showToast('Belum ada baris valid untuk disimpan', 'warn');
       return;

@@ -120,7 +120,7 @@ export function validateKeluarItem(row: any, d: any, stockMap: any, isDraftPrevi
   if (!tgl) {
     return { cls: 'warn', text: '⚠️ TANGGAL WAJIB DIISI / INVALID', ok: false };
   }
-  if (d.cutoff && tgl < d.cutoff) {
+  if (!isDraftPreview && d.cutoff && tgl < d.cutoff) {
     return { cls: 'neutral', text: '🕘 HISTORICAL — DI LUAR PERIODE AKTIF', ok: true, historical: true };
   }
   var sku = normSku(row.sku);
@@ -141,6 +141,11 @@ export function validateKeluarItem(row: any, d: any, stockMap: any, isDraftPrevi
   }
   var k = stockKey(loc, sku, row.barcode);
   var curQty = stockMap[k] ? Number(stockMap[k].qty || 0) : 0;
+  if (isDraftPreview && !(curQty >= qty)) {
+    return { cls: 'err', text: curQty > 0
+      ? 'Stok ' + sku + ' di ' + loc + ' hanya ' + fmtNum(curQty) + ' pcs. Qty keluar ' + fmtNum(qty) + ' pcs.'
+      : 'Stok ' + sku + ' di ' + loc + ' kosong. Pilih lokasi lain.', ok: false };
+  }
   var sisa = isDraftPreview ? (curQty - qty) : curQty;
   if (sisa < 0) {
     return { cls: 'err', text: '❌ STOK MINUS ' + fmtNum(Math.abs(sisa)) + ' PCS', ok: false };

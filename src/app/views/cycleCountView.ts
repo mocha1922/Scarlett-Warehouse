@@ -25,6 +25,7 @@ import { esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseQty, todayI
 import { byId, qsa, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 6B: CYCLE COUNT HARIAN & AKURASI ===
+let startingCount = false;
 let cycleLocation = '';
 let cycleLocationSession = '';
 let cycleRole = 'admin'; // 'admin' | 'petugas'
@@ -168,17 +169,40 @@ export function renderCycleCount(root, d, an) {
     start.onclick = async () => {
       const sync = appState.sharedSyncState;
       const wh = appState.W.cur;
-      if (sync.inFlight || sync.pending || sync.dirty || navigator.onLine === false) {
-        showToast('Tunggu sinkronisasi selesai dan pastikan koneksi aktif.', 'warn');
+      if (startingCount) return;
+      if (navigator.onLine === false) {
+        showToast('Perangkat offline. Sambungkan internet untuk menarik stok terbaru.', 'warn');
         return;
       }
+      startingCount = true;
       start.disabled = true;
+      start.textContent = 'Menyinkronkan stok…';
       try {
+        const deadline = Date.now() + 15000;
+        while (sync.inFlight && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        if (sync.inFlight) {
+          showToast('Sinkronisasi masih berjalan. Coba lagi setelah selesai.', 'warn');
+          return;
+        }
+        if (appState.W.cur !== wh || getEffectiveRole() !== 'stockkeeper') return;
+        if (sync.pending || sync.dirty) {
+          if (sync.pushTimer) clearTimeout(sync.pushTimer);
+          if (sync.retryTimer) clearTimeout(sync.retryTimer);
+          sync.pushTimer = null;
+          sync.retryTimer = null;
+          await pushSharedWarehouseState();
+          if (sync.pending || sync.dirty) {
+            showToast(sync.lastError || 'Perubahan sebelumnya belum berhasil dikirim. Coba lagi.', 'warn');
+            return;
+          }
+        }
         sync.lastError = '';
         await pullSharedWarehouseState('manual');
         if (appState.W.cur !== wh || getEffectiveRole() !== 'stockkeeper') return;
         if (sync.lastError || sync.pending || !sync.initialCloudLoaded || navigator.onLine === false) {
-          showToast('Stok terbaru belum berhasil dimuat. Coba lagi.', 'warn');
+          showToast(sync.lastError || 'Stok terbaru belum berhasil dimuat. Coba lagi.', 'warn');
           return;
         }
         ensureSessionForDate(todayISO(), { newCount: true });
@@ -186,6 +210,8 @@ export function renderCycleCount(root, d, an) {
         if (sync.pending) showToast("Sesi baru masih menunggu sinkronisasi.", "warn");
         renderApp();
       } finally {
+        startingCount = false;
+        start.textContent = 'Mulai hitungan baru';
         start.disabled = false;
       }
     };

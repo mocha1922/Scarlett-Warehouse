@@ -1899,7 +1899,13 @@ export async function pushWarehouseSnapshotDiffToFirestore(
 }
 
 // === REALTIME LISTENER ===
+let subscriptionKey = '';
+let notifyTimer: ReturnType<typeof setTimeout> | null = null;
+
 export function stopFirestoreRealtime(): void {
+  subscriptionKey = '';
+  if (notifyTimer) clearTimeout(notifyTimer);
+  notifyTimer = null;
   activeSnapshotUnsubs.forEach((unsub) => {
     try {
       unsub();
@@ -1914,13 +1920,15 @@ export function subscribeFirestoreRealtime(
   warehouseIds: string[],
   onRemoteUpdate: () => void
 ): void {
-  stopFirestoreRealtime();
   const user = auth.currentUser;
+  const key = JSON.stringify([user?.uid, [...warehouseIds].sort()]);
+  if (user && key === subscriptionKey) return;
+  stopFirestoreRealtime();
   if (!user) return;
+  subscriptionKey = key;
   const emailLower = normalizeEmail(user.email);
   const bootstrapped = isBootstrappedSuperAdminEmail(emailLower);
 
-  let notifyTimer: ReturnType<typeof setTimeout> | null = null;
   let initialFiredCount = 0;
 
   const attachCol = (colRef: CollectionReference<DocumentData>, pathLabel: string) => {

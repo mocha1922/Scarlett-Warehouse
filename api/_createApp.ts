@@ -2788,6 +2788,28 @@ export function createApp(options?: CreateAppOptions) {
     })
   );
 
+  // A short-lived, read-only channel exposes only the shared revision.
+  // Keep authenticated warehouse responses out of the shared CDN cache.
+  function revisionChannel(secret: Buffer, day: number) {
+    return crypto.createHmac('sha256', secret).update('warehouse-revision/' + day).digest('hex');
+  }
+  app.get('/api/warehouse/revision/:channel', asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const day = Math.floor(Date.now() / 86400000);
+    const secret = await getSessionSecretAsync();
+    if (![day, day - 1].some(d => req.params.channel === revisionChannel(secret, d))) {
+      res.sendStatus(404);
+      return;
+    }
+    const meta = await readSharedWarehouseMeta();
+    if (!meta || !hasPostgresConfig()) {
+      res.sendStatus(503);
+      return;
+    }
+    res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=10');
+    res.json({ revision: meta.revision });
+  }));
+
   app.get(
     '/api/warehouse/state',
     asyncHandler(async (req: Request, res: Response) => {
@@ -2798,6 +2820,10 @@ export function createApp(options?: CreateAppOptions) {
       if (!authState.satisfied) {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
         return;
+      }
+
+      if (hasPostgresConfig()) {
+        res.setHeader('X-Warehouse-Channel', revisionChannel(secret, Math.floor(Date.now() / 86400000)));
       }
 
       const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);

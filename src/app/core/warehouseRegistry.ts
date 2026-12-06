@@ -1,3 +1,4 @@
+import { hasRevisionChannel, checkWarehouseRevision, setRevisionChannel } from '../../warehouseRevision.ts';
 import { FIELDS, REG_KEY, SYNC_BASE_KEY, SYNC_META_KEY, appState, renderApp, safeDel, safeGet, safeGetRaw, safeSet } from '../state/store.ts';
 import { syncAppAuthStatus } from '../ui/authGate.ts';
 import { showToast } from '../ui/feedback.ts';
@@ -483,6 +484,15 @@ export function scheduleSharedSyncRetry() {
   }, delay);
 }
 
+let realtimePending = false;
+function drainRealtimeUpdate() {
+  const state = appState.sharedSyncState;
+  if (!realtimePending || document.hidden || !appState.appAuthStatusCache.authenticated ||
+      state.inFlight || state.dirty || state.pending || state.pushTimer) return;
+  realtimePending = false;
+  void pullSharedWarehouseState('realtime');
+}
+
 function refreshRealtimeSubscription() {
   var cloud = window.__sgpCloud;
   if (!cloud || !cloud.warehouse || !cloud.warehouse.subscribeRealtime) return;
@@ -492,9 +502,8 @@ function refreshRealtimeSubscription() {
   });
   cloud.warehouse.subscribeRealtime(ids, function () {
     if (!appState.appAuthStatusCache.authenticated) return;
-    if (!appState.sharedSyncState.pending && !appState.sharedSyncState.inFlight) {
-      void pullSharedWarehouseState('realtime');
-    }
+    realtimePending = true;
+    drainRealtimeUpdate();
   });
 }
 
@@ -785,6 +794,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
     }
   } finally {
     appState.sharedSyncState.inFlight = false;
+    drainRealtimeUpdate();
     if (appState.sharedSyncState.dirty && appState.appAuthStatusCache.authenticated && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       if (!appState.sharedSyncState.retryTimer) {
         scheduleSharedSyncPush();
@@ -834,11 +844,18 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
         ? { warehouseId: activeWid }
         : undefined;
     var res = await window.__sgpCloud.warehouse.getState(sinceParam, appState.appAuthToken || null, getStateOpts);
+    // A user may save while a background read is in flight. Let the
+    // pending write reconcile against the server before applying remote data.
+    if (!isInitialBootPull && (appState.sharedSyncState.dirty || appState.sharedSyncState.pending)) return;
     if (res && res.storageMode) {
       appState.sharedSyncState.storageMode = res.storageMode;
     }
     appState.sharedSyncState.initialCloudLoaded = true;
     if (!res) return;
+    if (isInitialBootPull) {
+      refreshRealtimeSubscription();
+      scheduleNextPoll();
+    }
     if (res.changed === false) {
       appState.sharedSyncState.revision = Number(res.revision || appState.sharedSyncState.revision || 0);
       adaptivePollDelayMs = Math.min(POLL_MAX_MS, adaptivePollDelayMs + POLL_STEP_MS);
@@ -956,6 +973,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     }
   } finally {
     appState.sharedSyncState.inFlight = false;
+    drainRealtimeUpdate();
     if (appState.sharedSyncState.dirty && !appState.sharedSyncState.retryTimer) {
       scheduleSharedSyncPush();
     }
@@ -1048,14 +1066,16 @@ function scheduleNextPoll() {
         if (!appState.sharedSyncState.inFlight && !appState.sharedSyncState.pushTimer && !appState.sharedSyncState.retryTimer) {
           await pushSharedWarehouseState();
         }
-      } else if (appState.sharedSyncState.storageMode !== 'firestore') {
-        await pullSharedWarehouseState(false);
+      } else if (appState.sharedSyncState.storageMode !== 'firestore' && !appState.sharedSyncState.inFlight && navigator.onLine !== false) {
+        if (await checkWarehouseRevision(Number(appState.sharedSyncState.revision || 0))) {
+          await pullSharedWarehouseState(hasRevisionChannel() ? 'revision' : false);
+        }
       }
     }
     if (appState.appAuthStatusCache.authenticated) {
       scheduleNextPoll();
     }
-  }, adaptivePollDelayMs) as unknown as ReturnType<typeof setInterval>;
+  }, hasRevisionChannel() ? 10000 : adaptivePollDelayMs) as unknown as ReturnType<typeof setInterval>;
 }
 
 export function startSharedSyncLoop() {
@@ -1071,6 +1091,8 @@ export function startSharedSyncLoop() {
 }
 
 export function stopSharedSyncLoop(resetState?: boolean) {
+  realtimePending = false;
+  setRevisionChannel(null);
   if (window.__sgpCloud && window.__sgpCloud.warehouse && window.__sgpCloud.warehouse.stopRealtime) {
     window.__sgpCloud.warehouse.stopRealtime();
   }

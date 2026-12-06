@@ -1,3 +1,4 @@
+import { setRevisionChannel } from './warehouseRevision.ts';
 import { syncServerClockOffset } from './app/core/auditTimestamp.ts';
 import type { WarehouseSnapshotDelta } from './app/core/warehouseDelta.ts';
 import { auth } from './firebase.ts';
@@ -398,6 +399,9 @@ async function requestJson<T>(url: string, init?: RequestInit, opts?: RequestJso
       headers: reqHeaders,
     });
 
+    if (url.startsWith('/api/warehouse/state?') && (res.ok || res.status === 304)) {
+      setRevisionChannel(res.headers.get('X-Warehouse-Channel'));
+    }
     const serverTimeHeader = res.headers.get('X-Server-Time');
     if (serverTimeHeader) {
       syncServerClockOffset(Number(serverTimeHeader));

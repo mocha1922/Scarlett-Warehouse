@@ -61,6 +61,7 @@ export function renderMasuk(root, d) {
     '</div></div>' +
     '<form id="form-masuk" class="form-grid">' +
     '<div class="field"><label for="in-sk-name">PIC Stockkeeper</label><input id="in-sk-name" type="text" class="input" value="' + esc(defaultSk) + '" placeholder="Mis. Budi / Rina" required /></div>' +
+    '<div class="field"><label for="in-doc">No. Dokumen</label><input id="in-doc" class="input" maxlength="128" required value="' + esc(editItem ? editItem.noDoc || editItem.po_delivery_number || '' : '') + '" /></div>' +
     '<div class="field"><label for="in-tgl">Tanggal</label><input id="in-tgl" class="input" type="date" required value="' + esc(editItem ? editItem.tgl : todayISO()) + '" /></div>' +
     '<div class="field"><label for="in-wib-time">' + (editItem ? 'Waktu Input Awal (WIB)' : 'Waktu Input Otomatis (WIB)') + '</label>' +
     '<input id="in-wib-time" type="text" class="input mono ts-live-input" readonly' +
@@ -92,7 +93,7 @@ export function renderMasuk(root, d) {
     if (appState.masukStatus === 'pending' && done) return false;
     if (appState.masukStatus === 'done' && !done) return false;
     if (!q) return true;
-    return [r.tgl, r.ket, r.by, getRecordCreator(r), getRecordTxTimestamp(r), getRecordUpdatedTimestamp(r), r.barcode, r.sku, r.nama, r.lok, r.exp, r.ancanthoBy, r.ancanthoAt, r.ancanthoKet].join(' ').toUpperCase().indexOf(q) >= 0;
+    return [r.noDoc, r.po_delivery_number, r.tgl, r.ket, r.by, getRecordCreator(r), getRecordTxTimestamp(r), getRecordUpdatedTimestamp(r), r.barcode, r.sku, r.nama, r.lok, r.exp, r.ancanthoBy, r.ancanthoAt, r.ancanthoKet].join(' ').toUpperCase().indexOf(q) >= 0;
   });
   var shownSk = rowsSk.slice(0, 100);
   var masukPeriodLabel = getPeriodLabel(appState.masukPeriod, appState.masukFrom, appState.masukTo);
@@ -138,7 +139,7 @@ export function renderMasuk(root, d) {
       var creator = getRecordCreator(r);
       var updatedTime = getRecordUpdatedTimestamp(r);
       html += '<tr' + (isEditingRow ? ' class="tr-highlight"' : '') + '>' +
-        '<td class="mono ts-cell">' + esc(txTime) + '</td>' +
+        '<td class="mono ts-cell">' + esc(txTime) + '<div>' + esc(r.noDoc || r.po_delivery_number || '') + '</div></td>' +
         '<td><strong>' + esc(creator) + '</strong></td>' +
         '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div></td>' +
         '<td>' + (r.lok ? '<span class="masuk-loc-pill">' + esc(r.lok) + '</span>' :
@@ -263,6 +264,8 @@ export function renderMasuk(root, d) {
     e.preventDefault();
     var skName = String(skNameEl.value || '').trim();
     var bc = normBarcode(bcEl.value);
+    var noDoc = byId('in-doc').value.trim();
+    if (!noDoc) { showToast('Isi No. Dokumen dulu', 'warn'); return; }
     var lok = normLoc(lokEl.value);
     var exp = parseExpDate(expEl.value);
     var qty = parseQty(qtyEl.value);
@@ -291,7 +294,7 @@ export function renderMasuk(root, d) {
       if (idx >= 0) {
         var target = dNow.masuk[idx];
         var beforeSnap = Object.assign({}, target);
-        Object.assign(target, { tgl: tgl, by: skName, barcode: bc, sku: sku, nama: nama, ket: ket });
+        Object.assign(target, { noDoc, tgl: tgl, by: skName, barcode: bc, sku: sku, nama: nama, ket: ket });
         target.lok = lok;
         target.exp = exp;
         target.qty = qty;
@@ -326,6 +329,7 @@ export function renderMasuk(root, d) {
     var newId = uid();
     var createdRow = stampCreateMetadata({
       id: newId,
+      noDoc,
       tgl: tgl,
       barcode: bc,
       sku: sku,

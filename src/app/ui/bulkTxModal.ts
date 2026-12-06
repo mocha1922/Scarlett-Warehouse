@@ -53,6 +53,7 @@ export function openBulkTxModal(mode) {
     '<div class="form-grid" style="margin-bottom:12px">' +
     '<div class="field"><label for="bulk-def-tgl">Default Tanggal</label><input id="bulk-def-tgl" type="date" class="input" value="' + esc(todayISO()) + '" /></div>' +
     '<div class="field"><label for="bulk-wib-time">Waktu Pencatatan Otomatis (WIB)</label><input id="bulk-wib-time" type="text" class="input mono ts-live-input" readonly data-live-wib-clock="input" value="' + esc(formatWibDateTime() + ' WIB') + '" /></div>' +
+    (isMasuk ? '<div class="field"><label for="bulk-doc">No. Dokumen untuk semua baris</label><input id="bulk-doc" class="input" maxlength="128" /></div>' : '') +
     '<div class="field"><label for="bulk-def-pic">Default PIC Stockkeeper</label><input id="bulk-def-pic" type="text" class="input" value="' + esc(defaultPic) + '" placeholder="Mis. Budi / Rina" /></div>' +
     '<div class="field"><label for="bulk-def-lok">Default Lokasi (opsional)</label><input id="bulk-def-lok" type="text" class="input" list="dl-bulk-lokasi" placeholder="Jika kolom lokasi kosong" autocomplete="off" /></div>' +
     (isMasuk
@@ -433,6 +434,8 @@ export function openBulkTxModal(mode) {
   if (defExpEl) defExpEl.addEventListener('change', recomputeBulkPreview);
 
   appState.bulkTxSubmitCb = function () {
+    const noDoc = isMasuk ? byId('bulk-doc').value.trim() : '';
+    if (isMasuk && !noDoc) { showToast('Isi No. Dokumen untuk batch ini', 'warn'); return; }
     if (!isMasuk) {
       const preview = JSON.stringify(parsedValidRows);
       d = curData();
@@ -455,6 +458,7 @@ export function openBulkTxModal(mode) {
       var rowId = uid();
       if (isMasuk) {
         var newMasuk = stampCreateMetadata({
+          noDoc,
           id: rowId,
           tgl: item.tgl,
           barcode: item.barcode,

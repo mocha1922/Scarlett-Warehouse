@@ -1498,6 +1498,8 @@ function authorizeWarehouseDelta(
               }
             } else {
               for (const field of ADMIN_TX_FIELDS) {
+                if (field === 'noDoc' && colKey === 'masuk' && prevItem.ancanthoDone !== true &&
+                    typeof rawUpsert.noDoc === 'string' && rawUpsert.noDoc.trim() && rawUpsert.noDoc.length <= 128) continue;
                 if (txFieldNorm(rawUpsert[field]) !== txFieldNorm(prevItem[field])) {
                   return {
                     ok: false,

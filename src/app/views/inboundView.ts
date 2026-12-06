@@ -1,3 +1,4 @@
+import { renderDocumentComparison, documentNumber } from './suratJalanDocuments.ts';
 import { filterActiveRecords, formatElapsedHMS, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis } from '../core/stockEngine.ts';
@@ -44,7 +45,7 @@ import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 // === HALAMAN 2A: SURAT JALAN & ANTREAN INBOUND (INPUT LANGSUNG PER BARIS ANTREAN) ===
 export function getAdminInboundMatches(rows, register) {
   function productKey(row) {
-    return JSON.stringify([row.tgl, normSku(row.sku), normBarcode(row.barcode)]);
+    return JSON.stringify([documentNumber(row), normSku(row.sku) || normBarcode(row.barcode)]);
   }
   var totals = new Map();
   var documents = new Map();
@@ -57,7 +58,7 @@ export function getAdminInboundMatches(rows, register) {
     if (!rawRow || isRecordDeleted(rawRow)) return;
     var row = normalizeSuratJalanRecord(rawRow);
     var docRef = row.noDoc || row.po_delivery_number;
-    if (!row.tgl || !docRef || !row.sku || !(Number(row.qty) > 0)) return;
+    if (!docRef || !row.sku || !(Number(row.qty) > 0)) return;
     var key = productKey(row);
     if (!documents.has(key)) documents.set(key, new Map());
     var byDocument = documents.get(key);
@@ -122,7 +123,7 @@ function buildCombinedSuratJalanRows(dNow: any): any[] {
   );
   filterActiveRecords(dNow.masuk).forEach(function (r: any) {
     var docRef = String(r.po_delivery_number || r.noDoc || '').trim();
-    if (!docRef) return;
+    if (!docRef || r.inboundQty == null) return;
     var normRow = normalizeSuratJalanRecord({
       id: r.id,
       tgl: r.tgl,
@@ -151,7 +152,12 @@ function buildCombinedSuratJalanRows(dNow: any): any[] {
   return base;
 }
 
+let showLegacy = false;
 export function renderInbound(root, d, _an) {
+  if (!showLegacy) {
+    renderDocumentComparison(root, d, () => { showLegacy = true; renderApp(); });
+    return;
+  }
   var expMonths = Number(d.expMonths || 7);
   var allMasuk = filterActiveRecords(d.masuk).slice().reverse();
   var registerKey = whPrefix(appState.W.cur) + 'inboundRegister';
@@ -408,7 +414,8 @@ export function renderInbound(root, d, _an) {
   }
 
   html += '</div>';
-  root.innerHTML = html;
+  root.innerHTML = '<button type="button" class="btn" id="back-doc-compare">Kembali ke perbandingan dokumen</button>' + html;
+  byId('back-doc-compare').onclick = () => { showLegacy = false; renderApp(); };
 
   byId('inb-add-supplier-btn')?.addEventListener('click', function () {
     openSupplierManagerModal();

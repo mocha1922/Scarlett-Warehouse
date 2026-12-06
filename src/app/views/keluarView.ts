@@ -104,7 +104,7 @@ export function renderKeluar(root, d, an) {
       ' value="' + esc(editItem ? (editTxWibOut + ' WIB') : (formatWibDateTime() + ' WIB')) + '" aria-label="Waktu Input Otomatis WIB" />' +
       (editItem ? '<div class="muted mono" style="font-size:11px;margin-top:3px">Edit dicatat otomatis: <span data-live-wib-clock="text">' + esc(formatWibDateTime() + ' WIB') + '</span></div>' : '') +
       '</div>' +
-      '<div class="field"><label for="out-lok">Lokasi</label><input id="out-lok" type="text" class="input" list="dl-keluar-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Contoh: RAK-A1" autocomplete="off" required /><div id="out-loc-chips" class="fefo-chip-row"></div></div>' +
+      '<div class="field"><label for="out-lok">Lokasi</label><div class="scan-row"><input id="out-lok" type="text" class="input" list="dl-keluar-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Scan atau ketik lokasi" autocomplete="off" required /><button type="button" id="out-scan-location" class="btn">Scan Lokasi</button></div><div id="out-loc-chips" class="fefo-chip-row"></div></div>' +
       '<div class="field span-2"><label for="out-product">Barang di lokasi</label><select id="out-product" class="input" aria-describedby="out-product-status"></select>' +
       '<div id="out-product-status" class="muted" style="font-size:12px;margin-top:4px" aria-live="polite"></div></div>' +
       '<div class="field"><label for="out-sku">SKU</label><input id="out-sku" class="input mono" readonly /></div>' +
@@ -268,8 +268,10 @@ export function renderKeluar(root, d, an) {
           ' · SKU ' + row.sku + barcode + ' · ' + fmtNum(row.qty) + ' PCS') + '</option>';
       }).join('');
       productEl.disabled = !locationProducts.length;
+      productEl.size = locationProducts.length > 1 ? Math.min(locationProducts.length + 1, 5) : 1;
       productStatusEl.textContent = !location ? 'Isi lokasi untuk melihat daftar barang.' :
-        !locationProducts.length ? 'Tidak ada stok tersedia di lokasi ini.' : '';
+        !locationProducts.length ? 'Tidak ada stok tersedia di lokasi ini.' :
+        locationProducts.length > 1 ? 'Pilih barang yang mau dikeluarkan.' : '';
 
       var product = resolveProductByInput(bcEl.value);
       var index = product ? locationProducts.findIndex(function (row) {
@@ -475,6 +477,11 @@ export function renderKeluar(root, d, an) {
     }
 
     function handleBarcodeScanComplete() {
+      if (d.lokasi.some(function (loc) { return normLoc(loc) === normLoc(bcEl.value); })) {
+        lokEl.value = normLoc(bcEl.value);
+        finishLocationScan();
+        return;
+      }
       var prod = resolveProductByInput(bcEl.value);
       var suggestions = prod ? buildFefoLocationSuggestions(prod.sku, prod.barcode, d, an) : [];
       if (prod && !normLoc(lokEl.value) && suggestions.length > 0) {
@@ -567,6 +574,24 @@ export function renderKeluar(root, d, an) {
       });
     });
 
+    function finishLocationScan() {
+      const latest = curData();
+      availableStock = Object.values(buildEffectiveStockMap(latest, computeStockForMode(latest)));
+      selectLocationProduct(null);
+      syncLocationProducts(true);
+      updateLiveStatus();
+      if (locationProducts.length > 1) productEl.focus();
+      else if (locationProducts.length === 1) qtyEl.focus();
+      else lokEl.focus();
+    }
+
+    byId('out-scan-location').addEventListener('click', function () {
+      openCameraScanner(function (code) {
+        lokEl.value = normLoc(code);
+        finishLocationScan();
+      });
+    });
+
     byId('out-cam-btn').addEventListener('click', function () {
       openCameraScanner(function (code) {
         selectedProduct = null;
@@ -583,9 +608,7 @@ export function renderKeluar(root, d, an) {
       updateLiveStatus();
     });
     lokEl.addEventListener('input', function () {
-      if (selectedProduct && normLoc(lokEl.value) !== selectedProduct.lok) {
-        selectLocationProduct(null);
-      }
+      selectLocationProduct(null);
       syncLocationProducts(true);
       updateLiveStatus();
     });
@@ -602,8 +625,7 @@ export function renderKeluar(root, d, an) {
     lokEl.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') {
         e.preventDefault();
-        if (!productEl.disabled && !resolveProductByInput(bcEl.value)) productEl.focus();
-        else qtyEl.focus();
+        finishLocationScan();
       }
     });
     qtyEl.addEventListener('keydown', function (e) {

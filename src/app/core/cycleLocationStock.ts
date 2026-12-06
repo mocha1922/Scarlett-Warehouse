@@ -6,7 +6,7 @@ export function cycleLineKey(row) {
 }
 
 // Keep barcode variants separate even when the general stock view groups a SKU.
-export function cycleLocationStock(d) {
+export function cycleLocationStock(d, throughDate = '') {
   const stock = new Map<string, any>();
   function add(row, location, qty) {
     const lok = normLoc(location);
@@ -21,7 +21,7 @@ export function cycleLocationStock(d) {
   for (const row of filterActiveRecords(d.mode === 'all' ? d.allstock : d.opening)) add(row, row.lok, row.qty);
   for (const kind of ['masuk', 'keluar', 'pindah']) {
     for (const row of filterActiveRecords(d[kind])) {
-      if (!row.tgl || (d.cutoff && row.tgl < d.cutoff) || (d.mode === 'all' && row.n !== 1)) continue;
+      if (!row.tgl || (throughDate && row.tgl > throughDate) || (d.cutoff && row.tgl < d.cutoff) || (d.mode === 'all' && row.n !== 1)) continue;
       if (kind === 'pindah') {
         add(row, row.dari, -Math.abs(row.qty));
         add(row, row.ke, Math.abs(row.qty));

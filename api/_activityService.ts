@@ -230,7 +230,8 @@ function buildWarehouseTransactionsAsActivities(
           ? 'DONE'
           : 'COMPLETED';
       const isOpname = String(rec.ket || '').toUpperCase().includes('OPNAME');
-      const finalJenis = isOpname ? 'OPNAME' : jenis;
+      const isDcc = /^Adjustment DCC \d{4}-\d{2}-\d{2}$/.test(String(rec.ket || ''));
+      const finalJenis = isDcc ? 'ADJUSTMENT DCC' : isOpname ? 'OPNAME' : jenis;
 
       out.push({
         id: `tx_${wid}_${moduleName}_${String(rec.id || rec.sku || Math.random())}`,

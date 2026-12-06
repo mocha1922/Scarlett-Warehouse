@@ -51,7 +51,7 @@ export function renderCycleCount(root, d, an) {
   var overview = an.cycleOverview || { trend: [], byPetugas: [], topDiffSkus: [] };
   var whMeta = getWhMeta(appState.W.cur);
 
-  const stock = cycleLocationStock(d);
+  const stock = cycleLocationStock(d, fieldOnly ? activeSession?.tgl : undefined);
   const locations = [...new Set<string>([...(d.lokasi || []).map(normLoc), ...Array.from(stock.values(), r => r.lok),
     ...filterActiveRecords(activeSession?.items).map(r => normLoc(r.lok))].filter(Boolean))].sort();
   const scopedLocation = cycleLocationSession === activeSession?.id ? cycleLocation : '';
@@ -634,7 +634,10 @@ export function renderCycleCount(root, d, an) {
       });
 
       byId('cc-apply-opname-btn').addEventListener('click', function () {
-        var diffItems = metrics.rows.filter(function (r) { return r.counted && r.selisihTotal !== 0; });
+        const applied = new Set([...filterActiveRecords(d.masuk), ...filterActiveRecords(d.keluar)]
+          .filter(r => r.ket === 'Adjustment DCC ' + activeSession.tgl)
+          .map(cycleLineKey));
+        var diffItems = metrics.rows.filter(function (r) { return r.counted && r.selisihTotal !== 0 && !applied.has(cycleLineKey(r)); });
         if (diffItems.length === 0) {
           showToast('Tidak ada item terhitung dengan selisih untuk disesuaikan', 'warn');
           return;

@@ -79,15 +79,20 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     if (!drafts.size) {showToast('Belum ada hitungan baru','info');return;}
     const fresh=curData(), target=filterActiveRecords(fresh.cycleCounts).find(s=>s.id===session.id);
     if (wh!==appState.W.cur || !target || target.status==='SELESAI') {showToast('Sesi sudah berubah','warn');return;}
-    const live=cycleLocationStock(fresh), items=new Map(filterActiveRecords(target.items).map(r=>[cycleLineKey(r),r]));
+    if (!target.tgl || (fresh.cutoff && target.tgl < fresh.cutoff)) {
+      showToast('Tanggal DCC di luar periode stok aktif. Hitungan belum disimpan.','warn'); return;
+    }
+    const live=cycleLocationStock(fresh,target.tgl), items=new Map(filterActiveRecords(target.items).map(r=>[cycleLineKey(r),r]));
     for (const [key,{line,value,original}] of drafts) {
       const item=items.get(key);
       if (!value.trim() || !Number.isSafeInteger(Number(value)) || Number(value)<0) {showToast('Qty Actual harus bilangan bulat 0 atau lebih','warn');return;}
-      if ((item?.stokFisik ?? null)!==original || (!item && (live.get(key)?.qty || 0)!==line.qty)) {
+      if (!line.lok) { showToast('Hitungan lama tanpa lokasi. Pilih baris rak yang sesuai.','warn'); return; }
+      if ((item?.stokFisik ?? null)!==original || (live.get(key)?.qty || 0)!==(stock.get(key)?.qty || 0)) {
         drafts.delete(key); renderApp(); showToast('Data '+line.sku+' di '+line.lok+' berubah. Periksa dan isi ulang baris itu.','warn');return;
       }
     }
     const actor=getCurrentActorName(appState.W.user);
+    let adjustments = 0;
     for (const [key,{line,value}] of drafts) {
       let item=items.get(key);
       if (!item) {
@@ -97,9 +102,26 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
       const before={...item};
       Object.assign(item,{stokFisik:Number(value),status:'TERHITUNG',countedBy:actor,countedAt:formatWibDateTime()});
       stampUpdateMetadata(item,before,{actor});
+      const balance = live.get(key)?.qty || 0;
+      const change = Number(value) - balance;
+      if (change) {
+        const collection = change > 0 ? 'masuk' : 'keluar';
+        const label = 'Adjustment DCC ' + target.tgl;
+        const [year, month, day] = target.tgl.split('-');
+        const tx = stampCreateMetadata({
+          id:uid(), tgl:target.tgl, tx_at:day+'/'+month+'/'+year+' '+item.countedAt.slice(-8),
+          lok:line.lok, sku:line.sku, barcode:line.barcode, nama:line.nama, qty:Math.abs(change),
+          by:actor, n:1, ket:label
+        },{actor});
+        (fresh[collection] ||= []).push(tx);
+        recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'ADJUSTMENT_DCC',entityId:tx.id,
+          entityLabel:label,actor,summary:label+' · '+line.lok+' · '+line.sku+' · '+balance+' → '+value,
+          before:{qty:balance},after:tx});
+        adjustments++;
+      }
     }
     stampUpdateMetadata(target,target,{actor});
     recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'COUNT',entityId:target.id,entityLabel:target.tgl,actor,summary:'Hitung fisik '+drafts.size+' baris per lokasi'});
-    writeWarehouseData(wh,fresh); drafts.clear(); renderApp(); showToast('Hitungan tersimpan','ok');
+    writeWarehouseData(wh,fresh); drafts.clear(); renderApp(); showToast('Hitungan tersimpan · '+adjustments+' adjustment DCC','ok');
   });
 }

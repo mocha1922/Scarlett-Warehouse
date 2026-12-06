@@ -1,3 +1,4 @@
+import { getEffectiveRole } from '../ui/rbac.ts';
 import { cycleLineKey, cycleLocationStock } from '../core/cycleLocationStock.ts';
 import {
   filterActiveRecords,
@@ -33,6 +34,8 @@ let cycleAdminSearch = '';
 let cycleScanAutoInc = false;
 
 export function renderCycleCount(root, d, an) {
+  const fieldOnly = getEffectiveRole() === 'stockkeeper';
+  if (fieldOnly) cycleRole = 'petugas';
   var activeMaster = filterActiveRecords(d.master);
   var sessions = filterActiveRecords(d.cycleCounts).slice().sort(function (a, b) {
     return String(b.tgl || '').localeCompare(String(a.tgl || ''));
@@ -103,7 +106,7 @@ export function renderCycleCount(root, d, an) {
   var html = pageHeaderHtml(
     'Cycle Count Harian & Akurasi',
     'Admin menentukan lokasi target harian dan memantau akurasi stok, sementara petugas lapangan menghitung fisik via HP/scanner lalu unduh laporan CSV.',
-    headerActions
+    fieldOnly ? '' : headerActions
   );
 
   html += '<div class="card"><div class="form-grid">' +
@@ -116,7 +119,7 @@ export function renderCycleCount(root, d, an) {
         }).join('')
       : '<option value="">(Belum ada sesi cycle count)</option>') +
     '</select></div>' +
-    '<div class="field"><label for="cc-new-date">Buat / Buka Sesi Tanggal</label><div class="scan-row"><input id="cc-new-date" type="date" class="input" value="' + esc(today) + '" /><button type="button" class="btn btn-primary" id="cc-create-session-btn">Buka Sesi</button></div></div>' +
+    (fieldOnly ? '' : '<div class="field"><label for="cc-new-date">Buat / Buka Sesi Tanggal</label><div class="scan-row"><input id="cc-new-date" type="date" class="input" value="' + esc(today) + '" /><button type="button" class="btn btn-primary" id="cc-create-session-btn">Buka Sesi</button></div></div>') +
     '<div class="field"><label for="cc-user-inp">Nama User Aktif (' + (cycleRole === 'admin' ? 'Admin' : 'Petugas Hitung') + ')</label><div class="scan-row"><input id="cc-user-inp" type="text" class="input" value="' + esc(appState.W.user) + '" placeholder="Mis. Budi / Sari / Admin" /><button type="button" class="btn" id="cc-save-user-btn">Set</button></div></div>' +
     '</div></div>';
 
@@ -157,6 +160,11 @@ export function renderCycleCount(root, d, an) {
     }
   }
 
+  if (!activeSession && fieldOnly) {
+    root.innerHTML = html + '<div class="card">Belum ada sesi hitung. Minta Super Admin membuka sesi untuk gudang ini.</div>';
+    wireRoleAndSessionControls();
+    return;
+  }
   if (!activeSession) {
     html += '<div class="empty-state">' +
       '<h3>Belum Ada Jadwal Cycle Count</h3>' +

@@ -1332,6 +1332,34 @@ function txFieldNorm(val: unknown): string {
   return String(val).trim();
 }
 
+function canUpdateFieldCount(prev: Record<string, unknown> | undefined, next: Record<string, unknown>) {
+  if (!prev || prev.deleted_at || prev.status === 'SELESAI' || !Array.isArray(next.items)) return false;
+  const unchangedExcept = (a: Record<string, unknown>, b: Record<string, unknown>, allowed: string[]) =>
+    [...new Set([...Object.keys(a), ...Object.keys(b)])].every(key =>
+      allowed.includes(key) || stableStringify(a[key]) === stableStringify(b[key]));
+  const stamps = ['updated_at', 'updated_by'];
+  if (!unchangedExcept(prev, next, ['items', ...stamps])) return false;
+  const old = new Map((Array.isArray(prev.items) ? prev.items : []).filter(isPlainObject).map(row => [row.id, row]));
+  const ids = new Set();
+  const countFields = ['stokFisik', 'status', 'countedBy', 'countedAt', 'catatan', ...stamps];
+  for (const row of next.items) {
+    if (!isPlainObject(row) || typeof row.id !== 'string' || !row.id || ids.has(row.id)) return false;
+    ids.add(row.id);
+    const before = old.get(row.id);
+    if (before && stableStringify(row) === stableStringify(before)) continue;
+    if (row.stokFisik !== null && !(typeof row.stokFisik === 'number' && Number.isFinite(row.stokFisik) && row.stokFisik >= 0)) return false;
+    if (before) {
+      if (before.deleted_at || row.status !== 'TERHITUNG' || !unchangedExcept(before, row, countFields)) return false;
+    } else {
+      const allowed = [...countFields, 'id','lok','sku','barcode','nama','assignedTo','stokWms','selisihSebelumnya','created_at','created_by','tx_at'];
+      if (Object.keys(row).some(k => !allowed.includes(k)) || !row.lok || !row.sku ||
+          typeof row.stokWms !== 'number' || !Number.isFinite(row.stokWms) || row.selisihSebelumnya !== null ||
+          row.assignedTo !== 'Semua Petugas' || !['MENUNGGU','TERHITUNG'].includes(String(row.status))) return false;
+    }
+  }
+  return [...old.keys()].every(id => ids.has(id));
+}
+
 function authorizeWarehouseDelta(
   role: AppAuthRole,
   currentState: SharedWarehouseState,
@@ -1441,6 +1469,13 @@ function authorizeWarehouseDelta(
               error: 'Audit log tidak dapat dihapus.',
             };
           }
+          continue;
+        }
+        if (colKey === 'cycleCounts' && role === 'stockkeeper') {
+          const sessions = Array.isArray(prevWh.cycleCounts) ? prevWh.cycleCounts.filter(isPlainObject) : [];
+          const valid = !colPatch.removes?.length && (colPatch.upserts || []).every(next =>
+            isPlainObject(next) && canUpdateFieldCount(sessions.find(s => s.id === next.id), next));
+          if (!valid) return { ok: false, status: 403, error: 'Stockkeeper hanya dapat mencatat hitungan dan temuan pada sesi aktif.' };
           continue;
         }
         if (SUPER_ADMIN_ONLY_COLLECTIONS.has(colKey) && role !== 'super_admin') {

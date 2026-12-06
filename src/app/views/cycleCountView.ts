@@ -1,3 +1,4 @@
+import { renderFieldCountTable } from './fieldCountTable.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { cycleLineKey, cycleLocationStock } from '../core/cycleLocationStock.ts';
 import {
@@ -160,8 +161,9 @@ export function renderCycleCount(root, d, an) {
     }
   }
 
-  if (!activeSession && fieldOnly) {
-    root.innerHTML = html + '<div class="card">Belum ada sesi hitung. Minta Super Admin membuka sesi untuk gudang ini.</div>';
+  if (fieldOnly) {
+    root.innerHTML = html;
+    renderFieldCountTable(root,d,activeSession,stock);
     wireRoleAndSessionControls();
     return;
   }

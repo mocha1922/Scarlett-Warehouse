@@ -1,6 +1,6 @@
 import { filterActiveRecords, formatElapsedHMS, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampCreateMetadata, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
-import { buildFefoLocationSuggestions, computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku, validateKeluarItem } from '../core/stockEngine.ts';
+import { buildFefoLocationSuggestions, computeStockForMode, computeWarehouseAnalysis, validateKeluarItem } from '../core/stockEngine.ts';
 import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { buildKeluarWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from '../services/transactionService.ts';
@@ -14,12 +14,10 @@ import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 3: BARANG KELUAR (STOCKKEEPER & ADMIN ANCANTHO) ===
 export function renderKeluar(root, d, an) {
-  var activeMaster = filterActiveRecords(d.master);
   var locSet = new Set(d.lokasi.map(normLoc));
   an.rows.forEach(function (r) { if (r.qty > 0) locSet.add(r.lok); });
   var sortedLocs = Array.from(locSet).sort();
   var locOpts = sortedLocs.map(function (l) { return '<option value="' + esc(l) + '">'; }).join('');
-  var bcOpts = activeMaster.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
   var expMonths = Number(d.expMonths || 7);
 
   var allKeluar = filterActiveRecords(d.keluar).slice().reverse();
@@ -74,7 +72,6 @@ export function renderKeluar(root, d, an) {
     if (appState.keluarEditId && !editItem) appState.keluarEditId = '';
 
     var defaultSk = editItem ? (editItem.by || '') : (appState.keluarStockkeeperName || appState.masukStockkeeperName || appState.W.user || '');
-    var defaultBc = editItem ? (editItem.barcode || editItem.sku || '') : (pre ? (pre.barcode || pre.sku || '') : '');
     var defaultLok = editItem ? (editItem.lok || '') : (pre && pre.lok ? normLoc(pre.lok) : (appState.scanPref.lockLoc ? appState.scanPref.lastLoc : ''));
     var defaultExp = editItem ? (editItem.exp || '') : (pre && pre.exp ? pre.exp : '');
     var defaultQty = editItem ? String(editItem.qty || '') : (pre && pre.qty ? String(pre.qty) : '');
@@ -92,7 +89,6 @@ export function renderKeluar(root, d, an) {
       '</div>' +
       '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +
       (!editItem && latestRow ? '<button type="button" class="btn btn-sm" id="out-edit-last-btn">Edit Input Terakhir</button>' : '') +
-      (!editItem ? '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;cursor:pointer"><input id="out-rapid-scan" type="checkbox"' + (appState.rapidScanKeluar ? ' checked' : '') + ' /> Scan Beruntun (+1)</label>' : '') +
       '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;cursor:pointer"><input id="out-lock-loc" type="checkbox"' + (appState.scanPref.lockLoc ? ' checked' : '') + ' /> Kunci Lokasi</label>' +
       '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;cursor:pointer"><input id="out-sound-chk" type="checkbox"' + (appState.soundEnabled ? ' checked' : '') + ' /> Beep</label>' +
       '</div></div>' +
@@ -108,7 +104,7 @@ export function renderKeluar(root, d, an) {
       '<div class="field span-2"><label for="out-product">Barang di lokasi</label><select id="out-product" class="input" aria-describedby="out-product-status"></select>' +
       '<div id="out-product-status" class="muted" style="font-size:12px;margin-top:4px" aria-live="polite"></div></div>' +
       '<div class="field"><label for="out-sku">SKU</label><input id="out-sku" class="input mono" readonly /></div>' +
-      '<div class="field span-2"><label for="out-bc">Barcode</label><div class="scan-row"><input id="out-bc" type="text" class="input mono" list="dl-keluar-bc" value="' + esc(defaultBc) + '" placeholder="Scan / ketik barcode produk…" autocapitalize="characters" enterkeyhint="next" autocomplete="off" /><button type="button" class="btn" id="out-cam-btn" title="Scan dengan kamera HP">Kamera</button></div><div id="out-prod-preview" class="muted" style="font-size:12px;margin-top:4px"></div></div>' +
+      '<div class="field span-2"><label for="out-bc">Barcode</label><input id="out-bc" type="text" class="input mono" readonly placeholder="Otomatis dari barang di lokasi" /><div id="out-prod-preview" class="muted" style="font-size:12px;margin-top:4px"></div></div>' +
       '<div class="field"><label for="out-exp">Expiry Date</label><input id="out-exp" type="date" class="input" value="' + esc(defaultExp) + '" /></div>' +
       '<div class="field"><label for="out-qty">Qty</label><input id="out-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
       '<div class="field"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
@@ -117,10 +113,9 @@ export function renderKeluar(root, d, an) {
       '</div></div>' +
       '</form>' +
       '<datalist id="dl-keluar-lokasi">' + locOpts + '</datalist>' +
-      '<datalist id="dl-keluar-bc">' + bcOpts + '</datalist>' +
       (rapidOutRow ? (
         '<div class="rapid-strip">' +
-        '<div class="rapid-strip-info"><strong>Scan Beruntun Aktif:</strong> ' + esc(rapidOutRow.nama || rapidOutRow.sku) + ' · <span class="masuk-loc-pill">' + esc(rapidOutRow.lok) + '</span> · Keluar saat ini <strong class="num">-' + fmtNum(rapidOutRow.qty) + ' PCS</strong> · <span class="mono" style="font-size:12px">' + esc(getRecordUpdatedTimestamp(rapidOutRow)) + ' WIB</span></div>' +
+        '<div class="rapid-strip-info"><strong>Barang keluar terakhir:</strong> ' + esc(rapidOutRow.nama || rapidOutRow.sku) + ' · <span class="masuk-loc-pill">' + esc(rapidOutRow.lok) + '</span> · Keluar saat ini <strong class="num">-' + fmtNum(rapidOutRow.qty) + ' PCS</strong> · <span class="mono" style="font-size:12px">' + esc(getRecordUpdatedTimestamp(rapidOutRow)) + ' WIB</span></div>' +
         '<div class="rapid-strip-actions">' +
         '<button type="button" class="btn btn-primary btn-sm" data-rapid-out="1">+1</button>' +
         '<button type="button" class="btn btn-sm" data-rapid-out="5">+5</button>' +
@@ -241,17 +236,6 @@ export function renderKeluar(root, d, an) {
       return copy;
     }
 
-    function resolveProductByInput(rawCode) {
-      if (selectedProduct) return selectedProduct;
-      var b = normBarcode(rawCode);
-      if (!b) return null;
-      var mf = findMasterByBarcode(activeMaster, b) || findMasterBySku(activeMaster, b);
-      if (mf) return { barcode: normBarcode(mf.barcode || b), sku: normSku(mf.sku), nama: String(mf.nama || '').trim(), fromMaster: true };
-      var stk = an.rows.find(function (r) { return normBarcode(r.barcode) === b || normSku(r.sku) === normSku(b); });
-      if (stk) return { barcode: normBarcode(stk.barcode || b), sku: normSku(stk.sku), nama: String(stk.nama || '').trim(), fromMaster: false };
-      return { barcode: b, sku: normSku(b), nama: '', fromMaster: false };
-    }
-
     var availableStock = Object.values(buildEffectiveStockMap(d, an.stockMap)) as Record<string, any>[];
 
     function syncLocationProducts(autoSelect) {
@@ -273,11 +257,17 @@ export function renderKeluar(root, d, an) {
         !locationProducts.length ? 'Tidak ada stok tersedia di lokasi ini.' :
         locationProducts.length > 1 ? 'Pilih barang yang mau dikeluarkan.' : '';
 
-      var product = resolveProductByInput(bcEl.value);
+      var product = selectedProduct;
       var index = product ? locationProducts.findIndex(function (row) {
         return row.sku === product.sku && row.barcode === product.barcode;
       }) : -1;
-      if (index < 0 && autoSelect && !product && locationProducts.length === 1) {
+      if (index >= 0) {
+        selectedProduct = locationProducts[index];
+        bcEl.value = selectedProduct.barcode || '';
+      } else {
+        selectLocationProduct(null);
+      }
+      if (index < 0 && autoSelect && locationProducts.length === 1) {
         selectLocationProduct(locationProducts[0]);
         index = 0;
       }
@@ -302,18 +292,9 @@ export function renderKeluar(root, d, an) {
       updateLiveStatus();
     });
 
-    var rapidOutChk = byId('out-rapid-scan');
-    if (rapidOutChk) {
-      rapidOutChk.addEventListener('change', function () {
-        appState.rapidScanKeluar = rapidOutChk.checked;
-        showToast(appState.rapidScanKeluar ? 'Mode Scan Beruntun (+1 otomatis) aktif' : 'Mode Scan Beruntun dimatikan');
-      });
-    }
-
     function updateLiveStatus() {
-      var b = normBarcode(bcEl.value);
       var lok = normLoc(lokEl.value);
-      var prod = resolveProductByInput(b);
+      var prod = selectedProduct;
       skuEl.value = prod ? prod.sku : '';
       var fefoHtml = '';
 
@@ -377,141 +358,13 @@ export function renderKeluar(root, d, an) {
       liveEl.innerHTML = '<div class="inline-alert ' + (st.cls === 'neutral' ? 'info' : st.cls) + '">' + esc(st.text) + '</div>' + fefoHtml + expInfoHtml;
     }
 
-    function executeRapidScanKeluar() {
-      var skName = String(skNameEl.value || '').trim() || appState.keluarStockkeeperName || appState.masukStockkeeperName || appState.W.user || 'Stockkeeper';
-      var prod = resolveProductByInput(bcEl.value);
-      if (!prod || !prod.barcode) { playBeep(false); showToast('Scan / isi barcode dulu', 'warn'); return; }
-      var suggestions = buildFefoLocationSuggestions(prod.sku, prod.barcode, d, an);
-      var lok = normLoc(lokEl.value) || (suggestions[0] ? suggestions[0].lok : '') || (appState.scanPref.lockLoc ? normLoc(appState.scanPref.lastLoc) : '');
-      if (!lok) {
-        playBeep(false);
-        showToast('Stok lokasi tidak ditemukan — pilih Lokasi secara manual', 'warn');
-        lokEl.focus();
-        return;
-      }
-      lokEl.value = lok;
-      var exp = parseExpDate(expEl.value) || (suggestions[0] && suggestions[0].lok === lok ? suggestions[0].exp : '');
-      if (exp) expEl.value = exp;
-      var tgl = todayISO();
-      var dNow = curData();
-      var curAn = computeWarehouseAnalysis(dNow);
-      var check = validateKeluarItem({ tgl: tgl, lok: lok, sku: prod.sku, barcode: prod.barcode, qty: 1 }, dNow, curAn.stockMap, true);
-      if (!check.ok) {
-        playBeep(false);
-        showToast('Tidak dapat rapid +1: ' + check.text, 'err');
-        updateLiveStatus();
-        return;
-      }
-      appState.keluarStockkeeperName = skName;
-      appState.W.user = skName;
-      saveRegistry();
-
-      var existing = null;
-      for (var i = dNow.keluar.length - 1; i >= 0; i--) {
-        var item = dNow.keluar[i];
-        if (!item || isRecordDeleted(item) || isMasukAncanthoDone(item)) continue;
-        if (item.tgl !== tgl || normLoc(item.lok) !== lok) continue;
-        var sameProd = normBarcode(item.barcode) === prod.barcode || (prod.sku !== '5000054' && normSku(item.sku) === prod.sku);
-        if (!sameProd) continue;
-        existing = item;
-        break;
-      }
-
-      if (existing) {
-        var beforeRapid = Object.assign({}, existing);
-        existing.qty = Number(existing.qty || 0) + 1;
-        stampUpdateMetadata(existing, beforeRapid, { actor: skName });
-        recordAuditEvent(dNow, {
-          module: 'BARANG_KELUAR',
-          action: 'RAPID_SCAN',
-          entityId: existing.id,
-          entityLabel: (existing.sku || '') + ' · ' + (existing.nama || ''),
-          actor: skName,
-          summary: 'Rapid Scan +1 Barang Keluar ' + (existing.nama || existing.sku) + ' (' + lok + ' -> ' + existing.qty + ')',
-          before: beforeRapid,
-          after: existing
-        });
-        appState.lastRapidKeluarId = existing.id;
-        writeWarehouseData(appState.W.cur, dNow);
-        playBeep(true);
-        showToast('-1 ' + (existing.nama || existing.sku) + ' dari ' + lok + ' (Keluar: ' + fmtNum(existing.qty) + ' · ' + (existing.updated_at || formatWibDateTime()) + ' WIB)', 'ok');
-      } else {
-        var newId = uid();
-        var createdRapid = stampCreateMetadata({
-          id: newId,
-          tgl: tgl,
-          barcode: prod.barcode,
-          sku: prod.sku,
-          nama: prod.nama,
-          lok: lok,
-          qty: 1,
-          exp: exp,
-          ket: '',
-          by: skName,
-          n: 1,
-          ancanthoDone: false,
-          ancanthoBy: '',
-          ancanthoKet: '',
-          ancanthoAt: ''
-        }, { actor: skName });
-        dNow.keluar.push(createdRapid);
-        recordAuditEvent(dNow, {
-          module: 'BARANG_KELUAR',
-          action: 'CREATE',
-          entityId: createdRapid.id,
-          entityLabel: (createdRapid.sku || '') + ' · ' + (createdRapid.nama || ''),
-          actor: skName,
-          summary: 'Rapid Scan Barang Keluar baru ' + (createdRapid.nama || createdRapid.sku) + ' (' + lok + ', -1)',
-          after: createdRapid
-        });
-        appState.lastRapidKeluarId = newId;
-        writeWarehouseData(appState.W.cur, dNow);
-        playBeep(true);
-        showToast('Keluar baru: ' + (prod.nama || prod.sku) + ' -1 dari ' + lok + ' (' + (createdRapid.tx_at || formatWibDateTime()) + ' WIB)', 'ok');
-      }
-      renderApp();
-      setTimeout(function () {
-        var nextBc = byId('out-bc');
-        if (nextBc) { nextBc.value = ''; nextBc.focus(); }
-      }, 20);
-    }
-
-    function handleBarcodeScanComplete() {
-      if (d.lokasi.some(function (loc) { return normLoc(loc) === normLoc(bcEl.value); })) {
-        lokEl.value = normLoc(bcEl.value);
-        finishLocationScan();
-        return;
-      }
-      var prod = resolveProductByInput(bcEl.value);
-      var suggestions = prod ? buildFefoLocationSuggestions(prod.sku, prod.barcode, d, an) : [];
-      if (prod && !normLoc(lokEl.value) && suggestions.length > 0) {
-        lokEl.value = suggestions[0].lok;
-      }
-      if (prod && !expEl.value) {
-        if (suggestions[0] && suggestions[0].exp) expEl.value = suggestions[0].exp;
-        else {
-          var fefo = an.skuExpMap[normSku(prod.sku)];
-          if (fefo && fefo.exp) expEl.value = fefo.exp;
-        }
-      }
-      syncLocationProducts(false);
-      if (appState.rapidScanKeluar && !editItem) {
-        executeRapidScanKeluar();
-        return;
-      }
-      updateLiveStatus();
-      if (prod && prod.nama) playBeep(true); else playBeep(false);
-      if (normLoc(lokEl.value)) qtyEl.focus();
-      else lokEl.focus();
-    }
-
     if (editItem || pre) {
       var prefilled = editItem || pre;
       selectedProduct = {
         lok: normLoc(prefilled.lok),
         barcode: normBarcode(prefilled.barcode),
         sku: normSku(prefilled.sku),
-        nama: prefilled.nama || (resolveProductByInput(bcEl.value) || {}).nama || ''
+        nama: prefilled.nama || ''
       };
       bcEl.value = selectedProduct.barcode;
     }
@@ -568,8 +421,8 @@ export function renderKeluar(root, d, an) {
         }
         renderApp();
         setTimeout(function () {
-          var nextBc = byId('out-bc');
-          if (nextBc) nextBc.focus();
+          var nextLoc = byId('out-lok');
+          if (nextLoc) nextLoc.focus();
         }, 20);
       });
     });
@@ -592,21 +445,6 @@ export function renderKeluar(root, d, an) {
       });
     });
 
-    byId('out-cam-btn').addEventListener('click', function () {
-      openCameraScanner(function (code) {
-        selectedProduct = null;
-        bcEl.value = code;
-        expEl.value = '';
-        handleBarcodeScanComplete();
-      });
-    });
-
-    bcEl.addEventListener('input', function () {
-      selectedProduct = null;
-      expEl.value = '';
-      syncLocationProducts(false);
-      updateLiveStatus();
-    });
     lokEl.addEventListener('input', function () {
       selectLocationProduct(null);
       syncLocationProducts(true);
@@ -616,12 +454,6 @@ export function renderKeluar(root, d, an) {
     expEl.addEventListener('change', updateLiveStatus);
     expEl.addEventListener('input', updateLiveStatus);
 
-    bcEl.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        handleBarcodeScanComplete();
-      }
-    });
     lokEl.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -658,17 +490,16 @@ export function renderKeluar(root, d, an) {
     byId('form-keluar').addEventListener('submit', function (e) {
       e.preventDefault();
       var skName = String(skNameEl.value || '').trim();
-      var bc = normBarcode(bcEl.value);
       var lok = normLoc(lokEl.value);
       var exp = parseExpDate(expEl.value);
       var qty = parseQty(qtyEl.value);
 
       if (!skName) { playBeep(false); showToast('Nama Stockkeeper wajib diisi', 'warn'); skNameEl.focus(); return; }
-      var prod = resolveProductByInput(bc);
+      var prod = selectedProduct;
       if (!prod || !prod.sku) {
         playBeep(false);
-        showToast('Pilih barang di lokasi atau scan barcode', 'warn');
-        (productEl.disabled ? bcEl : productEl).focus();
+        showToast('Pilih barang di lokasi dulu', 'warn');
+        (productEl.disabled ? lokEl : productEl).focus();
         return;
       }
       if (!lok) { playBeep(false); showToast('Lokasi wajib diisi', 'warn'); lokEl.focus(); return; }

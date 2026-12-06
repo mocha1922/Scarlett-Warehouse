@@ -71,7 +71,7 @@ export function renderMasuk(root, d) {
     '<div class="field span-2"><label for="in-bc">Barcode</label><div class="scan-row"><input id="in-bc" type="text" class="input mono" list="dl-master-bc" value="' + esc(defaultBc) + '" placeholder="Scan / ketik barcode produk…" autocapitalize="characters" enterkeyhint="next" autocomplete="off" required /><button type="button" class="btn" id="in-cam-btn" title="Scan dengan kamera HP">Kamera</button></div></div>' +
     '<div class="field"><label for="in-sku">SKU</label><input id="in-sku" class="input mono" required value="' + esc(editItem ? editItem.sku : '') + '" /></div>' +
     '<div class="field"><label for="in-product">Nama Barang</label><input id="in-product" class="input" required value="' + esc(editItem ? editItem.nama : '') + '" /></div>' +
-    '<div class="field"><label for="in-lok">Lokasi</label><input id="in-lok" type="text" class="input" list="dl-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Contoh: RAK-A1" autocomplete="off" required /></div>' +
+    '<div class="field"><label for="in-lok">Lokasi (opsional)</label><input id="in-lok" type="text" class="input" list="dl-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Bisa diisi nanti" autocomplete="off" /></div>' +
     '<div class="field"><label for="in-exp">Expiry Date</label><input id="in-exp" type="date" required class="input" value="' + esc(defaultExp) + '" /></div>' +
     '<div class="field"><label for="in-qty">Qty</label><input id="in-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
     '<div class="field span-2"><label for="in-ket">Keterangan (opsional)</label><input id="in-ket" class="input" maxlength="500" value="' + esc(editItem ? editItem.ket || '' : '') + '" /></div>' +
@@ -141,7 +141,9 @@ export function renderMasuk(root, d) {
         '<td class="mono ts-cell">' + esc(txTime) + '</td>' +
         '<td><strong>' + esc(creator) + '</strong></td>' +
         '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div></td>' +
-        '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
+        '<td>' + (r.lok ? '<span class="masuk-loc-pill">' + esc(r.lok) + '</span>' :
+          '<form data-assign-lokasi="' + esc(r.id) + '"><input class="input" name="lokasi" list="dl-lokasi" aria-label="Lokasi barang" placeholder="Pilih lokasi" required />' +
+          '<button class="btn btn-sm" type="submit">Simpan Lokasi</button></form>') + '</td>' +
         '<td class="num">' + (r.exp ? (esc(r.exp) + expBadge) : '<span class="muted">-</span>') + '</td>' +
         '<td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td>' +
         '<td class="right num">' + (im.hasInbound ? ('<strong>' + fmtNum(im.inboundQty) + '</strong>') : '<span class="muted">-</span>') + '</td>' +
@@ -267,7 +269,6 @@ export function renderMasuk(root, d) {
 
     if (!skName) { playBeep(false); showToast('PIC Stockkeeper wajib diisi', 'warn'); skNameEl.focus(); return; }
     if (!bc) { playBeep(false); showToast('Barcode wajib diisi', 'warn'); bcEl.focus(); return; }
-    if (!lok) { playBeep(false); showToast('Lokasi wajib diisi', 'warn'); lokEl.focus(); return; }
     if (!(qty > 0)) { playBeep(false); showToast('Qty harus lebih dari 0', 'warn'); qtyEl.focus(); return; }
 
     appState.masukStockkeeperName = skName;
@@ -372,6 +373,35 @@ export function renderMasuk(root, d) {
       var nextBc = byId('in-bc');
       if (nextBc) nextBc.focus();
     }, 20);
+  });
+
+  root.querySelectorAll('form[data-assign-lokasi]').forEach(function (form) {
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var lokasi = normLoc(form.elements.lokasi.value);
+      if (!lokasi) { showToast('Isi lokasi dulu', 'warn'); return; }
+      var current = curData();
+      var row = filterActiveRecords(current.masuk).find(function (item) {
+        return item.id === form.dataset.assignLokasi;
+      });
+      if (!row || normLoc(row.lok)) {
+        showToast('Data sudah berubah. Cek kembali baris ini.', 'warn');
+        renderApp();
+        return;
+      }
+      var before = Object.assign({}, row);
+      row.lok = lokasi;
+      stampUpdateMetadata(row, before);
+      syncMasukBatchQty(current, row);
+      recordAuditEvent(current, {
+        module: 'BARANG_MASUK', action: 'UPDATE', entityId: row.id,
+        entityLabel: row.sku, summary: 'Isi lokasi barang masuk: ' + lokasi,
+        before: before, after: row
+      });
+      writeWarehouseData(appState.W.cur, current);
+      showToast('Lokasi tersimpan: ' + lokasi, 'ok');
+      renderApp();
+    });
   });
 
   root.querySelectorAll('[data-detail-masuk]').forEach(function (b) {

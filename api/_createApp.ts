@@ -1333,7 +1333,15 @@ function txFieldNorm(val: unknown): string {
 }
 
 function canUpdateFieldCount(prev: Record<string, unknown> | undefined, next: Record<string, unknown>) {
-  if (!prev || prev.deleted_at || prev.status === 'SELESAI' || !Array.isArray(next.items)) return false;
+  if (!prev) {
+    const allowed = ['id', 'tgl', 'judul', 'status', 'blindCount', 'createdBy', 'createdAt', 'closedAt',
+      'items', 'created_at', 'created_by', 'updated_at', 'updated_by', 'tx_at'];
+    return typeof next.id === 'string' && /^cc_[a-z0-9]+_[a-z0-9]+$/.test(next.id) &&
+      next.tgl === todayServerWibISO() && next.status === 'AKTIF' && next.closedAt === '' &&
+      next.blindCount === false && Array.isArray(next.items) && next.items.length === 0 &&
+      Object.keys(next).every(key => allowed.includes(key));
+  }
+  if (prev.deleted_at || prev.status === 'SELESAI' || !Array.isArray(next.items)) return false;
   const unchangedExcept = (a: Record<string, unknown>, b: Record<string, unknown>, allowed: string[]) =>
     [...new Set([...Object.keys(a), ...Object.keys(b)])].every(key =>
       allowed.includes(key) || stableStringify(a[key]) === stableStringify(b[key]));

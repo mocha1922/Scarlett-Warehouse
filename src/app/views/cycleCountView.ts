@@ -17,7 +17,7 @@ import {
 } from '../core/auditTimestamp.ts';
 import { buildCycleCountCSV, computeCycleSessionMetrics, downloadCSVFile, formatIndoDateUpper } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
-import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
+import { pushSharedWarehouseState, pullSharedWarehouseState, curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { closeTextModal, confirmDialog, openCopyTSV, openTextModal, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
@@ -68,7 +68,7 @@ export function renderCycleCount(root, d, an) {
     var dNow = curData();
     dNow.cycleCounts = Array.isArray(dNow.cycleCounts) ? dNow.cycleCounts : [];
     var existing = dNow.cycleCounts.find(function (s) { return !isRecordDeleted(s) && s.tgl === dt; });
-    if (existing) {
+    if (existing && !opts?.newCount) {
       cycleSelectedSessionId = existing.id;
       return existing;
     }
@@ -163,6 +163,32 @@ export function renderCycleCount(root, d, an) {
 
   if (fieldOnly) {
     root.innerHTML = html;
+    root.insertAdjacentHTML('beforeend', '<div class="toolbar"><button type="button" class="btn btn-primary" id="cc-start-fresh">Mulai hitungan baru</button></div>');
+    const start = byId('cc-start-fresh');
+    start.onclick = async () => {
+      const sync = appState.sharedSyncState;
+      const wh = appState.W.cur;
+      if (sync.inFlight || sync.pending || sync.dirty || navigator.onLine === false) {
+        showToast('Tunggu sinkronisasi selesai dan pastikan koneksi aktif.', 'warn');
+        return;
+      }
+      start.disabled = true;
+      try {
+        sync.lastError = '';
+        await pullSharedWarehouseState('manual');
+        if (appState.W.cur !== wh || getEffectiveRole() !== 'stockkeeper') return;
+        if (sync.lastError || sync.pending || !sync.initialCloudLoaded || navigator.onLine === false) {
+          showToast('Stok terbaru belum berhasil dimuat. Coba lagi.', 'warn');
+          return;
+        }
+        ensureSessionForDate(todayISO(), { newCount: true });
+        await pushSharedWarehouseState();
+        if (sync.pending) showToast("Sesi baru masih menunggu sinkronisasi.", "warn");
+        renderApp();
+      } finally {
+        start.disabled = false;
+      }
+    };
     renderFieldCountTable(root,d,activeSession,stock);
     wireRoleAndSessionControls();
     return;

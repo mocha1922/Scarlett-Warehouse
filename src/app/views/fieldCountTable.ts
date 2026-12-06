@@ -53,18 +53,18 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     tr.hidden = ![l.lok,l.sku,l.barcode,l.nama].join(' ').toUpperCase().includes(find.value.trim().toUpperCase());
   });
   section.querySelector('#cc-grid-csv')?.addEventListener('click',()=>downloadCSVFile('cycle-count-'+session.tgl+'.csv',buildCycleCountCSV(session,data.cycleCounts,getWhMeta(wh).nama)));
-  function readActual(input: HTMLInputElement) {
+  section.addEventListener('input',event=>{
+    const input = event.target as HTMLInputElement;
     const tr = input.closest<HTMLTableRowElement>('tr[data-line]');
     if (!tr) return;
     const line = sorted[Number(tr.dataset.line)], key=cycleLineKey(line);
     if (input.value === '' || input.value === String(line.stokFisik ?? '')) drafts.delete(key);
     else drafts.set(key,{line,value:input.value,original:drafts.get(key)?.original ?? line.stokFisik ?? null});
     tr.querySelector('[data-gap]')!.textContent=gap(input.value,line.qty);
-  }
-  section.addEventListener('input',event=>readActual(event.target as HTMLInputElement));
+  });
   const found = section.querySelector<HTMLFormElement>('#cc-found');
-  function addFinding() {
-    if (!found || !found.reportValidity()) return false;
+  if (found) found.onsubmit = event=>{
+    event.preventDefault();
     const fields = new FormData(found);
     const barcode=normBarcode(fields.get('barcode')), lok=normLoc(fields.get('lok'));
     const known=filterActiveRecords(data.master).find(r=>normBarcode(r.barcode)===barcode) || [...stock.values()].find(r=>r.barcode===barcode);
@@ -73,26 +73,10 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     const line={lok,sku,barcode,nama:known?.nama || sku,qty:0};
     const key=cycleLineKey(line);
     if(rows.has(key) || stock.get(key)?.qty) {showToast('Barang sudah ada. Isi Qty Actual pada barisnya.','warn');return;}
-    drafts.set(key,{line,value,original:null});
-    found.reset();
-    return true;
-  }
-  if (found) found.onsubmit = event=>{
-    event.preventDefault();
-    if (addFinding()) renderApp();
+    drafts.set(key,{line,value,original:null}); renderApp();
   };
   section.querySelector('#cc-save-grid')?.addEventListener('click',()=>{
-    const inputs = section.querySelectorAll<HTMLInputElement>('tr[data-line] input');
-    for (const input of inputs) {
-      if (!input.reportValidity()) return;
-      readActual(input);
-    }
-    if (found && Array.from(new FormData(found).values()).some(v=>String(v).trim()) && !addFinding()) return;
-    if (!drafts.size) {
-      const alreadySaved = Array.from(inputs).some(input => input.value !== '' && !input.closest('tr')?.hidden);
-      showToast(alreadySaved ? 'Qty Actual yang terisi sudah tersimpan.' : 'Isi Qty Actual pada baris yang dihitung. Jika rak kosong, isi 0.', 'info');
-      return;
-    }
+    if (!drafts.size) {showToast('Belum ada hitungan baru','info');return;}
     const fresh=curData(), target=filterActiveRecords(fresh.cycleCounts).find(s=>s.id===session.id);
     if (wh!==appState.W.cur || !target || target.status==='SELESAI') {showToast('Sesi sudah berubah','warn');return;}
     if (!target.tgl || (fresh.cutoff && target.tgl < fresh.cutoff)) {

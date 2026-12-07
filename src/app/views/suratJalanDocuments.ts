@@ -4,7 +4,7 @@ import { buildSuratJalanRecord, getAllSuppliers, validateSuratJalanHeader } from
 import { curData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { pageHeaderHtml, showToast } from '../ui/feedback.ts';
-import { esc, fmtNum, normSku, todayISO } from '../utils/format.ts';
+import { esc, fmtNum, normSku, parseDate, todayISO } from '../utils/format.ts';
 
 export function documentNumber(row) {
   return String(row.noDoc || row.po_delivery_number || '').trim().toUpperCase();
@@ -61,7 +61,12 @@ export function renderDocumentComparison(root, d, legacy) {
     field('supplier','Supplier','text','list="sj-suppliers"') + field('plate','Plat kendaraan') +
     field('driver','Nama pengemudi') + field('sku','SKU','text','list="sj-products"') +
     field('qty','Qty SKU di surat jalan','number','min="1" step="1"') +
-    '<button class="btn btn-primary">Simpan Qty SKU</button></form></div>' +
+    '<button class="btn btn-primary">Simpan Qty SKU</button></form>' +
+    '<details><summary class="btn">Bulk Upload Surat Jalan</summary><p>Isi satu baris per No. Dokumen dan SKU.</p>' +
+    '<button type="button" class="btn" id="sj-bulk-template">Download Template Excel</button> ' +
+    '<input type="file" accept=".xlsx,.csv" id="sj-bulk-file" aria-label="File Bulk Surat Jalan"> ' +
+    '<button type="button" class="btn btn-primary" id="sj-bulk-save" disabled>Simpan Upload</button>' +
+    '<p id="sj-bulk-result" role="status"></p><div class="table-wrap" id="sj-bulk-preview"></div></details></div>' +
     '<datalist id="sj-docs">' + [...docs.keys()].map(n => '<option value="'+esc(n)+'">').join('') + '</datalist>' +
     '<datalist id="sj-products">' + master.map(m => '<option value="'+esc(m.sku)+'">'+esc(m.nama)+'</option>').join('') + '</datalist>' +
     '<datalist id="sj-suppliers">' + suppliers.map(n => '<option value="'+esc(n)+'">').join('') + '</datalist>' +
@@ -107,6 +112,97 @@ export function renderDocumentComparison(root, d, legacy) {
   showTab();
   root.querySelector('#sj-history').onclick = legacy;
   const form = root.querySelector('#sj-doc-form');
+  const headers = ['No. Dokumen','Tanggal Surat Jalan','Supplier','Plat Kendaraan','Nama Pengemudi','SKU','Qty'];
+  const file = root.querySelector('#sj-bulk-file') as HTMLInputElement;
+  const save = root.querySelector('#sj-bulk-save') as HTMLButtonElement;
+  const result = root.querySelector('#sj-bulk-result')!;
+  const preview = root.querySelector('#sj-bulk-preview')!;
+  const warehouse = appState.W.cur;
+  let uploaded: unknown[][] = [];
+  function validateUpload(data) {
+    const products = new Map(filterActiveRecords(data.master).map(p => [normSku(p.sku), p]));
+    const existing = filterActiveRecords(data.inboundRegister);
+    const done = new Set(filterActiveRecords(data.masuk).filter(isMasukAncanthoDone).map(documentNumber));
+    const seen = new Set<string>();
+    const docHeaders = new Map<string, string>();
+    return uploaded.slice(1).flatMap((cells,index) => {
+      if (!cells.some(cell => String(cell ?? '').trim())) return [];
+      const [number,date,supplier,plate,driver,skuRaw,quantity] = cells;
+      const doc = documentNumber({ noDoc:number });
+      const sku = normSku(skuRaw);
+      const qty = Number(quantity);
+      const header = validateSuratJalanHeader({tgl:parseDate(date),supplier,po_delivery_number:doc,
+        vehicle_plate_number:plate,driver_name:driver});
+      const key = JSON.stringify([doc,sku]);
+      let error = header.ok === false ? header.error : '';
+      const signature = header.ok ? JSON.stringify(header.data) : '';
+      if (!error && !products.has(sku)) error = 'SKU tidak ditemukan di Master Barang';
+      if (!error && !(qty > 0 && Number.isSafeInteger(qty))) error = 'Qty harus bilangan bulat positif';
+      if (!error && done.has(doc)) error = 'Dokumen sudah Done';
+      if (!error && (seen.has(key) || existing.some(r => documentNumber(r) === doc && normSku(r.sku) === sku))) error = 'No. Dokumen dan SKU sudah ada';
+      if (!error && docHeaders.has(doc) && docHeaders.get(doc) !== signature) error = 'Data header berbeda untuk nomor dokumen yang sama';
+      if (!error && header.ok && existing.some(r => documentNumber(r) === doc &&
+        [r.tgl,r.supplier,r.vehicle_plate_number || r.noPlat,r.driver_name || r.driver].some((v,i) =>
+          String(v || '').trim() !== [header.data.tgl,header.data.supplier,header.data.vehicle_plate_number,header.data.driver_name][i]))) error = 'Header berbeda dari surat jalan yang tersimpan';
+      seen.add(key);
+      if (header.ok && !docHeaders.has(doc)) docHeaders.set(doc, signature);
+      return [{index:index+2,doc,sku,qty,header,product:products.get(sku),error}];
+    });
+  }
+  function paintUpload(data) {
+    const rows = validateUpload(data);
+    const errors = rows.filter(row => row.error).length;
+    save.disabled = !rows.length || errors > 0;
+    result.textContent = rows.length + ' baris · ' + errors + ' perlu diperbaiki';
+    preview.innerHTML = '<table><thead><tr><th>Baris</th><th>No. Dokumen</th><th>SKU</th><th>Qty</th><th>Validasi</th></tr></thead><tbody>' +
+      rows.map(row => '<tr><td>'+row.index+'</td><td>'+esc(row.doc)+'</td><td>'+esc(row.sku)+'</td><td>'+esc(row.qty)+
+        '</td><td>'+esc(row.error || 'Siap')+'</td></tr>').join('')+'</tbody></table>';
+    return rows;
+  }
+  root.querySelector('#sj-bulk-template').onclick = () => {
+    if (typeof XLSX === 'undefined') { showToast('Excel belum siap. Coba refresh halaman.','warn'); return; }
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet([headers]),'Surat Jalan');
+    XLSX.writeFile(book,'Template-Bulk-Surat-Jalan.xlsx');
+  };
+  file.onchange = async () => {
+    uploaded = [];
+    save.disabled = true;
+    preview.innerHTML = '';
+    result.textContent = '';
+    const selected = file.files?.[0];
+    if (!selected) return;
+    try {
+      const bytes = await selected.arrayBuffer();
+      if (file.files?.[0] !== selected || !file.isConnected) return;
+      const book = XLSX.read(bytes,{type:'array',raw:true});
+      const rows = XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]],{header:1,blankrows:true}) as unknown[][];
+      if (!headers.every((title,i) => String(rows[0]?.[i] ?? '').trim().toLowerCase() === title.toLowerCase())) {
+        result.textContent = 'Susunan kolom belum sesuai template.';
+        return;
+      }
+      uploaded = rows;
+      paintUpload(curData());
+    } catch {
+      result.textContent = 'File gagal dibaca. Gunakan template Excel atau CSV.';
+    }
+  };
+  save.onclick = () => {
+    if (warehouse !== appState.W.cur) return;
+    const data = curData();
+    const rows = paintUpload(data);
+    if (!rows.length || rows.some(row => row.error)) return;
+    const added = rows.flatMap(row => row.header.ok && row.product ?
+      [buildSuratJalanRecord({...row.header.data,qty:row.qty},row.product)] : []);
+    if (added.length !== rows.length) return;
+    data.inboundRegister = [...(data.inboundRegister || []),...added];
+    recordAuditEvent(data,{module:'SURAT_JALAN',action:'BULK_UPLOAD',entityLabel:'Bulk Upload Surat Jalan',
+      summary:'Upload '+added.length+' baris Surat Jalan',after:{ids:added.map(row => row.id)}});
+    writeWarehouseData(warehouse,data);
+    suratJalanTab = 'list';
+    renderApp();
+    showToast(added.length+' baris Surat Jalan disimpan','ok');
+  };
   const f = form.elements;
   function fillHeader() {
     const row = register.find(r => documentNumber(r) === documentNumber({noDoc:f.noDoc.value}));

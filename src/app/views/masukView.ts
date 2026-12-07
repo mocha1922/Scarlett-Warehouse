@@ -121,10 +121,11 @@ export function renderMasuk(root, d) {
     '<button type="button" class="btn btn-primary btn-sm" id="masuk-export-xlsx-btn">' + iconSvg('download') + '<span>Download Excel (.xlsx)</span></button>' +
     '<button type="button" class="btn btn-sm" id="copy-masuk-btn">Salin ke Sheets</button>' +
     '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Dibuat Oleh</th><th>Barcode / Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty Stockkeeper</th><th class="right">Stock Inbound</th><th>Status &amp; Diubah (WIB)</th><th>Keterangan</th><th class="right">Aksi</th></tr></thead><tbody>';
+    '<button type="button" id="masuk-bulk-edit" class="btn btn-primary btn-sm" disabled>Bulk Edit (0)</button>' +
+    '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="masuk-check-all" aria-label="Pilih semua baris yang tampil"></th><th>Waktu (WIB)</th><th>Dibuat Oleh</th><th>Barcode / Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty Stockkeeper</th><th class="right">Stock Inbound</th><th>Status &amp; Diubah (WIB)</th><th>Keterangan</th><th class="right">Aksi</th></tr></thead><tbody>';
 
   if (shownSk.length === 0) {
-    html += '<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">Belum ada data input barang masuk.</td></tr>';
+    html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Belum ada data input barang masuk.</td></tr>';
   } else {
     shownSk.forEach(function (r) {
       var isDone = isMasukAncanthoDone(r);
@@ -139,6 +140,7 @@ export function renderMasuk(root, d) {
       var creator = getRecordCreator(r);
       var updatedTime = getRecordUpdatedTimestamp(r);
       html += '<tr' + (isEditingRow ? ' class="tr-highlight"' : '') + '>' +
+        '<td>' + (isSkRole && isDone ? '' : '<input type="checkbox" data-masuk-check="' + esc(r.id) + '" aria-label="Pilih ' + esc(r.sku) + '">') + '</td>' +
         '<td class="mono ts-cell">' + esc(txTime) + '<div>' + esc(r.noDoc || r.po_delivery_number || '') + '</div></td>' +
         '<td><strong>' + esc(creator) + '</strong></td>' +
         '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div></td>' +
@@ -170,6 +172,86 @@ export function renderMasuk(root, d) {
   html += '</tbody></table></div></div>';
 
   root.innerHTML = html;
+
+  const checks = Array.from(root.querySelectorAll('[data-masuk-check]')) as HTMLInputElement[];
+  const selectAll = byId<HTMLInputElement>('masuk-check-all')!;
+  const bulkEdit = byId<HTMLButtonElement>('masuk-bulk-edit')!;
+  function updateBulkSelection() {
+    const count = checks.filter(c => c.checked).length;
+    bulkEdit.disabled = count === 0;
+    bulkEdit.textContent = 'Bulk Edit (' + count + ')';
+    selectAll.checked = count > 0 && count === checks.length;
+    selectAll.indeterminate = count > 0 && count < checks.length;
+  }
+  selectAll.disabled = checks.length === 0;
+  selectAll.onchange = () => {
+    checks.forEach(c => { c.checked = selectAll.checked; });
+    updateBulkSelection();
+  };
+  checks.forEach(c => { c.onchange = updateBulkSelection; });
+  bulkEdit.onclick = () => {
+    const ids = new Set(checks.filter(c => c.checked).map(c => c.dataset.masukCheck));
+    const rows = shownSk.filter(r => ids.has(r.id));
+    const warehouse = appState.W.cur;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'card';
+    dialog.style.cssText = 'width:min(96vw,1100px);max-height:85vh;overflow:auto;background:var(--card,#151d2b);color:inherit';
+    const input = (name, value, attrs = '') => '<td><input class="input" aria-label="' + name + '" name="' + name +
+      '" value="' + esc(value ?? '') + '" ' + attrs + '></td>';
+    dialog.innerHTML = '<h2>Bulk Edit Barang Masuk</h2><form><div class="table-wrap"><table><thead><tr>' +
+      '<th>Barang</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
+      rows.map(r => '<tr><td>' + esc(r.nama) + '<br>' + esc(r.sku) + '</td>' +
+        input('Dokumen',r.noDoc || r.po_delivery_number,'maxlength="128"') + input('Tanggal',r.tgl,'type="date"') +
+        input('Lokasi',r.lok,'list="dl-lokasi"') + input('Expiry',r.exp,'type="date"') +
+        input('Qty',r.qty,'type="number" min="0" step="any" required') + input('Keterangan',r.ket,'maxlength="500"') +
+        '</tr>').join('') + '</tbody></table></div><button type="button" class="btn" data-cancel>Batal</button> ' +
+        '<button class="btn btn-primary">Simpan Perubahan</button></form>';
+    root.append(dialog);
+    dialog.addEventListener('close', () => dialog.remove());
+    dialog.querySelector('[data-cancel]')!.addEventListener('click', () => dialog.close());
+    dialog.querySelector('form')!.onsubmit = event => {
+      event.preventDefault();
+      if (warehouse !== appState.W.cur) return;
+      const current = curData();
+      const active = new Map(filterActiveRecords(current.masuk).map(r => [r.id,r]));
+      const edits = Array.from(dialog.querySelectorAll('tbody tr')).map((tr, i) => {
+        const [doc,date,location,expiry,qty,note] = Array.from(tr.querySelectorAll('input')).map(el => el.value);
+        const original = rows[i];
+        const target = active.get(original.id);
+        return { original, target, patch: { noDoc:doc.trim(), tgl:date, lok:normLoc(location), exp:parseExpDate(expiry) || '', qty:Number(qty), ket:note.trim() } };
+      });
+      if (edits.some(({original,target}) => !target || (getEffectiveRole() === 'stockkeeper' && isMasukAncanthoDone(target)) ||
+        JSON.stringify(original) !== JSON.stringify(target))) {
+        showToast('Ada baris yang berubah atau terkunci. Buka ulang Bulk Edit.', 'warn');
+        return;
+      }
+      if (edits.some(({original,patch}) => !(patch.qty > 0) || !Number.isFinite(patch.qty) ||
+        (original.tgl && !patch.tgl) || (original.exp && !patch.exp) ||
+        ((original.noDoc || original.po_delivery_number) && !patch.noDoc))) {
+        showToast('Qty harus lebih dari 0. Tanggal, expiry dan dokumen yang sudah terisi tidak boleh dikosongkan.', 'warn');
+        return;
+      }
+      let count = 0;
+      for (const {target,patch} of edits) {
+        if (patch.noDoc === (target.noDoc || target.po_delivery_number || '')) delete patch.noDoc;
+        if (Object.entries(patch).every(([k,v]) => (target[k] ?? '') === v)) continue;
+        const before = {...target};
+        Object.assign(target,patch);
+        stampUpdateMetadata(target,before);
+        if (target.exp) syncMasukBatchQty(current,target);
+        else current.batches = (current.batches || []).filter(b => b.masukId !== target.id);
+        recordAuditEvent(current,{module:'BARANG_MASUK',action:'UPDATE',entityId:target.id,
+          entityLabel:target.sku,summary:'Bulk Edit Barang Masuk',before,after:target});
+        count++;
+      }
+      if (count) writeWarehouseData(warehouse,current);
+      dialog.close();
+      renderApp();
+      showToast(count ? count + ' baris Barang Masuk diperbarui' : 'Tidak ada perubahan', 'ok');
+    };
+    dialog.showModal();
+  };
+
 
   var skNameEl = byId('in-sk-name');
   var bcEl = byId('in-bc');

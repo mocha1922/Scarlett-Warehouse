@@ -3849,6 +3849,44 @@ export function createApp(options?: CreateAppOptions) {
       return { role: resolveRequestRole(authState.session, pin), actor: authState.session.sub };
     },
     readState: () => readSharedWarehouseState(true),
+    applyAdjustment: async (request, actor, sessionId, save) => {
+      let record: Parameters<typeof save>[1] | null = null;
+      let error = '';
+      const outcome = await pgCasWarehouseStateWithDelta<SharedWarehouseState,DeltaLogEntry>(
+        'sgp:warehouse:state','sgp:warehouse:deltas',request.revision,false,(raw)=>{
+          const state=sanitizeWarehouseState(raw);
+          const wh=state.warehouses[request.warehouseId];
+          if(!wh){error='Gudang tidak ditemukan.';return {conflict:true};}
+          const index=getOrComputeWarehouseStockIndex(state.revision,request.warehouseId,wh);
+          const row=index.rows.find(r=>r.key===request.key);
+          if(!row||row.qty!==request.expected){error='Stok berubah. Muat ulang lokasi sebelum adjustment.';return {conflict:true};}
+          const qty=request.target-row.qty;
+          const dest=String(request.destination||'').trim().toUpperCase();
+          const today=todayServerWibISO(getNowMs());
+          if(wh.cutoff&&today<String(wh.cutoff)){error='Tanggal adjustment sebelum cutoff stok.';return {conflict:true};}
+          if(qty===0||row.qty<0||request.target<0||!Number.isSafeInteger(qty)){error='Qty adjustment tidak valid.';return {conflict:true};}
+          if(dest&&(qty>=0||dest===row.lok||!(Array.isArray(wh.lokasi)&&wh.lokasi.some(l=>String(l).trim().toUpperCase()===dest)))){error='Lokasi tujuan atau qty transfer tidak valid.';return {conflict:true};}
+          // Existing stock engine tracks SKU/location, not independently editable batch quantities.
+          // Block ambiguous batch-sensitive rows rather than silently corrupting the expiry ledger.
+          const batches=Array.isArray(wh.batches)?wh.batches.filter(isPlainObject).filter(b=>!b.deleted_at&&b.status!=='HABIS'&&Number(b.qty)>0&&String(b.sku||'').trim().toUpperCase()===row.sku):[];
+          if(batches.length){error='SKU memiliki catatan batch aktif. Gunakan transaksi existing dengan pemilihan batch agar expiry tetap akurat.';return {conflict:true};}
+          const id='ccadj_'+crypto.randomUUID();
+          const stamp=getNowMs(),timestamp=formatServerWibDateTime(stamp);
+          const kind=dest?'pindah':qty>0?'masuk':'keluar';
+          const tx={id,tgl:today,sku:row.sku,nama:row.nama,barcode:row.barcode,qty:Math.abs(qty),n:1,ket:'CYCLE COUNT '+sessionId+' | '+request.reason,by:actor,cycleCountId:sessionId,transactionType:dest?'CYCLE_COUNT_TRANSFER':'CYCLE_COUNT_ADJUSTMENT',created_by:actor,updated_by:actor,tx_at:timestamp,...(dest?{dari:row.lok,ke:dest}:{lok:row.lok})};
+          const nextWh={...wh,[kind]:[...(Array.isArray(wh[kind])?wh[kind] as unknown[]:[]),tx]};
+          const nextWarehouses=stampServerWarehouseState(state.warehouses,{...state.warehouses,[request.warehouseId]:nextWh},actor,stamp,[request.warehouseId]);
+          const nextState:SharedWarehouseState={...state,warehouses:nextWarehouses,revision:state.revision+1,updatedAt:stamp,updatedBy:actor};
+          const delta=computeSnapshotDelta(state.warehousesMeta,state.warehouses,nextState.warehousesMeta,nextState.warehouses,{preserveAuditLogs:false});
+          if(!delta){error='Tidak ada perubahan stok.';return {conflict:true};}
+          record={id,at:new Date(stamp).toISOString(),actor,warehouse:request.warehouseId,sku:row.sku,nama:row.nama,lok:row.lok,destination:dest||undefined,barcode:row.barcode,before:row.qty,after:request.target,delta:qty,reason:request.reason,kind:dest?'transfer':'adjust',area:null};
+          return {nextState,deltaEntry:{revision:nextState.revision,updatedAt:stamp,updatedBy:actor,delta},maxDeltaEntries:MAX_DELTA_LOG_ENTRIES};
+        },async(client)=>{if(!record)throw new Error('Adjustment missing');await save(client,record);}
+      );
+      if(!outcome.ok||!outcome.nextState)throw new AppHttpError(outcome.conflict?409:503,error||'Adjustment dibatalkan. Muat ulang sesi dan stok sebelum mencoba lagi.');
+      memoryWarehouseState=outcome.nextState;
+      invalidateServerStockIndexCache();
+    },
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

@@ -87,7 +87,7 @@ export function getAllowedTabsForRole(role) {
   var r = normalizeAppRole(role);
   if (r === 'stockkeeper') return ['masuk', 'keluar', 'pindah', 'stok', 'cyclecount'];
   if (r === 'admin') return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'combinedcyclecount', 'audit'];
-  return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'cyclecount', 'combinedcyclecount', 'opname', 'semua', 'analitik', 'cek', 'audit', 'gudang', 'master'];
+  return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'combinedcyclecount', 'opname', 'semua', 'analitik', 'cek', 'audit', 'gudang', 'master'];
 }
 
 function isDisallowedTransferUrl(): boolean {

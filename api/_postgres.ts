@@ -360,7 +360,8 @@ export async function pgCasWarehouseStateWithDelta<
   deltasKey: string,
   expectedRevision: number,
   forceOverwrite: boolean,
-  decideNext: (currentState: TState | null) => PgCasDeltaDecision<TState, TDeltaEntry>
+  decideNext: (currentState: TState | null) => PgCasDeltaDecision<TState, TDeltaEntry>,
+  beforeCommit?: (client: PoolClient) => Promise<void>
 ): Promise<PgCasDeltaOutcome<TState>> {
   const pool = getPool();
   if (!pool) return { ok: false, conflict: false, latestState: null };
@@ -454,6 +455,7 @@ export async function pgCasWarehouseStateWithDelta<
       );
     }
 
+    if(beforeCommit) await beforeCommit(client);
     await client.query('COMMIT');
     inTx = false;
     return { ok: true, conflict: false, latestState: nextState, nextState };

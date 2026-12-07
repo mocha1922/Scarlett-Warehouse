@@ -26,10 +26,10 @@ export function warehouseArea(warehouse: Warehouse, location: string, overrides:
   const code = normLoc(location);
   const explicit = overrides.get(JSON.stringify([warehouse, code]));
   if (explicit) return explicit;
-  if (warehouse === 'gudangBaru') return newWarehouseRacks.has(code) ? 'gudangBaru' : null;
+  if (warehouse === 'gudangBaru') return code ? 'gudangBaru' : null;
   if (/^[A-Z]02\d{2}$/.test(code) || code === 'STAGING.LT2') return 'lt2';
   if (/^[A-Z]03\d{2}$/.test(code) || code === 'STAGING.LT3') return 'lt3';
-  if (/^S[A-D]01[A-Z]\.\d{2}$/.test(code) || code === 'LANTAI 1' || code === 'STAGING.LT1') return 'lt1';
+  if (/^S[A-Z]01[A-Z]\.\d{2}$/.test(code) || code === 'LANTAI 1' || code === 'STAGING.LT1') return 'lt1';
   return null;
 }
 
@@ -66,6 +66,7 @@ export function buildPhysicalStock(master: Product[], stock: Stock[], counts: Co
   }
   for (const line of stock) {
     if (!line.qty) continue;
+    if (!Number.isSafeInteger(line.qty) || line.qty < 0) { issue('NEGATIVE_OR_INVALID_STOCK', line); continue; }
     const area = warehouseArea(line.warehouse, line.lok, overrides);
     if (area === 'exclude') continue;
     if (!area) { issue('LOCATION_MAPPING', line); continue; }

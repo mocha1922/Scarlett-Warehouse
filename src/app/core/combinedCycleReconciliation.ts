@@ -1,8 +1,8 @@
 import { buildPhysicalStock, warehouseArea } from './combinedCycleCount.ts';
 import { normLoc, normSku } from '../utils/format.ts';
 
-export type Product = { sku: string; nama: string };
-export type Stock = Product & { warehouse: 'gudangBaru' | 'gp1'; lok: string; qty: number };
+export type Product = { sku: string; nama: string; stdCtn?: number };
+export type Stock = Product & { warehouse: 'gudangBaru' | 'gp1'; lok: string; qty: number; barcode?: string; key?: string };
 export type Count = Product & { lok: string; dus: number | null; pcs: number | null; stdCtn: number };
 export type WmsLine = Product & { qty: number };
 export type Area = 'gudangBaru' | 'lt1' | 'lt2' | 'lt3' | 'exclude';
@@ -20,7 +20,7 @@ export function catalog(products: Product[]): Product[] {
   for (const p of products) {
     const sku = validSku(p.sku), nama = String(p.nama ?? '').trim(), name = normalizedName(nama);
     if (!sku || !name) continue;
-    if (!known.has(sku)) known.set(sku, {sku, nama});
+    if (!known.has(sku)) known.set(sku, {sku, nama, stdCtn:p.stdCtn||Number(nama.match(/(?:^|[-\s])(\d+)\s*X\s*\d/i)?.[1])||0});
     if (!names.has(name)) names.set(name, new Set());
     names.get(name)!.add(sku);
   }
@@ -58,7 +58,7 @@ export function defaultCounts(snapshot: Snapshot, mappings: Mapping[]): Count[] 
     if (!p) continue;
     const lok = normLoc(line.lok);
     const key = JSON.stringify([p.sku, lok]);
-    if (!rows.has(key)) rows.set(key, {...p, lok, dus: null, pcs: null, stdCtn: 0});
+    if (!rows.has(key)) rows.set(key, {...p, lok, dus: null, pcs: null, stdCtn: p.stdCtn || 0});
   }
   return [...rows.values()];
 }
@@ -81,9 +81,14 @@ export function compareLocked(report: LockedReport, master: Product[], wms: WmsL
   for (const line of wms) {
     const p = resolveProduct(master, line);
     if (!p || !Number.isSafeInteger(line.qty) || line.qty < 0) { unresolved.push(line); continue; }
-    sums.set(p.sku, (sums.get(p.sku) || 0) + line.qty);
+    const total=(sums.get(p.sku)||0)+line.qty;
+    if(!Number.isSafeInteger(total)){unresolved.push(line);continue;}
+    sums.set(p.sku,total);
   }
-  const rows = report.rows.map(row => {
+  const allRows = [...report.rows];
+  const existing = new Set(allRows.map(r=>r.sku));
+  for(const [sku] of sums) if(!existing.has(sku)){const p=master.find(x=>x.sku===sku);allRows.push({sku,nama:p?.nama||sku,gudangBaru:0,lt2:0,lt3:0,lt1:0,incomplete:true,total:null});}
+  const rows = allRows.map(row => {
     const qty = sums.get(row.sku);
     const actual = row.total === null || qty === undefined ? null : row.total - qty;
     const prev = Object.prototype.hasOwnProperty.call(previous, row.sku) ? previous[row.sku] : null;
@@ -97,8 +102,9 @@ export function compareLocked(report: LockedReport, master: Product[], wms: WmsL
 export function integerCell(value: unknown): number | null {
   if (value === null || value === undefined || String(value).trim() === '') return null;
   const s = String(value).trim();
-  if (!/^\d+$/.test(s)) throw new Error('Qty wajib bilangan bulat non-negatif: ' + s);
-  const n = Number(s);
+  const cleaned=/^\d{1,3}(?:[.,]\d{3})+$/.test(s)?s.replace(/[.,]/g,''):s;
+  if (!/^\d+$/.test(cleaned)) throw new Error('Qty wajib bilangan bulat non-negatif: ' + s);
+  const n = Number(cleaned);
   if (!Number.isSafeInteger(n)) throw new Error('Qty terlalu besar');
   return n;
 }

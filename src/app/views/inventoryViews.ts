@@ -5,7 +5,7 @@ import { openCameraScanner } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { iconSvg, openCopyTSV, openSkuDetailModal, openSkuLocationBreakdownModal, pageHeaderHtml } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
-import { addDaysISO, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, todayISO } from '../utils/format.ts';
+import { addDaysISO, classifyExpiry, stockKey, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, todayISO } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 import { registerUiCacheClearer } from '../../cloudBridge.ts';
 
@@ -386,6 +386,9 @@ function buildPaginationBarHtml(
 }
 
 // === HALAMAN 7: STOK ===
+let showStockExpiry = false;
+let stockExpiryFilter = 'all';
+
 export function renderStok(root, d, an) {
   var canViewStockHistory = getEffectiveRole() !== 'stockkeeper';
   var activeViewTab = appState.stokViewTab === 'sku' ? 'sku' : 'lokasi';
@@ -397,10 +400,11 @@ export function renderStok(root, d, an) {
   var allCats = Array.from(catSet).sort(function (a, b) { return a.localeCompare(b); });
   if (appState.stokCategoryFilter && allCats.indexOf(appState.stokCategoryFilter) < 0) appState.stokCategoryFilter = '';
 
+  const expiryButton = '<button type="button" class="seg-btn" id="stock-expiry-open">Cek Expiry</button>';
   var viewSwitcherHtml = '<div class="seg-group" role="tablist" aria-label="Tampilan Stock Aktif">' +
     '<button type="button" class="seg-btn' + (activeViewTab === 'lokasi' ? ' active' : '') + '" data-stok-view="lokasi">Stok Per Lokasi</button>' +
     '<button type="button" class="seg-btn' + (activeViewTab === 'sku' ? ' active' : '') + '" data-stok-view="sku">ALL STOCK PER SKU</button>' +
-    '</div>';
+    expiryButton + '</div>';
 
   var html = pageHeaderHtml(
     canViewStockHistory ? 'Stok Gudang' : 'Stok Aktif',
@@ -415,6 +419,33 @@ export function renderStok(root, d, an) {
   }
   if (appState.sharedSyncState.lastError) {
     html += '<div class="inline-alert warn" style="margin-bottom:14px">Info Sinkronisasi: ' + esc(appState.sharedSyncState.lastError) + '</div>';
+  }
+
+  if (showStockExpiry) {
+    const batches = (an.batchRows || []).map(batch => ({
+      batch,
+      info: classifyExpiry(batch.exp, 7),
+      stock: an.stockMap[stockKey(batch.lok, batch.sku, batch.barcode)]?.qty || 0
+    })).filter(row => row.stock > 0 && row.info.isAlert &&
+      (stockExpiryFilter === 'all' || (row.info.status === 'expired') === (stockExpiryFilter === 'expired')));
+    root.innerHTML = pageHeaderHtml('Cek Expiry', 'Lihat batch dengan stok di rak yang sudah expired atau akan expired dalam kurang dari 7 bulan.',
+      '<button type="button" class="btn" id="stock-expiry-back">Kembali ke Stok Aktif</button>') +
+      '<div class="card"><label for="stock-expiry-filter">Status Expiry</label><select class="input" id="stock-expiry-filter">' +
+      '<option value="all">Semua peringatan</option><option value="expired">Sudah Expired</option><option value="soon">Kurang dari 7 Bulan</option></select>' +
+      '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>SKU / Barcode</th><th>Barang</th><th>Batch</th><th>Expiry Date</th><th>Stok Rak</th><th>Status Expiry</th></tr></thead><tbody>' +
+      (batches.map(({batch,info,stock}) => '<tr><td>' + esc(batch.lok) + '</td><td>' + esc(batch.sku) + ' / ' +
+        esc(batch.barcode || '—') + '</td><td>' + esc(batch.nama) + '</td><td>' + esc(batch.batch || '—') +
+        '</td><td>' + esc(batch.exp) + '</td><td>' + fmtNum(stock) + '</td><td><span class="badge ' + info.badgeCls +
+        '">' + esc(info.label) + '</span></td></tr>').join('') ||
+        '<tr><td colspan="7">Tidak ada stok yang cocok dengan status ini.</td></tr>') + '</tbody></table></div></div>';
+    const filter = byId('stock-expiry-filter');
+    filter.value = stockExpiryFilter;
+    filter.onchange = () => { stockExpiryFilter = filter.value; renderApp(); };
+    byId('stock-expiry-back').onclick = () => { showStockExpiry = false; renderApp(); };
+    return;
+  }
+  function wireExpiryButton() {
+    byId('stock-expiry-open').onclick = () => { showStockExpiry = true; renderApp(); };
   }
 
   try {
@@ -658,7 +689,8 @@ export function renderStok(root, d, an) {
         });
       };
 
-      root.querySelectorAll('[data-stok-view]').forEach(function (btn) {
+      wireExpiryButton();
+    root.querySelectorAll('[data-stok-view]').forEach(function (btn) {
         btn.addEventListener('click', function () {
           appState.stokViewTab = btn.getAttribute('data-stok-view') === 'sku' ? 'sku' : 'lokasi';
           renderApp();
@@ -990,6 +1022,7 @@ export function renderStok(root, d, an) {
       updateStokTableInPlace();
     }, 250);
 
+    wireExpiryButton();
     root.querySelectorAll('[data-stok-view]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         appState.stokViewTab = btn.getAttribute('data-stok-view') === 'sku' ? 'sku' : 'lokasi';

@@ -196,14 +196,14 @@ export function renderMasuk(root, d) {
     const dialog = document.createElement('dialog');
     dialog.className = 'card';
     dialog.style.cssText = 'width:min(96vw,1100px);max-height:85vh;overflow:auto;background:var(--card,#151d2b);color:inherit';
-    const input = (name, value, attrs = '') => '<td><input class="input" aria-label="' + name + '" name="' + name +
-      '" value="' + esc(value ?? '') + '" ' + attrs + '></td>';
+    const input = (name, value, attrs = '', prior = '') => '<td><input class="input" style="min-width:8rem" aria-label="' + name + '" name="' + name +
+      '" value="' + esc(value ?? '') + '" ' + attrs + '>' + prior + '</td>';
     dialog.innerHTML = '<h2>Bulk Edit Barang Masuk</h2><form><div class="table-wrap"><table><thead><tr>' +
       '<th>Barang</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
       rows.map(r => '<tr><td>' + esc(r.nama) + '<br>' + esc(r.sku) + '</td>' +
         input('Dokumen',r.noDoc || r.po_delivery_number,'maxlength="128"') + input('Tanggal',r.tgl,'type="date"') +
-        input('Lokasi',r.lok,'list="dl-lokasi"') + input('Expiry',r.exp,'type="date"') +
-        input('Qty',r.qty,'type="number" min="0" step="any" required') + input('Keterangan',r.ket,'maxlength="500"') +
+        input('Lokasi',r.lok,'list="dl-lokasi"','<small>Awal: ' + esc(r.lok || 'Belum diisi') + '</small>') + input('Expiry',r.exp,'type="date"') +
+        input('Qty',r.qty,'inputmode="decimal"','<small>Awal: ' + fmtNum(r.qty) + '</small>') + input('Keterangan',r.ket,'maxlength="500"') +
         '</tr>').join('') + '</tbody></table></div><button type="button" class="btn" data-cancel>Batal</button> ' +
         '<button class="btn btn-primary">Simpan Perubahan</button></form>';
     root.append(dialog);
@@ -215,20 +215,23 @@ export function renderMasuk(root, d) {
       const current = curData();
       const active = new Map(filterActiveRecords(current.masuk).map(r => [r.id,r]));
       const edits = Array.from(dialog.querySelectorAll('tbody tr')).map((tr, i) => {
-        const [doc,date,location,expiry,qty,note] = Array.from(tr.querySelectorAll('input')).map(el => el.value);
+        const keys = ['noDoc', 'tgl', 'lok', 'exp', 'qty', 'ket'];
+        const convert = [v => v.trim(), v => v, normLoc, parseExpDate, v => Number(v.trim().replace(',', '.')), v => v.trim()];
+        const patch: Record<string, any> = {};
+        Array.from(tr.querySelectorAll('input')).forEach((el, index) => {
+          if (el.value !== el.defaultValue) patch[keys[index]] = convert[index](el.value);
+        });
         const original = rows[i];
-        const target = active.get(original.id);
-        return { original, target, patch: { noDoc:doc.trim(), tgl:date, lok:normLoc(location), exp:parseExpDate(expiry) || '', qty:Number(qty), ket:note.trim() } };
+        return { original, target: active.get(original.id), patch };
       });
       if (edits.some(({original,target}) => !target || (getEffectiveRole() === 'stockkeeper' && isMasukAncanthoDone(target)) ||
         JSON.stringify(original) !== JSON.stringify(target))) {
         showToast('Ada baris yang berubah atau terkunci. Buka ulang Bulk Edit.', 'warn');
         return;
       }
-      if (edits.some(({original,patch}) => !(patch.qty > 0) || !Number.isFinite(patch.qty) ||
-        (original.tgl && !patch.tgl) || (original.exp && !patch.exp) ||
-        ((original.noDoc || original.po_delivery_number) && !patch.noDoc))) {
-        showToast('Qty harus lebih dari 0. Tanggal, expiry dan dokumen yang sudah terisi tidak boleh dikosongkan.', 'warn');
+      if (edits.some(({patch}) => ('qty' in patch && (!(patch.qty > 0) || !Number.isFinite(patch.qty))) ||
+        ['tgl', 'exp', 'noDoc', 'lok'].some(key => key in patch && !patch[key]))) {
+        showToast('Qty harus lebih dari 0. Isi kembali lokasi, tanggal, expiry, atau dokumen yang kamu ubah.', 'warn');
         return;
       }
       let count = 0;
@@ -238,8 +241,7 @@ export function renderMasuk(root, d) {
         const before = {...target};
         Object.assign(target,patch);
         stampUpdateMetadata(target,before);
-        if (target.exp) syncMasukBatchQty(current,target);
-        else current.batches = (current.batches || []).filter(b => b.masukId !== target.id);
+        if (target.exp && ['tgl', 'lok', 'exp', 'qty'].some(key => key in patch)) syncMasukBatchQty(current,target);
         recordAuditEvent(current,{module:'BARANG_MASUK',action:'UPDATE',entityId:target.id,
           entityLabel:target.sku,summary:'Bulk Edit Barang Masuk',before,after:target});
         count++;

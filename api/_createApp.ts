@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { mountCombinedCycleCount } from './_combinedCycleCount.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -3838,6 +3839,17 @@ export function createApp(options?: CreateAppOptions) {
       res.send(body);
     })
   );
+
+  mountCombinedCycleCount(app, {
+    authorize: async (req) => {
+      const authState = await getAppAuthSessionIfAllowed(req);
+      if (!authState.satisfied || !authState.session) return null;
+      const secret = await getSessionSecretAsync();
+      const pin = verifySessionToken(extractPinToken(req), secret, authState.session.sub);
+      return { role: resolveRequestRole(authState.session, pin), actor: authState.session.sub };
+    },
+    readState: () => readSharedWarehouseState(true),
+  });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return;

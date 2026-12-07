@@ -78,6 +78,7 @@ export const ICONS: Record<string, string> = {
   pindah:
     '<path d="M5 9l-3 3 3 3"/><path d="M9 5l3-3 3 3"/><path d="M15 19l-3 3-3-3"/><path d="M19 9l3 3-3 3"/><path d="M2 12h20"/><path d="M12 2v20"/>',
   opname: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6"/><path d="m9 13 2 2 4-4"/>',
+  combinedcyclecount: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6"/><path d="m9 13 2 2 4-4"/>',
   cyclecount:
     '<circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/><path d="M12 3v2"/><path d="M12 19v2"/><path d="M3 12h2"/><path d="M19 12h2"/>',
   stok:

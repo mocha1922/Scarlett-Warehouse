@@ -77,6 +77,10 @@ const LAZY_VIEW_LOADERS: Record<string, () => Promise<ViewRenderer>> = {
     const m = await import('./views/opnameView.ts');
     return (root, d, an) => m.renderOpname(root, d, an);
   },
+  combinedcyclecount: async () => {
+    const m = await import('./views/combinedCycleCountView.ts');
+    return (root) => m.renderCombinedCycleCount(root);
+  },
   cyclecount: async () => {
     const m = await import('./views/cycleCountView.ts');
     return (root, d, an) => m.renderCycleCount(root, d, an);

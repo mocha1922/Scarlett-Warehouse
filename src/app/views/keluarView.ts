@@ -105,7 +105,7 @@ export function renderKeluar(root, d, an) {
       '<div id="out-product-status" class="muted" style="font-size:12px;margin-top:4px" aria-live="polite"></div></div>' +
       '<div class="field"><label for="out-sku">SKU</label><input id="out-sku" class="input mono" readonly /></div>' +
       '<div class="field span-2"><label for="out-bc">Barcode</label><input id="out-bc" type="text" class="input mono" readonly placeholder="Otomatis dari barang di lokasi" /><div id="out-prod-preview" class="muted" style="font-size:12px;margin-top:4px"></div></div>' +
-      '<div class="field"><label for="out-exp">Expiry Date</label><input id="out-exp" type="text" class="input mono" readonly placeholder="Otomatis dari batch Barang Masuk" /></div>' +
+      '<div class="field"><label for="out-exp">Expiry Date</label><select id="out-exp" class="input"></select><small>FEFO hanya saran. Pilih expiry sesuai batch fisik.</small></div>' +
       '<div class="field"><label for="out-qty">Qty</label><input id="out-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
       '<div class="field"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
       '<button type="submit" class="btn btn-primary">' + (editItem ? 'Simpan Perubahan' : 'Simpan Barang Keluar') + '</button>' +
@@ -276,22 +276,27 @@ export function renderKeluar(root, d, an) {
     function selectLocationProduct(product) {
       selectedProduct = product || null;
       bcEl.value = product ? product.barcode : '';
-      expEl.value = resolveOutboundExpiry(product);
+      const dates = outboundDates(product);
+      const saved = product && editItem && normLoc(editItem.lok) === normLoc(lokEl.value) &&
+        normSku(editItem.sku) === product.sku && normBarcode(editItem.barcode) === product.barcode
+        ? parseExpDate(editItem.exp) : '';
+      expEl.replaceChildren(...dates.map((date, i) => new Option(date + (i === 0 ? ' · Saran FEFO' : ''), date)));
+      if (saved && !dates.includes(saved)) expEl.add(new Option(saved + ' · Tercatat', saved));
+      if (saved) expEl.value = saved;
+      if (!expEl.options.length) expEl.add(new Option('Belum ada data expiry', ''));
+      expEl.disabled = expEl.options.length < 2;
     }
 
-    function resolveOutboundExpiry(product) {
-      if (!product) return '';
-      var location = normLoc(lokEl.value);
-      if (editItem && editItem.exp && normLoc(editItem.lok) === location &&
-          normSku(editItem.sku) === product.sku && normBarcode(editItem.barcode) === product.barcode) {
-        return parseExpDate(editItem.exp);
-      }
-      var batch = (computeWarehouseAnalysis(curData()).batchRows || []).filter(function (row) {
-        return normLoc(row.lok) === location && normSku(row.sku) === product.sku && row.qty > 0 && row.exp &&
-          (!product.barcode || normBarcode(row.barcode) === product.barcode);
-      }).sort(function (first, second) { return first.exp.localeCompare(second.exp); })[0];
-      return batch ? batch.exp : '';
+    function outboundDates(product) {
+      if (!product) return [];
+      const dates = (computeWarehouseAnalysis(curData()).batchRows || []).filter(row =>
+        normLoc(row.lok) === normLoc(lokEl.value) && normSku(row.sku) === product.sku && row.qty > 0 && row.exp &&
+        (!product.barcode || normBarcode(row.barcode) === product.barcode)
+      ).map(row => String(row.exp));
+      return [...new Set<string>(dates)].sort();
     }
+
+    expEl.addEventListener('change', updateLiveStatus);
 
     productEl.addEventListener('change', function () {
       selectLocationProduct(productEl.value === '' ? null : locationProducts[Number(productEl.value)]);
@@ -493,7 +498,7 @@ export function renderKeluar(root, d, an) {
       e.preventDefault();
       var skName = String(skNameEl.value || '').trim();
       var lok = normLoc(lokEl.value);
-      var exp = resolveOutboundExpiry(selectedProduct);
+      var exp = parseExpDate(expEl.value);
       var qty = parseQty(qtyEl.value);
 
       if (!skName) { playBeep(false); showToast('Nama Stockkeeper wajib diisi', 'warn'); skNameEl.focus(); return; }

@@ -17,6 +17,10 @@ let masukRole = 'stockkeeper';
 
 
 
+function expiryInputValue(value: unknown) {
+  return String(value ?? '').replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$3/$2/$1');
+}
+
 export function renderMasuk(root, d) {
   var activeMaster = filterActiveRecords(d.master);
   var locOpts = d.lokasi.map(function (l) { return '<option value="' + esc(l) + '">'; }).join('');
@@ -73,7 +77,7 @@ export function renderMasuk(root, d) {
     '<div class="field"><label for="in-sku">SKU</label><input id="in-sku" class="input mono" required value="' + esc(editItem ? editItem.sku : '') + '" /></div>' +
     '<div class="field"><label for="in-product">Nama Barang</label><input id="in-product" class="input" required value="' + esc(editItem ? editItem.nama : '') + '" /></div>' +
     '<div class="field"><label for="in-lok">Lokasi (opsional)</label><input id="in-lok" type="text" class="input" list="dl-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Bisa diisi nanti" autocomplete="off" /></div>' +
-    '<div class="field"><label for="in-exp">Expiry Date</label><input id="in-exp" type="date" required class="input" value="' + esc(defaultExp) + '" /></div>' +
+    '<div class="field"><label for="in-exp">Expiry Date</label><input id="in-exp" type="text" placeholder="dd/mm/yyyy" autocomplete="off" required class="input" value="' + esc(expiryInputValue(defaultExp)) + '" /></div>' +
     '<div class="field"><label for="in-qty">Qty</label><input id="in-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
     '<div class="field span-2"><label for="in-ket">Keterangan (opsional)</label><input id="in-ket" class="input" maxlength="500" value="' + esc(editItem ? editItem.ket || '' : '') + '" /></div>' +
     '<div class="field"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
@@ -202,7 +206,7 @@ export function renderMasuk(root, d) {
       '<th>Barang</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
       rows.map(r => '<tr><td>' + esc(r.nama) + '<br>' + esc(r.sku) + '</td>' +
         input('Dokumen',r.noDoc || r.po_delivery_number,'maxlength="128"') + input('Tanggal',r.tgl,'type="date"') +
-        input('Lokasi',r.lok,'list="dl-lokasi"','<small>Awal: ' + esc(r.lok || 'Belum diisi') + '</small>') + input('Expiry',r.exp,'type="date"') +
+        input('Lokasi',r.lok,'list="dl-lokasi"','<small>Awal: ' + esc(r.lok || 'Belum diisi') + '</small>') + input('Expiry',expiryInputValue(r.exp),'placeholder="dd/mm/yyyy" autocomplete="off"') +
         input('Qty',r.qty,'inputmode="decimal"','<small>Awal: ' + fmtNum(r.qty) + '</small>') + input('Keterangan',r.ket,'maxlength="500"') +
         '</tr>').join('') + '</tbody></table></div><button type="button" class="btn" data-cancel>Batal</button> ' +
         '<button class="btn btn-primary">Simpan Perubahan</button></form>';

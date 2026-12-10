@@ -1,4 +1,4 @@
-import { filterActiveRecords, formatWibDateTime, recordAuditEvent, stampUpdateMetadata } from '../core/auditTimestamp.ts';
+import { filterActiveRecords, formatWibDateTime, recordAuditEvent, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { buildSuratJalanRecord, getAllSuppliers, validateSuratJalanHeader } from '../core/suratJalan.ts';
 import { curData, writeWarehouseData } from '../core/warehouseRegistry.ts';
@@ -74,7 +74,7 @@ export function renderDocumentComparison(root, d, legacy) {
   const missing = receipts.filter(r => !documentNumber(r)).length;
   if (missing) html += '<p>'+fmtNum(missing)+' baris Barang Masuk belum punya nomor dokumen.</p>';
   if (!docs.size) html += '<p>Belum ada dokumen.</p>';
-  html += '<div class="table-wrap"><table><thead><tr><th>No. Dokumen</th><th>Tanggal Surat Jalan</th><th>Tanggal Barang Masuk</th><th>Jumlah SKU</th><th>Status</th></tr></thead><tbody>';
+  html += '<div class="table-wrap"><table><thead><tr><th>No. Dokumen</th><th>Tanggal Surat Jalan</th><th>Tanggal Barang Masuk</th><th>Jumlah SKU</th><th>Status</th><th>Aksi</th></tr></thead><tbody>';
   for (const [doc, items] of docs) {
     const rows = [...items.entries()];
     const matched = rows.every(([,v]) => v.expected > 0 && v.expected === v.received);
@@ -85,8 +85,10 @@ export function renderDocumentComparison(root, d, legacy) {
     html += '<tr><td><button type="button" class="btn btn-sm" data-sj-detail aria-expanded="false">' + esc(doc) + '</button></td><td>' +
       displayDates(sjDates.get(doc), 'Belum ada Surat Jalan') + '</td><td>' +
       displayDates(receiptDates.get(doc), 'Belum ada penerimaan') + '</td><td>' + rows.length +
-      '</td><td>' + status + '</td></tr>' +
-      '<tr hidden><td colspan="5"><div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
+      '</td><td>' + status + '</td><td>' + (sjDates.has(doc) || register.some(r => documentNumber(r) === doc)
+        ? '<button type="button" class="btn btn-sm" data-sj-edit="'+esc(doc)+'">Edit</button> ' +
+          '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="'+esc(doc)+'">Hapus</button>' : '') + '</td></tr>' +
+      '<tr hidden><td colspan="6"><div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
       rows.map(([sku,v]) => '<tr><td>'+esc(sku)+'</td><td>'+esc(v.nama)+'</td><td>'+fmtNum(v.expected)+'</td><td>'+fmtNum(v.received)+'</td><td>'+fmtNum(v.received-v.expected)+'</td></tr>').join('')+
       '</tbody></table></div>'+(matched && pending ? '<button class="btn btn-primary" data-done="'+esc(doc)+'">Submit Done</button>' : '')+'</td></tr>';
   }
@@ -203,6 +205,91 @@ export function renderDocumentComparison(root, d, legacy) {
     renderApp();
     showToast(added.length+' baris Surat Jalan disimpan','ok');
   };
+  function editableDocument(doc: string) {
+    if (appState.W.cur !== warehouse) return;
+    const data = curData();
+    if (filterActiveRecords(data.masuk).some(r => documentNumber(r) === doc && isMasukAncanthoDone(r))) {
+      showToast('Batalkan status Done sebelum mengoreksi surat jalan ini.', 'warn');
+      return;
+    }
+    const lines = filterActiveRecords(data.inboundRegister).filter(r => documentNumber(r) === doc);
+    if (lines.length) return { data, lines };
+    showToast('Surat jalan sudah berubah. Buka ulang daftar.', 'warn');
+  }
+  root.querySelectorAll('[data-sj-delete]').forEach(button => {
+    button.onclick = () => {
+      const doc = button.dataset.sjDelete;
+      if (!window.confirm('Hapus Surat Jalan ' + doc + ' beserta semua baris SKU? Barang Masuk tetap tercatat.')) return;
+      const current = editableDocument(doc);
+      if (!current) return;
+      for (const row of current.lines) {
+        const before = {...row};
+        stampSoftDeleteMetadata(row);
+        recordAuditEvent(current.data,{module:'SURAT_JALAN',action:'SOFT_DELETE',entityId:row.id,
+          entityLabel:doc,summary:'Hapus baris Surat Jalan '+doc,before,after:row});
+      }
+      writeWarehouseData(warehouse,current.data);
+      renderApp();
+      showToast('Surat Jalan dihapus','ok');
+    };
+  });
+  root.querySelectorAll('[data-sj-edit]').forEach(button => {
+    button.onclick = () => {
+      const doc = button.dataset.sjEdit;
+      const current = editableDocument(doc);
+      if (!current) return;
+      const original = JSON.stringify(current.lines);
+      const first = current.lines[0];
+      const dialog = document.createElement('dialog');
+      dialog.className = 'card';
+      dialog.style.cssText = 'width:min(94vw,760px);max-height:85vh;overflow:auto';
+      const attr = value => 'value="' + esc(value ?? '') + '"';
+      dialog.innerHTML = '<h2>Edit Surat Jalan</h2><form><div class="form-grid">' +
+        field('doc','No. Dokumen','text',attr(doc)+' maxlength="128"') +
+        field('tgl','Tanggal Surat Jalan','date',attr(first.tgl)) +
+        field('supplier','Supplier','text',attr(first.supplier)) +
+        field('plate','Plat Kendaraan','text',attr(first.vehicle_plate_number || first.noPlat)) +
+        field('driver','Nama Pengemudi','text',attr(first.driver_name || first.driver)) + '</div>' +
+        '<p>Jika nomor dokumen diubah, cocokkan juga No. Dokumen di Barang Masuk.</p>' +
+        '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Qty Surat Jalan</th></tr></thead><tbody>' +
+        current.lines.map(row => '<tr><td>'+esc(row.sku)+' · '+esc(row.nama)+'</td><td><input class="input" type="number" min="1" step="1" required aria-label="Qty '+esc(row.sku)+'" data-sj-qty '+attr(row.qty)+'></td></tr>').join('') +
+        '</tbody></table></div><button type="button" class="btn" data-cancel>Batal</button> <button class="btn btn-primary">Simpan Perubahan</button></form>';
+      root.append(dialog);
+      dialog.onclose = () => dialog.remove();
+      dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+      const editor = dialog.querySelector('form')!;
+      editor.onsubmit = event => {
+        event.preventDefault();
+        const latest = editableDocument(doc);
+        if (!latest || JSON.stringify(latest.lines) !== original) {
+          showToast('Data berubah. Buka ulang editor.', 'warn'); return;
+        }
+        const values = new FormData(editor);
+        const nextDoc = documentNumber({noDoc:values.get('doc')});
+        const header = validateSuratJalanHeader({tgl:values.get('tgl'),supplier:values.get('supplier'),
+          po_delivery_number:nextDoc,vehicle_plate_number:values.get('plate'),driver_name:values.get('driver')});
+        if (header.ok === false) {showToast(header.error,'warn');return;}
+        if (nextDoc !== doc && filterActiveRecords(latest.data.inboundRegister).some(r => documentNumber(r) === nextDoc)) {
+          showToast('Nomor dokumen tujuan sudah dipakai.', 'warn');return;
+        }
+        const quantities = Array.from(dialog.querySelectorAll<HTMLInputElement>('[data-sj-qty]'), input => Number(input.value));
+        if (quantities.some(qty => !Number.isSafeInteger(qty) || qty <= 0)) {
+          showToast('Qty harus bilangan bulat positif.', 'warn');return;
+        }
+        latest.lines.forEach((row,index) => {
+          const before = {...row};
+          Object.assign(row,buildSuratJalanRecord({...header.data,qty:quantities[index]},row,row));
+          recordAuditEvent(latest.data,{module:'SURAT_JALAN',action:'UPDATE',entityId:row.id,
+            entityLabel:nextDoc,summary:'Koreksi Surat Jalan '+doc,before,after:row});
+        });
+        writeWarehouseData(warehouse,latest.data);
+        dialog.close();
+        renderApp();
+        showToast('Surat Jalan diperbarui','ok');
+      };
+      dialog.showModal();
+    };
+  });
   const f = form.elements;
   function fillHeader() {
     const row = register.find(r => documentNumber(r) === documentNumber({noDoc:f.noDoc.value}));

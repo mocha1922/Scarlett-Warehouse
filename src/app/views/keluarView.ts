@@ -73,7 +73,7 @@ export function renderKeluar(root, d, an) {
 
     var defaultSk = editItem ? (editItem.by || '') : (appState.keluarStockkeeperName || appState.masukStockkeeperName || appState.W.user || '');
     var defaultLok = editItem ? (editItem.lok || '') : (pre && pre.lok ? normLoc(pre.lok) : (appState.scanPref.lockLoc ? appState.scanPref.lastLoc : ''));
-    var defaultExp = editItem ? (editItem.exp || '') : (pre && pre.exp ? pre.exp : '');
+    
     var defaultQty = editItem ? String(editItem.qty || '') : (pre && pre.qty ? String(pre.qty) : '');
     var latestRow = isSkOut ? allKeluar.find(function (r) { return !isMasukAncanthoDone(r); }) : (allKeluar[0] || null);
     var rapidOutRow = (!editItem && appState.lastRapidKeluarId)
@@ -105,7 +105,7 @@ export function renderKeluar(root, d, an) {
       '<div id="out-product-status" class="muted" style="font-size:12px;margin-top:4px" aria-live="polite"></div></div>' +
       '<div class="field"><label for="out-sku">SKU</label><input id="out-sku" class="input mono" readonly /></div>' +
       '<div class="field span-2"><label for="out-bc">Barcode</label><input id="out-bc" type="text" class="input mono" readonly placeholder="Otomatis dari barang di lokasi" /><div id="out-prod-preview" class="muted" style="font-size:12px;margin-top:4px"></div></div>' +
-      '<div class="field"><label for="out-exp">Expiry Date</label><input id="out-exp" type="date" class="input" value="' + esc(defaultExp) + '" /></div>' +
+      '<div class="field"><label for="out-exp">Expiry Date</label><input id="out-exp" type="text" class="input mono" readonly placeholder="Otomatis dari batch Barang Masuk" /></div>' +
       '<div class="field"><label for="out-qty">Qty</label><input id="out-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
       '<div class="field"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
       '<button type="submit" class="btn btn-primary">' + (editItem ? 'Simpan Perubahan' : 'Simpan Barang Keluar') + '</button>' +
@@ -262,8 +262,7 @@ export function renderKeluar(root, d, an) {
         return row.sku === product.sku && row.barcode === product.barcode;
       }) : -1;
       if (index >= 0) {
-        selectedProduct = locationProducts[index];
-        bcEl.value = selectedProduct.barcode || '';
+        selectLocationProduct(locationProducts[index]);
       } else {
         selectLocationProduct(null);
       }
@@ -277,14 +276,21 @@ export function renderKeluar(root, d, an) {
     function selectLocationProduct(product) {
       selectedProduct = product || null;
       bcEl.value = product ? product.barcode : '';
-      expEl.value = '';
-      if (!product) return;
+      expEl.value = resolveOutboundExpiry(product);
+    }
+
+    function resolveOutboundExpiry(product) {
+      if (!product) return '';
       var location = normLoc(lokEl.value);
-      var batch = (an.batchRows || []).filter(function (row) {
+      if (editItem && editItem.exp && normLoc(editItem.lok) === location &&
+          normSku(editItem.sku) === product.sku && normBarcode(editItem.barcode) === product.barcode) {
+        return parseExpDate(editItem.exp);
+      }
+      var batch = (computeWarehouseAnalysis(curData()).batchRows || []).filter(function (row) {
         return normLoc(row.lok) === location && normSku(row.sku) === product.sku && row.qty > 0 && row.exp &&
           (!product.barcode || normBarcode(row.barcode) === product.barcode);
       }).sort(function (first, second) { return first.exp.localeCompare(second.exp); })[0];
-      if (batch) expEl.value = batch.exp;
+      return batch ? batch.exp : '';
     }
 
     productEl.addEventListener('change', function () {
@@ -310,8 +316,6 @@ export function renderKeluar(root, d, an) {
           locChipsEl.querySelectorAll('[data-pick-out-loc]').forEach(function (chip) {
             chip.addEventListener('click', function () {
               lokEl.value = chip.getAttribute('data-pick-out-loc');
-              var chipExp = chip.getAttribute('data-pick-out-exp') || '';
-              expEl.value = chipExp;
               syncLocationProducts(false);
               if (appState.scanPref.lockLoc) appState.scanPref.lastLoc = normLoc(lokEl.value);
               updateLiveStatus();
@@ -451,8 +455,6 @@ export function renderKeluar(root, d, an) {
       updateLiveStatus();
     });
     qtyEl.addEventListener('input', updateLiveStatus);
-    expEl.addEventListener('change', updateLiveStatus);
-    expEl.addEventListener('input', updateLiveStatus);
 
     lokEl.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') {
@@ -491,7 +493,7 @@ export function renderKeluar(root, d, an) {
       e.preventDefault();
       var skName = String(skNameEl.value || '').trim();
       var lok = normLoc(lokEl.value);
-      var exp = parseExpDate(expEl.value);
+      var exp = resolveOutboundExpiry(selectedProduct);
       var qty = parseQty(qtyEl.value);
 
       if (!skName) { playBeep(false); showToast('Nama Stockkeeper wajib diisi', 'warn'); skNameEl.focus(); return; }

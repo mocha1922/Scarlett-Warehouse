@@ -71,7 +71,7 @@ export function renderDocumentComparison(root, d, legacy) {
     '<datalist id="sj-docs">' + [...docs.keys()].map(n => '<option value="'+esc(n)+'">').join('') + '</datalist>' +
     '<datalist id="sj-products">' + master.map(m => '<option value="'+esc(m.sku)+'">'+esc(m.nama)+'</option>').join('') + '</datalist>' +
     '<datalist id="sj-suppliers">' + suppliers.map(n => '<option value="'+esc(n)+'">').join('') + '</datalist>' +
-    '<div class="card" data-sj-panel="list"><h2>Daftar Surat Jalan</h2>';
+    '<div class="card" data-sj-panel="list"><h2>Daftar Surat Jalan</h2><button type="button" class="btn" id="sj-export">Download Excel</button>';
   const missing = receipts.filter(r => !documentNumber(r)).length;
   if (missing) html += '<p>'+fmtNum(missing)+' baris Barang Masuk belum punya nomor dokumen.</p>';
   html += '<div class="form-grid"><label class="field">Cari nama barang atau SKU<input id="sj-find" class="input" type="search"></label>' +
@@ -125,6 +125,42 @@ export function renderDocumentComparison(root, d, legacy) {
   }
   [find, kind, from, to].forEach(input => input.addEventListener('input', filterDocuments));
   filterDocuments();
+  root.querySelector('#sj-export').onclick = () => {
+    if (typeof XLSX === 'undefined') { showToast('Excel belum siap. Coba refresh halaman.', 'warn'); return; }
+    const visible = [...root.querySelectorAll<HTMLTableRowElement>('[data-sj-doc]')].filter(row => !row.hidden);
+    if (!visible.length) { showToast('Tidak ada dokumen yang cocok dengan filter.', 'warn'); return; }
+    const selected = new Map(visible.map(row => [row.dataset.sjDoc, new Set(
+      [...row.nextElementSibling!.querySelectorAll<HTMLTableRowElement>('[data-sj-item]')]
+        .filter(item => !item.hidden).map(item => item.cells[0].textContent || '')
+    )]));
+    const included = row => selected.get(documentNumber(row))?.has(normSku(row.sku || row.barcode));
+    const sortDate = (a,b) => String(a.tgl || '').localeCompare(String(b.tgl || ''));
+    const book = XLSX.utils.book_new();
+    function sheet(name, headers, rows, widths) {
+      const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+      ws['!cols'] = widths.map(wch => ({wch}));
+      ws['!autofilter'] = {ref: ws['!ref']};
+      XLSX.utils.book_append_sheet(book,ws,name);
+    }
+    sheet('Surat Jalan', ['Tanggal Surat Jalan','No. Dokumen','SKU','Nama Barang','Qty SJ','Supplier','Plat','Pengemudi','Keterangan'],
+      register.filter(included).sort(sortDate).map(r => [r.tgl, documentNumber(r), r.sku, r.nama, Number(r.qty || 0),
+        r.supplier, r.vehicle_plate_number || r.noPlat, r.driver_name || r.driver, r.ket || '']),
+      [21,22,15,45,12,25,16,24,40]);
+    sheet('Barang Masuk',['Tanggal Barang Masuk','No. Dokumen','SKU','Nama Barang','Qty Masuk','Lokasi','Keterangan'],
+      receipts.filter(included).sort(sortDate).map(r => [r.tgl,documentNumber(r),r.sku,r.nama,Number(r.qty || 0),r.lok,r.ket || '']),
+      [22,22,15,45,13,18,40]);
+    const differences = [];
+    for (const [doc, skus] of selected) {
+      for (const [sku, item] of docs.get(doc) || []) {
+        if (!skus.has(sku) || item.received === item.expected) continue;
+        differences.push([doc, sku, item.nama, [...(sjDates.get(doc) || [])].sort().join(', '), [...(receiptDates.get(doc) || [])].sort().join(', '),
+          item.expected, item.received, Math.max(0, item.expected-item.received), Math.max(0, item.received-item.expected)]);
+      }
+    }
+    sheet('Selisih',['No. Dokumen','SKU','Nama Barang','Tanggal Surat Jalan','Tanggal Barang Masuk','Qty SJ','Qty Masuk','Kurang','Lebih'],
+      differences,[22,15,45,24,25,12,13,12,12]);
+    XLSX.writeFile(book,'Rekap-Surat-Jalan-' + todayISO() + '.xlsx');
+  };
   function showTab() {
     root.querySelectorAll('[data-sj-panel]').forEach(panel => { panel.hidden = panel.dataset.sjPanel !== suratJalanTab; });
     root.querySelectorAll('[data-sj-tab]').forEach(button => {

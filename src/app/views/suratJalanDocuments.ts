@@ -73,6 +73,10 @@ export function renderDocumentComparison(root, d, legacy) {
     '<div class="card" data-sj-panel="list"><h2>Daftar Surat Jalan</h2>';
   const missing = receipts.filter(r => !documentNumber(r)).length;
   if (missing) html += '<p>'+fmtNum(missing)+' baris Barang Masuk belum punya nomor dokumen.</p>';
+  html += '<div class="form-grid"><label class="field">Cari nama barang atau SKU<input id="sj-find" class="input" type="search"></label>' +
+    '<label class="field">Jenis tanggal<select id="sj-date-kind" class="input"><option value="all">Surat Jalan atau Barang Masuk</option><option value="sj">Tanggal Surat Jalan</option><option value="receipt">Tanggal Barang Masuk</option></select></label>' +
+    '<label class="field">Dari tanggal<input id="sj-date-from" class="input" type="date"></label>' +
+    '<label class="field">Sampai tanggal<input id="sj-date-to" class="input" type="date"></label></div><p id="sj-filter-count" role="status"></p>';
   if (!docs.size) html += '<p>Belum ada dokumen.</p>';
   html += '<div class="table-wrap"><table><thead><tr><th>No. Dokumen</th><th>Tanggal Surat Jalan</th><th>Tanggal Barang Masuk</th><th>Jumlah SKU</th><th>Status</th><th>Aksi</th></tr></thead><tbody>';
   for (const [doc, items] of docs) {
@@ -82,17 +86,44 @@ export function renderDocumentComparison(root, d, legacy) {
     const status = matched ? (pending ? 'Cocok' : 'Done') :
       rows.every(([,v]) => !v.expected) ? 'Belum ada Surat Jalan' :
       rows.every(([,v]) => !v.received) ? 'Belum ada penerimaan' : 'Selisih';
-    html += '<tr><td><button type="button" class="btn btn-sm" data-sj-detail aria-expanded="false">' + esc(doc) + '</button></td><td>' +
+    html += '<tr data-sj-doc="' + esc(doc) + '"><td><button type="button" class="btn btn-sm" data-sj-detail aria-expanded="false">' + esc(doc) + '</button></td><td>' +
       displayDates(sjDates.get(doc), 'Belum ada Surat Jalan') + '</td><td>' +
       displayDates(receiptDates.get(doc), 'Belum ada penerimaan') + '</td><td>' + rows.length +
       '</td><td>' + status + '</td><td>' + (sjDates.has(doc) || register.some(r => documentNumber(r) === doc)
         ? '<button type="button" class="btn btn-sm" data-sj-edit="'+esc(doc)+'">Edit</button> ' +
           '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="'+esc(doc)+'">Hapus</button>' : '') + '</td></tr>' +
       '<tr hidden><td colspan="6"><div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
-      rows.map(([sku,v]) => '<tr><td>'+esc(sku)+'</td><td>'+esc(v.nama)+'</td><td>'+fmtNum(v.expected)+'</td><td>'+fmtNum(v.received)+'</td><td>'+fmtNum(v.received-v.expected)+'</td></tr>').join('')+
+      rows.map(([sku,v]) => '<tr data-sj-item><td>'+esc(sku)+'</td><td>'+esc(v.nama)+'</td><td>'+fmtNum(v.expected)+'</td><td>'+fmtNum(v.received)+'</td><td>'+fmtNum(v.received-v.expected)+'</td></tr>').join('')+
       '</tbody></table></div>'+(matched && pending ? '<button class="btn btn-primary" data-done="'+esc(doc)+'">Submit Done</button>' : '')+'</td></tr>';
   }
   root.innerHTML = html + '</tbody></table></div></div>';
+  const find = root.querySelector('#sj-find') as HTMLInputElement;
+  const kind = root.querySelector('#sj-date-kind') as HTMLSelectElement;
+  const from = root.querySelector('#sj-date-from') as HTMLInputElement;
+  const to = root.querySelector('#sj-date-to') as HTMLInputElement;
+  function filterDocuments() {
+    const query = find.value.trim().toLowerCase();
+    let visible = 0;
+    root.querySelectorAll<HTMLTableRowElement>('[data-sj-doc]').forEach(row => {
+      const doc = row.dataset.sjDoc;
+      const detail = row.nextElementSibling as HTMLTableRowElement;
+      const items = [...detail.querySelectorAll<HTMLTableRowElement>('[data-sj-item]')];
+      const productMatch = items.map(item =>
+        [item.cells[0].textContent, item.cells[1].textContent].some(value => value?.toLowerCase().includes(query)));
+      const dates = [...(kind.value === 'receipt' ? [] : sjDates.get(doc) || []),
+        ...(kind.value === 'sj' ? [] : receiptDates.get(doc) || [])];
+      const dateMatch = (!from.value && !to.value) || dates.some(date =>
+        (!from.value || date >= from.value) && (!to.value || date <= to.value));
+      row.hidden = !dateMatch || Boolean(query && !productMatch.some(Boolean));
+      const button = row.querySelector('[data-sj-detail]')!;
+      detail.hidden = row.hidden || button.getAttribute('aria-expanded') !== 'true';
+      items.forEach((item, index) => { item.hidden = Boolean(query && !productMatch[index]); });
+      if (!row.hidden) visible++;
+    });
+    root.querySelector('#sj-filter-count')!.textContent = visible ? visible + ' dokumen ditemukan' : 'Tidak ada dokumen yang cocok.';
+  }
+  [find, kind, from, to].forEach(input => input.addEventListener('input', filterDocuments));
+  filterDocuments();
   function showTab() {
     root.querySelectorAll('[data-sj-panel]').forEach(panel => { panel.hidden = panel.dataset.sjPanel !== suratJalanTab; });
     root.querySelectorAll('[data-sj-tab]').forEach(button => {

@@ -51,7 +51,7 @@ export function renderDocumentComparison(root, d, legacy) {
   const receiptDates = datesByDocument(receipts);
   const displayDates = (dates: Set<string> | undefined, empty: string) =>
     dates?.size ? [...dates].sort().map(date => esc(date.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$3/$2/$1'))).join(', ') : empty;
-  let html = pageHeaderHtml('Surat Jalan', 'Lihat dokumen, tanggal penerimaan, dan selisih qty per SKU.', '<button class="btn" id="sj-history">Riwayat &amp; alat lama</button>');
+  let html = pageHeaderHtml('Surat Jalan', 'Lihat dokumen, tanggal penerimaan, dan selisih qty per SKU.');
   html += '<div class="toolbar" aria-label="Menu Surat Jalan">' +
     '<button type="button" class="btn" data-sj-tab="list">Daftar Surat Jalan</button>' +
     '<button type="button" class="btn" data-sj-tab="input">Input Surat Jalan</button></div>';
@@ -143,7 +143,6 @@ export function renderDocumentComparison(root, d, legacy) {
     };
   });
   showTab();
-  root.querySelector('#sj-history').onclick = legacy;
   const form = root.querySelector('#sj-doc-form');
   const headers = ['No. Dokumen','Tanggal Surat Jalan','Supplier','Plat Kendaraan','Nama Pengemudi','SKU','Qty'];
   const file = root.querySelector('#sj-bulk-file') as HTMLInputElement;
@@ -342,7 +341,7 @@ export function renderDocumentComparison(root, d, legacy) {
     if (!product) { showToast('Pilih SKU dari Master Barang','warn'); return; }
     const existing = filterActiveRecords(data.inboundRegister).filter(r => documentNumber(r) === doc);
     const sameSku = existing.filter(r => normSku(r.sku) === sku);
-    if (sameSku.length > 1) { showToast('SKU ini punya beberapa baris SJ lama. Koreksi lewat Riwayat & alat lama.','warn'); return; }
+    if (sameSku.length > 1) { showToast('SKU ini punya beberapa baris SJ lama. Koreksi lewat Edit di Daftar Surat Jalan.','warn'); return; }
     if (filterActiveRecords(data.masuk).some(r => documentNumber(r) === doc && isMasukAncanthoDone(r))) {
       showToast('Dokumen sudah memiliki penerimaan Done. Batalkan status Done sebelum koreksi.','warn'); return;
     }

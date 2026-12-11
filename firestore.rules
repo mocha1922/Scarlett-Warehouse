@@ -387,8 +387,9 @@ service cloud.firestore {
 
     function isValidInboundEntry(data, warehouseId, entryId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'barcode', 'sku', 'nama', 'exp', 'qty', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'ket', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'createdAt', 'updatedAt'])
         && hasValidOptionalWibMeta(data)
+        && (!data.keys().hasAny(['ket']) || (data.ket is string && data.ket.size() <= 500))
         && isValidMemberEmails(data)
         && (!data.keys().hasAny(['po_delivery_number']) || (data.po_delivery_number is string && data.po_delivery_number.size() <= 128))
         && (!data.keys().hasAny(['vehicle_plate_number']) || (data.vehicle_plate_number is string && data.vehicle_plate_number.size() <= 128))
@@ -812,7 +813,7 @@ service cloud.firestore {
             isAdmin() ||
             (
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'ket', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
             )
           );
         allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(entryId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));

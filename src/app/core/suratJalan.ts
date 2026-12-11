@@ -27,6 +27,7 @@ export interface SuratJalanRecord {
   nama: string;
   exp: string;
   qty: number;
+  ket?: string;
   tx_at?: string;
   created_at?: string;
   created_by?: string;
@@ -268,6 +269,7 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
     sku: normSku(src.sku ?? ''),
     nama: String(src.nama ?? '').trim(),
     exp: String(src.exp ?? '').trim(),
+    ...(src.ket ? { ket: String(src.ket).trim().slice(0, 500) } : {}),
     qty: Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 0,
     ...(src.tx_at ? { tx_at: String(src.tx_at) } : {}),
     ...(src.created_at ? { created_at: String(src.created_at) } : {}),

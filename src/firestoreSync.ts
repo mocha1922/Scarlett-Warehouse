@@ -1059,6 +1059,7 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
           nama: String(ib.nama || ''),
           exp: String(ib.exp || ''),
           qty: Math.max(0, toFiniteNumber(ib.qty, 0)),
+          ...(ib.ket ? { ket: String(ib.ket) } : {}),
           ...pullWibMetaFields(ib),
         });
       });
@@ -1502,6 +1503,7 @@ function serializeInboundRecord(
     createdAt: stamps.createdAt,
     updatedAt: stamps.updatedAt,
   };
+  if (r.ket) docObj.ket = clampStr(r.ket, 500);
   assignWibMetaProps(docObj, r);
   return docObj;
 }

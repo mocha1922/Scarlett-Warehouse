@@ -51,6 +51,7 @@ export function renderDocumentComparison(root, d, legacy) {
   const receiptDates = datesByDocument(receipts);
   const displayDates = (dates: Set<string> | undefined, empty: string) =>
     dates?.size ? [...dates].sort().map(date => esc(date.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$3/$2/$1'))).join(', ') : empty;
+  const noteField = (value = '') => '<label class="field">Keterangan (opsional)<textarea name="ket" class="input" maxlength="500">' + esc(value) + '</textarea></label>';
   let html = pageHeaderHtml('Surat Jalan', 'Lihat dokumen, tanggal penerimaan, dan selisih qty per SKU.');
   html += '<div class="toolbar" aria-label="Menu Surat Jalan">' +
     '<button type="button" class="btn" data-sj-tab="list">Daftar Surat Jalan</button>' +
@@ -61,7 +62,7 @@ export function renderDocumentComparison(root, d, legacy) {
     field('supplier','Supplier','text','list="sj-suppliers"') + field('plate','Plat kendaraan') +
     field('driver','Nama pengemudi') + field('sku','SKU','text','list="sj-products"') +
     field('qty','Qty SKU di surat jalan','number','min="1" step="1"') +
-    '<button class="btn btn-primary">Simpan Qty SKU</button></form>' +
+    noteField() + '<button class="btn btn-primary">Simpan Qty SKU</button></form>' +
     '<details><summary class="btn">Bulk Upload Surat Jalan</summary><p>Isi satu baris per No. Dokumen dan SKU.</p>' +
     '<button type="button" class="btn" id="sj-bulk-template">Download Template Excel</button> ' +
     '<input type="file" accept=".xlsx,.csv" id="sj-bulk-file" aria-label="File Bulk Surat Jalan"> ' +
@@ -92,7 +93,7 @@ export function renderDocumentComparison(root, d, legacy) {
       '</td><td>' + status + '</td><td>' + (sjDates.has(doc) || register.some(r => documentNumber(r) === doc)
         ? '<button type="button" class="btn btn-sm" data-sj-edit="'+esc(doc)+'">Edit</button> ' +
           '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="'+esc(doc)+'">Hapus</button>' : '') + '</td></tr>' +
-      '<tr hidden><td colspan="6"><div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
+      '<tr hidden><td colspan="6">' + [...new Set(register.filter(r => documentNumber(r) === doc && r.ket).map(r => String(r.ket)))].map(note => '<p style="white-space:pre-wrap">Keterangan: ' + esc(note) + '</p>').join('') + '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
       rows.map(([sku,v]) => '<tr data-sj-item><td>'+esc(sku)+'</td><td>'+esc(v.nama)+'</td><td>'+fmtNum(v.expected)+'</td><td>'+fmtNum(v.received)+'</td><td>'+fmtNum(v.received-v.expected)+'</td></tr>').join('')+
       '</tbody></table></div>'+(matched && pending ? '<button class="btn btn-primary" data-done="'+esc(doc)+'">Submit Done</button>' : '')+'</td></tr>';
   }
@@ -279,7 +280,7 @@ export function renderDocumentComparison(root, d, legacy) {
         field('tgl','Tanggal Surat Jalan','date',attr(first.tgl)) +
         field('supplier','Supplier','text',attr(first.supplier)) +
         field('plate','Plat Kendaraan','text',attr(first.vehicle_plate_number || first.noPlat)) +
-        field('driver','Nama Pengemudi','text',attr(first.driver_name || first.driver)) + '</div>' +
+        field('driver','Nama Pengemudi','text',attr(first.driver_name || first.driver)) + noteField(first.ket || '') + '</div>' +
         '<p>Jika nomor dokumen diubah, cocokkan juga No. Dokumen di Barang Masuk.</p>' +
         '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Qty Surat Jalan</th></tr></thead><tbody>' +
         current.lines.map(row => '<tr><td>'+esc(row.sku)+' · '+esc(row.nama)+'</td><td><input class="input" type="number" min="1" step="1" required aria-label="Qty '+esc(row.sku)+'" data-sj-qty '+attr(row.qty)+'></td></tr>').join('') +
@@ -308,7 +309,7 @@ export function renderDocumentComparison(root, d, legacy) {
         }
         latest.lines.forEach((row,index) => {
           const before = {...row};
-          Object.assign(row,buildSuratJalanRecord({...header.data,qty:quantities[index]},row,row));
+          Object.assign(row,buildSuratJalanRecord({...header.data,qty:quantities[index]},row,row),{ket:String(values.get('ket') || '').trim().slice(0,500)});
           recordAuditEvent(latest.data,{module:'SURAT_JALAN',action:'UPDATE',entityId:row.id,
             entityLabel:nextDoc,summary:'Koreksi Surat Jalan '+doc,before,after:row});
         });
@@ -323,6 +324,7 @@ export function renderDocumentComparison(root, d, legacy) {
   const f = form.elements;
   function fillHeader() {
     const row = register.find(r => documentNumber(r) === documentNumber({noDoc:f.noDoc.value}));
+    f.ket.value = row?.ket || '';
     if (row) {
       f.tgl.value = row.tgl; f.supplier.value = row.supplier;
       f.plate.value = row.vehicle_plate_number || ''; f.driver.value = row.driver_name || '';
@@ -348,10 +350,11 @@ export function renderDocumentComparison(root, d, legacy) {
     const qty = Number(f.qty.value);
     if (!(qty > 0 && Number.isSafeInteger(qty))) return;
     const before = sameSku[0] ? {...sameSku[0]} : undefined;
-    const line = buildSuratJalanRecord({...header.data,qty},product,sameSku[0]);
+    const ket = String(f.ket.value || '').trim().slice(0,500);
+    const line = {...buildSuratJalanRecord({...header.data,qty},product,sameSku[0]),ket};
     for (const r of existing) {
       const prev = {...r};
-      Object.assign(r,header.data,{driver:header.data.driver_name,noPlat:header.data.vehicle_plate_number});
+      Object.assign(r,header.data,{ket,driver:header.data.driver_name,noPlat:header.data.vehicle_plate_number});
       stampUpdateMetadata(r,prev);
     }
     if (sameSku.length) Object.assign(sameSku[0],line);

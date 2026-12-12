@@ -60,7 +60,7 @@ export function renderDocumentComparison(root, d, legacy) {
     field('noDoc','No. Dokumen','text','maxlength="128" list="sj-docs"') +
     field('tgl','Tanggal Surat Jalan','date','value="' + todayISO() + '"') +
     field('supplier','Supplier','text','list="sj-suppliers"') + field('plate','Plat kendaraan') +
-    field('driver','Nama pengemudi') + field('sku','SKU','text','list="sj-products"') +
+    field('admin','Nama Admin','text','maxlength="120" value="' + esc(appState.W.user || '') + '"') + field('driver','Nama pengemudi') + field('sku','SKU','text','list="sj-products"') +
     field('qty','Qty SKU di surat jalan','number','min="1" step="1"') +
     noteField() + '<button class="btn btn-primary">Simpan Qty SKU</button></form>' +
     '<details><summary class="btn">Bulk Upload Surat Jalan</summary><p>Isi satu baris per No. Dokumen dan SKU.</p>' +
@@ -93,7 +93,7 @@ export function renderDocumentComparison(root, d, legacy) {
       '</td><td>' + status + '</td><td>' + (sjDates.has(doc) || register.some(r => documentNumber(r) === doc)
         ? '<button type="button" class="btn btn-sm" data-sj-edit="'+esc(doc)+'">Edit</button> ' +
           '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="'+esc(doc)+'">Hapus</button>' : '') + '</td></tr>' +
-      '<tr hidden><td colspan="6">' + [...new Set(register.filter(r => documentNumber(r) === doc && r.ket).map(r => String(r.ket)))].map(note => '<p style="white-space:pre-wrap">Keterangan: ' + esc(note) + '</p>').join('') + '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
+      '<tr hidden><td colspan="6">' + [...new Set(register.filter(r => documentNumber(r) === doc && r.created_by).map(r => String(r.created_by)))].map(name => '<p>Admin penginput: ' + esc(name) + '</p>').join('') + [...new Set(register.filter(r => documentNumber(r) === doc && r.ket).map(r => String(r.ket)))].map(note => '<p style="white-space:pre-wrap">Keterangan: ' + esc(note) + '</p>').join('') + '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
       rows.map(([sku,v]) => '<tr data-sj-item><td>'+esc(sku)+'</td><td>'+esc(v.nama)+'</td><td>'+fmtNum(v.expected)+'</td><td>'+fmtNum(v.received)+'</td><td>'+fmtNum(v.received-v.expected)+'</td></tr>').join('')+
       '</tbody></table></div>'+(matched && pending ? '<button class="btn btn-primary" data-done="'+esc(doc)+'">Submit Done</button>' : '')+'</td></tr>';
   }
@@ -170,10 +170,10 @@ export function renderDocumentComparison(root, d, legacy) {
       ws['!autofilter'] = {ref: ws['!ref']};
       XLSX.utils.book_append_sheet(book,ws,name);
     }
-    sheet('Surat Jalan', ['Tanggal Surat Jalan','No. Dokumen','SKU','Nama Barang','Qty SJ','Supplier','Plat','Pengemudi','Keterangan'],
+    sheet('Surat Jalan', ['Tanggal Surat Jalan','No. Dokumen','SKU','Nama Barang','Qty SJ','Supplier','Plat','Pengemudi','Nama Admin Penginput','Keterangan'],
       register.filter(included).sort(sortDate).map(r => [r.tgl, documentNumber(r), r.sku, r.nama, Number(r.qty || 0),
-        r.supplier, r.vehicle_plate_number || r.noPlat, r.driver_name || r.driver, r.ket || '']),
-      [21,22,15,45,12,25,16,24,40]);
+        r.supplier, r.vehicle_plate_number || r.noPlat, r.driver_name || r.driver, r.created_by || '', r.ket || '']),
+      [21,22,15,45,12,25,16,24,24,40]);
     sheet('Barang Masuk',['Tanggal Barang Masuk','No. Dokumen','SKU','Nama Barang','Qty Masuk','Lokasi','Keterangan'],
       receipts.filter(included).sort(sortDate).map(r => [r.tgl,documentNumber(r),r.sku,r.nama,Number(r.qty || 0),r.lok,r.ket || '']),
       [22,22,15,45,13,18,40]);
@@ -417,7 +417,10 @@ export function renderDocumentComparison(root, d, legacy) {
     if (!(qty > 0 && Number.isSafeInteger(qty))) return;
     const before = sameSku[0] ? {...sameSku[0]} : undefined;
     const ket = String(f.ket.value || '').trim().slice(0,500);
-    const line = {...buildSuratJalanRecord({...header.data,qty},product,sameSku[0]),ket};
+    const actor = String(f.admin.value || '').trim().slice(0,120);
+    if (!actor) { showToast('Isi nama admin penginput.', 'warn'); f.admin.focus(); return; }
+    const line = {...buildSuratJalanRecord({...header.data,qty},product,sameSku[0]),ket,
+      created_by: before?.created_by || actor, updated_by: actor};
     for (const r of existing) {
       const prev = {...r};
       Object.assign(r,header.data,{ket,driver:header.data.driver_name,noPlat:header.data.vehicle_plate_number});
@@ -425,11 +428,11 @@ export function renderDocumentComparison(root, d, legacy) {
     }
     if (sameSku.length) Object.assign(sameSku[0],line);
     else (data.inboundRegister ||= []).push(line);
-    recordAuditEvent(data,{module:'SURAT_JALAN',action:before?'UPDATE':'CREATE',entityId:line.id,entityLabel:doc,before,after:line,summary:'Input Surat Jalan '+doc+' · '+sku});
+    recordAuditEvent(data,{module:'SURAT_JALAN',action:before?'UPDATE':'CREATE',entityId:line.id,entityLabel:doc,actor,before,after:line,summary:'Input Surat Jalan '+doc+' · '+sku});
     writeWarehouseData(appState.W.cur,data);
     renderApp();
     const next = root.querySelector('#sj-doc-form')?.elements;
-    if (next) { next.noDoc.value = doc; next.noDoc.dispatchEvent(new Event('change')); next.sku.focus(); }
+    if (next) { next.admin.value = actor; next.noDoc.value = doc; next.noDoc.dispatchEvent(new Event('change')); next.sku.focus(); }
     showToast('Qty Surat Jalan tersimpan','ok');
   };
   root.querySelectorAll('[data-done]').forEach(button => {

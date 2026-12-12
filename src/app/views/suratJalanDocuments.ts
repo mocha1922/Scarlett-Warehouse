@@ -348,13 +348,30 @@ export function renderDocumentComparison(root, d, legacy) {
         field('plate','Plat Kendaraan','text',attr(first.vehicle_plate_number || first.noPlat)) +
         field('driver','Nama Pengemudi','text',attr(first.driver_name || first.driver)) + noteField(first.ket || '') + '</div>' +
         '<p>Jika nomor dokumen diubah, cocokkan juga No. Dokumen di Barang Masuk.</p>' +
-        '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Qty Surat Jalan</th></tr></thead><tbody>' +
-        current.lines.map(row => '<tr><td>'+esc(row.sku)+' · '+esc(row.nama)+'</td><td><input class="input" type="number" min="1" step="1" required aria-label="Qty '+esc(row.sku)+'" data-sj-qty '+attr(row.qty)+'></td></tr>').join('') +
+        '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Qty Surat Jalan</th><th>Aksi</th></tr></thead><tbody>' +
+        current.lines.map(row => '<tr><td>'+esc(row.sku)+' · '+esc(row.nama)+'</td><td><input class="input" type="number" min="1" step="1" required aria-label="Qty '+esc(row.sku)+'" data-sj-qty '+attr(row.qty)+'></td><td><button type="button" class="btn btn-sm btn-danger" data-remove-sku aria-pressed="false">Hapus SKU</button></td></tr>').join('') +
         '</tbody></table></div><button type="button" class="btn" data-cancel>Batal</button> <button class="btn btn-primary">Simpan Perubahan</button></form>';
       root.append(dialog);
       dialog.onclose = () => dialog.remove();
       dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
       const editor = dialog.querySelector('form')!;
+      const removeButtons = Array.from(dialog.querySelectorAll<HTMLButtonElement>('[data-remove-sku]'));
+      const removed = new Set<number>();
+      removeButtons.forEach((button,index) => {
+        button.onclick = () => {
+          if (!removed.delete(index)) {
+            if (removed.size === removeButtons.length - 1) {
+              showToast('Sisakan satu SKU atau gunakan Hapus di Daftar Surat Jalan.', 'warn');
+              return;
+            }
+            removed.add(index);
+          }
+          const marked = removed.has(index);
+          button.textContent = marked ? 'Urungkan hapus' : 'Hapus SKU';
+          button.setAttribute('aria-pressed', String(marked));
+          button.closest('tr')!.querySelector<HTMLInputElement>('[data-sj-qty]')!.disabled = marked;
+        };
+      });
       editor.onsubmit = event => {
         event.preventDefault();
         const latest = editableDocument(doc);
@@ -370,11 +387,17 @@ export function renderDocumentComparison(root, d, legacy) {
           showToast('Nomor dokumen tujuan sudah dipakai.', 'warn');return;
         }
         const quantities = Array.from(dialog.querySelectorAll<HTMLInputElement>('[data-sj-qty]'), input => Number(input.value));
-        if (quantities.some(qty => !Number.isSafeInteger(qty) || qty <= 0)) {
+        if (quantities.some((qty,index) => !removed.has(index) && (!Number.isSafeInteger(qty) || qty <= 0))) {
           showToast('Qty harus bilangan bulat positif.', 'warn');return;
         }
         latest.lines.forEach((row,index) => {
           const before = {...row};
+          if (removed.has(index)) {
+            stampSoftDeleteMetadata(row);
+            recordAuditEvent(latest.data,{module:'SURAT_JALAN',action:'SOFT_DELETE',entityId:row.id,
+              entityLabel:doc,summary:'Hapus SKU '+row.sku+' dari Surat Jalan '+doc,before,after:row});
+            return;
+          }
           Object.assign(row,buildSuratJalanRecord({...header.data,qty:quantities[index]},row,row),{ket:String(values.get('ket') || '').trim().slice(0,500)});
           recordAuditEvent(latest.data,{module:'SURAT_JALAN',action:'UPDATE',entityId:row.id,
             entityLabel:nextDoc,summary:'Koreksi Surat Jalan '+doc,before,after:row});

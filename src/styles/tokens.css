@@ -1,11 +1,11 @@
 :root {
-  --bg: #c88f5b;
-  --surface: #fffaf0;
-  --surface-2: #f1e4cf;
-  --surface-hover: #fbf3e5;
-  --surface-glass: rgba(255, 250, 240, 0.9);
-  --border: #e2d3bd;
-  --border-strong: #cdbba3;
+  --bg: #e1e2e5;
+  --surface: #f4f4f5;
+  --surface-2: #e8e9ec;
+  --surface-hover: #eeeef0;
+  --surface-glass: rgba(244, 244, 245, 0.94);
+  --border: #d6d7dc;
+  --border-strong: #bfc1c8;
   --text: #0f172a;
   --text-muted: #475569;
   --text-subtle: #64748b;

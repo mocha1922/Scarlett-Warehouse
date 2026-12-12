@@ -1,19 +1,19 @@
 :root {
-  --bg: #f4f6f9;
-  --surface: #ffffff;
-  --surface-2: #eef2f6;
-  --surface-hover: #f8fafc;
-  --surface-glass: rgba(255, 255, 255, 0.9);
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
+  --bg: #f6eddd;
+  --surface: #fffaf0;
+  --surface-2: #f1e4cf;
+  --surface-hover: #fbf3e5;
+  --surface-glass: rgba(255, 250, 240, 0.9);
+  --border: #e2d3bd;
+  --border-strong: #cdbba3;
   --text: #0f172a;
   --text-muted: #475569;
   --text-subtle: #64748b;
-  --accent: #b5154f;
-  --accent-hover: #971142;
-  --accent-soft: rgba(181, 21, 79, 0.09);
-  --accent-border: rgba(181, 21, 79, 0.24);
-  --accent-text: #9d1244;
+  --accent: #793cb0;
+  --accent-hover: #61318c;
+  --accent-soft: rgba(121, 60, 176, 0.09);
+  --accent-border: rgba(121, 60, 176, 0.24);
+  --accent-text: #652d95;
   --ok: #16a34a;
   --ok-bg: #ecfdf5;
   --ok-text: #166534;
@@ -177,3 +177,20 @@ body {
   vertical-align: middle;
 }
 
+
+
+:root[data-theme="light"] .btn:not(.btn-danger, .btn-wa) {
+  background: #e89af4;
+  border-color: #b76ac5;
+  color: #301743;
+}
+:root[data-theme="light"] .btn:not(.btn-danger, .btn-wa):hover { background: #dc84ee; }
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .btn:not(.btn-danger, .btn-wa) {
+    background: #e89af4;
+    border-color: #b76ac5;
+    color: #301743;
+  }
+  :root:not([data-theme="dark"]) .btn:not(.btn-danger, .btn-wa):hover { background: #dc84ee; }
+}

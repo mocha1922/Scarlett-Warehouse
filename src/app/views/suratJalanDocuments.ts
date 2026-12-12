@@ -74,7 +74,7 @@ export function renderDocumentComparison(root, d, legacy) {
     '<div class="card" data-sj-panel="list"><h2>Daftar Surat Jalan</h2><button type="button" class="btn" id="sj-export">Download Excel</button>';
   const missing = receipts.filter(r => !documentNumber(r)).length;
   if (missing) html += '<p>'+fmtNum(missing)+' baris Barang Masuk belum punya nomor dokumen.</p>';
-  html += '<div class="form-grid"><label class="field">Cari nama barang atau SKU<input id="sj-find" class="input" type="search"></label>' +
+  html += '<div class="form-grid"><label class="field">Cari No. Dokumen, nama barang, atau SKU<input id="sj-find" class="input" type="search"></label>' +
     '<label class="field">Jenis tanggal<select id="sj-date-kind" class="input"><option value="all">Surat Jalan atau Barang Masuk</option><option value="sj">Tanggal Surat Jalan</option><option value="receipt">Tanggal Barang Masuk</option></select></label>' +
     '<label class="field">Dari tanggal<input id="sj-date-from" class="input" type="date"></label>' +
     '<label class="field">Sampai tanggal<input id="sj-date-to" class="input" type="date"></label></div><p id="sj-filter-count" role="status"></p><details><summary class="btn">Rekap Produk per Tanggal</summary><div class="table-wrap" id="sj-daily"></div></details>';
@@ -131,16 +131,17 @@ export function renderDocumentComparison(root, d, legacy) {
       const doc = row.dataset.sjDoc;
       const detail = row.nextElementSibling as HTMLTableRowElement;
       const items = [...detail.querySelectorAll<HTMLTableRowElement>('[data-sj-item]')];
+      const docMatch = Boolean(query && doc?.toLowerCase().includes(query));
       const productMatch = items.map(item =>
         [item.cells[0].textContent, item.cells[1].textContent].some(value => value?.toLowerCase().includes(query)));
       const dates = [...(kind.value === 'receipt' ? [] : sjDates.get(doc) || []),
         ...(kind.value === 'sj' ? [] : receiptDates.get(doc) || [])];
       const dateMatch = (!from.value && !to.value) || dates.some(date =>
         (!from.value || date >= from.value) && (!to.value || date <= to.value));
-      row.hidden = !dateMatch || Boolean(query && !productMatch.some(Boolean));
+      row.hidden = !dateMatch || Boolean(query && !docMatch && !productMatch.some(Boolean));
       const button = row.querySelector('[data-sj-detail]')!;
       detail.hidden = row.hidden || button.getAttribute('aria-expanded') !== 'true';
-      items.forEach((item, index) => { item.hidden = Boolean(query && !productMatch[index]); });
+      items.forEach((item, index) => { item.hidden = Boolean(query && !docMatch && !productMatch[index]); });
       if (!row.hidden) visible++;
     });
     root.querySelector('#sj-daily')!.innerHTML =

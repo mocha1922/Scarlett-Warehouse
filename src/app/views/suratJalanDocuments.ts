@@ -77,7 +77,7 @@ export function renderDocumentComparison(root, d, legacy) {
   html += '<div class="form-grid"><label class="field">Cari nama barang atau SKU<input id="sj-find" class="input" type="search"></label>' +
     '<label class="field">Jenis tanggal<select id="sj-date-kind" class="input"><option value="all">Surat Jalan atau Barang Masuk</option><option value="sj">Tanggal Surat Jalan</option><option value="receipt">Tanggal Barang Masuk</option></select></label>' +
     '<label class="field">Dari tanggal<input id="sj-date-from" class="input" type="date"></label>' +
-    '<label class="field">Sampai tanggal<input id="sj-date-to" class="input" type="date"></label></div><p id="sj-filter-count" role="status"></p>';
+    '<label class="field">Sampai tanggal<input id="sj-date-to" class="input" type="date"></label></div><p id="sj-filter-count" role="status"></p><details><summary class="btn">Rekap Produk per Tanggal</summary><div class="table-wrap" id="sj-daily"></div></details>';
   if (!docs.size) html += '<p>Belum ada dokumen.</p>';
   html += '<div class="table-wrap"><table><thead><tr><th>No. Dokumen</th><th>Tanggal Surat Jalan</th><th>Tanggal Barang Masuk</th><th>Jumlah SKU</th><th>Status</th><th>Aksi</th></tr></thead><tbody>';
   for (const [doc, items] of docs) {
@@ -102,6 +102,28 @@ export function renderDocumentComparison(root, d, legacy) {
   const kind = root.querySelector('#sj-date-kind') as HTMLSelectElement;
   const from = root.querySelector('#sj-date-from') as HTMLInputElement;
   const to = root.querySelector('#sj-date-to') as HTMLInputElement;
+  const dailyTotals = new Map<string, {date:string; sku:string; name:string; sj:number; masuk:number; hasSj:boolean; hasMasuk:boolean}>();
+  for (const [source, side] of [[register,'sj'],[receipts,'masuk']] as const) {
+    for (const row of source) {
+      const date = parseDate(row.tgl);
+      const sku = normSku(row.sku || row.barcode);
+      if (!date || !sku) continue;
+      const key = JSON.stringify([date,sku]);
+      const total = dailyTotals.get(key) || {date,sku,name:row.nama || sku,sj:0,masuk:0,hasSj:false,hasMasuk:false};
+      total[side] += Number(row.qty || 0);
+      if (side === 'sj') total.hasSj = true;
+      else total.hasMasuk = true;
+      dailyTotals.set(key,total);
+    }
+  }
+  const dailyRows = [...dailyTotals.values()].sort((a,b) => b.date.localeCompare(a.date) || a.name.localeCompare(b.name));
+  function filteredDailyRows() {
+    const query = find.value.trim().toLowerCase();
+    return dailyRows.filter(row => (!from.value || row.date >= from.value) &&
+      (!to.value || row.date <= to.value) && (kind.value !== 'sj' || row.hasSj) &&
+      (kind.value !== 'receipt' || row.hasMasuk) &&
+      [row.sku,row.name].some(value => value.toLowerCase().includes(query)));
+  }
   function filterDocuments() {
     const query = find.value.trim().toLowerCase();
     let visible = 0;
@@ -121,6 +143,12 @@ export function renderDocumentComparison(root, d, legacy) {
       items.forEach((item, index) => { item.hidden = Boolean(query && !productMatch[index]); });
       if (!row.hidden) visible++;
     });
+    root.querySelector('#sj-daily')!.innerHTML =
+      '<table><thead><tr><th>Tanggal</th><th>SKU</th><th>Produk</th><th>Qty SJ</th><th>Qty Masuk</th><th>Gap (Masuk − SJ)</th></tr></thead><tbody>' +
+      (filteredDailyRows().map(row => '<tr><td>'+esc(row.date.split('-').reverse().join('/'))+'</td><td>'+esc(row.sku)+
+        '</td><td>'+esc(row.name)+'</td><td>'+fmtNum(row.sj)+'</td><td>'+fmtNum(row.masuk)+'</td><td>'+
+        (row.masuk > row.sj ? '+' : '')+fmtNum(row.masuk-row.sj)+'</td></tr>').join('') ||
+        '<tr><td colspan="6">Tidak ada produk yang cocok.</td></tr>') + '</tbody></table>';
     root.querySelector('#sj-filter-count')!.textContent = visible ? visible + ' dokumen ditemukan' : 'Tidak ada dokumen yang cocok.';
   }
   [find, kind, from, to].forEach(input => input.addEventListener('input', filterDocuments));
@@ -128,7 +156,7 @@ export function renderDocumentComparison(root, d, legacy) {
   root.querySelector('#sj-export').onclick = () => {
     if (typeof XLSX === 'undefined') { showToast('Excel belum siap. Coba refresh halaman.', 'warn'); return; }
     const visible = [...root.querySelectorAll<HTMLTableRowElement>('[data-sj-doc]')].filter(row => !row.hidden);
-    if (!visible.length) { showToast('Tidak ada dokumen yang cocok dengan filter.', 'warn'); return; }
+    if (!visible.length && !filteredDailyRows().length) { showToast('Tidak ada dokumen yang cocok dengan filter.', 'warn'); return; }
     const selected = new Map(visible.map(row => [row.dataset.sjDoc, new Set(
       [...row.nextElementSibling!.querySelectorAll<HTMLTableRowElement>('[data-sj-item]')]
         .filter(item => !item.hidden).map(item => item.cells[0].textContent || '')
@@ -159,6 +187,8 @@ export function renderDocumentComparison(root, d, legacy) {
     }
     sheet('Selisih',['No. Dokumen','SKU','Nama Barang','Tanggal Surat Jalan','Tanggal Barang Masuk','Qty SJ','Qty Masuk','Kurang','Lebih'],
       differences,[22,15,45,24,25,12,13,12,12]);
+    sheet('Gap Produk Harian',['Tanggal','SKU','Produk','Qty SJ','Qty Masuk','Gap (Masuk - SJ)'],
+      filteredDailyRows().map(row => [row.date,row.sku,row.name,row.sj,row.masuk,row.masuk-row.sj]),[16,16,45,13,13,22]);
     XLSX.writeFile(book,'Rekap-Surat-Jalan-' + todayISO() + '.xlsx');
   };
   function showTab() {

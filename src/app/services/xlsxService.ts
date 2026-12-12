@@ -907,6 +907,7 @@ function buildMasukExcelRows(whName: string, rows: any[], matchFn?: (r: any) => 
       whName,
       getRecordTxTimestamp(r),
       r.tgl || '',
+      String(r.noDoc || r.po_delivery_number || ''),
       getRecordCreator(r),
       r.barcode || '',
       r.sku || '',
@@ -956,7 +957,7 @@ function buildKeluarExcelRows(whName: string, d: any, an: any, rows: any[]) {
 }
 
 const MASUK_HEADERS = [
-  'Nama Gudang', 'Waktu Transaksi (WIB)', 'Tanggal', 'Dibuat Oleh', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi',
+  'Nama Gudang', 'Waktu Transaksi (WIB)', 'Tanggal', 'No. Dokumen', 'Dibuat Oleh', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi',
   'Expiry Date', 'Batch', 'Qty Stockkeeper', 'Stock Inbound', 'Status Match',
   'Status Ancantho', 'Admin Ancantho', 'Waktu Done (WIB)', 'Terakhir Diubah (WIB)', 'Diubah Oleh', 'Keterangan Stockkeeper', 'Keterangan Admin'
 ];

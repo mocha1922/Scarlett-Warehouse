@@ -28,6 +28,13 @@ export function compareDocuments(data) {
 }
 
 let suratJalanTab = "list";
+let documentStatusFilter = "review";
+const queueLabels = {
+  review: 'Perlu Dicek',
+  waiting: 'Menunggu Barang Masuk',
+  resolved: 'Cocok / Done',
+  all: 'Semua',
+};
 
 export function renderDocumentComparison(root, d, legacy) {
   const docs = compareDocuments(d);
@@ -71,30 +78,49 @@ export function renderDocumentComparison(root, d, legacy) {
     '<datalist id="sj-docs">' + [...docs.keys()].map(n => '<option value="'+esc(n)+'">').join('') + '</datalist>' +
     '<datalist id="sj-products">' + master.map(m => '<option value="'+esc(m.sku)+'">'+esc(m.nama)+'</option>').join('') + '</datalist>' +
     '<datalist id="sj-suppliers">' + suppliers.map(n => '<option value="'+esc(n)+'">').join('') + '</datalist>' +
-    '<div class="card" data-sj-panel="list"><h2>Daftar Surat Jalan</h2><button type="button" class="btn" id="sj-export">Download Excel</button>';
-  const missing = receipts.filter(r => !documentNumber(r)).length;
-  if (missing) html += '<p>'+fmtNum(missing)+' baris Barang Masuk belum punya nomor dokumen.</p>';
-  html += '<div class="form-grid"><label class="field">Cari No. Dokumen, nama barang, atau SKU<input id="sj-find" class="input" type="search"></label>' +
+    '<div class="card" data-sj-panel="list">' +
+    '<div class="toolbar" aria-label="Status dokumen">' +
+    Object.entries(queueLabels).map(([key,label]) =>
+      '<button type="button" class="btn" data-sj-status="'+key+'">'+label+' <span></span></button>').join('') + '</div>';
+  const missing = receipts.filter(r => !documentNumber(r));
+  html += '<label class="field">Cari No. Dokumen, nama barang, atau SKU<input id="sj-find" class="input" type="search"></label>' +
+    '<div class="toolbar"><details><summary class="btn">Filter Tanggal</summary><div class="form-grid">' +
     '<label class="field">Jenis tanggal<select id="sj-date-kind" class="input"><option value="all">Surat Jalan atau Barang Masuk</option><option value="sj">Tanggal Surat Jalan</option><option value="receipt">Tanggal Barang Masuk</option></select></label>' +
     '<label class="field">Dari tanggal<input id="sj-date-from" class="input" type="date"></label>' +
-    '<label class="field">Sampai tanggal<input id="sj-date-to" class="input" type="date"></label></div><p id="sj-filter-count" role="status"></p><details><summary class="btn">Rekap Produk per Tanggal</summary><div class="table-wrap" id="sj-daily"></div></details>';
-  if (!docs.size) html += '<p>Belum ada dokumen.</p>';
-  html += '<div class="table-wrap"><table><thead><tr><th>No. Dokumen</th><th>Tanggal Surat Jalan</th><th>Tanggal Barang Masuk</th><th>Jumlah SKU</th><th>Status</th><th>Aksi</th></tr></thead><tbody>';
-  for (const [doc, items] of docs) {
-    const rows = [...items.entries()];
+    '<label class="field">Sampai tanggal<input id="sj-date-to" class="input" type="date"></label></div></details>' +
+    '<details><summary class="btn">Laporan</summary><button type="button" class="btn" id="sj-export">Download Excel</button> ' +
+    '<button type="button" class="btn" id="sj-recap" aria-expanded="false" aria-controls="sj-daily">Rekap Produk per Tanggal</button></details></div>' +
+    '<div class="table-wrap" id="sj-daily" hidden></div>';
+  if (missing.length) {
+    html += '<details><summary class="btn">Barang Masuk Tanpa No. Dokumen ('+fmtNum(missing.length)+')</summary>' +
+      '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>SKU</th><th>Barang</th><th>Lokasi</th><th>Qty</th></tr></thead><tbody>' +
+      [...missing].sort((a,b) => String(b.tgl || '').localeCompare(String(a.tgl || ''))).map(row =>
+        '<tr><td>'+esc(row.tgl || '—')+'</td><td>'+esc(row.sku || row.barcode || '—')+'</td><td>'+esc(row.nama || '—')+
+        '</td><td>'+esc(row.lok || '—')+'</td><td>'+fmtNum(row.qty || 0)+'</td></tr>').join('') + '</tbody></table></div></details>';
+  }
+  html += '<p id="sj-filter-count" role="status"></p>' +
+    '<div class="table-wrap"><table><thead><tr><th>No. Dokumen</th><th>Tgl. Surat Jalan</th><th>Tgl. Barang Masuk</th><th>Status</th></tr></thead><tbody>';
+  const sortedDocs = [...docs].map(([doc, items]) => ({
+    doc, items, latest: [...(sjDates.get(doc) || []), ...(receiptDates.get(doc) || [])].sort().pop() || '',
+  })).sort((a,b) => b.latest.localeCompare(a.latest) || a.doc.localeCompare(b.doc));
+  for (const {doc, items} of sortedDocs) {
+    const rows = [...items.entries()].sort(([,a],[,b]) =>
+      Number(b.expected !== b.received) - Number(a.expected !== a.received));
+    const gapCount = rows.filter(([,v]) => v.expected !== v.received).length;
     const matched = rows.every(([,v]) => v.expected > 0 && v.expected === v.received);
     const pending = receipts.some(r => documentNumber(r) === doc && !isMasukAncanthoDone(r));
     const status = matched ? (pending ? 'Cocok' : 'Done') :
       rows.every(([,v]) => !v.expected) ? 'Belum ada Surat Jalan' :
-      rows.every(([,v]) => !v.received) ? 'Belum ada penerimaan' : 'Selisih';
-    html += '<tr data-sj-doc="' + esc(doc) + '"><td><button type="button" class="btn btn-sm" data-sj-detail aria-expanded="false">' + esc(doc) + '</button></td><td>' +
-      displayDates(sjDates.get(doc), 'Belum ada Surat Jalan') + '</td><td>' +
-      displayDates(receiptDates.get(doc), 'Belum ada penerimaan') + '</td><td>' + rows.length +
-      '</td><td>' + status + '</td><td>' + (sjDates.has(doc) || register.some(r => documentNumber(r) === doc)
-        ? '<button type="button" class="btn btn-sm" data-sj-edit="'+esc(doc)+'">Edit</button> ' +
-          '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="'+esc(doc)+'">Hapus</button>' : '') + '</td></tr>' +
-      '<tr hidden><td colspan="6">' + [...new Set(register.filter(r => documentNumber(r) === doc && r.created_by).map(r => String(r.created_by)))].map(name => '<p>Admin penginput: ' + esc(name) + '</p>').join('') + [...new Set(register.filter(r => documentNumber(r) === doc && r.ket).map(r => String(r.ket)))].map(note => '<p style="white-space:pre-wrap">Keterangan: ' + esc(note) + '</p>').join('') + '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
-      rows.map(([sku,v]) => '<tr data-sj-item><td>'+esc(sku)+'</td><td>'+esc(v.nama)+'</td><td>'+fmtNum(v.expected)+'</td><td>'+fmtNum(v.received)+'</td><td>'+fmtNum(v.received-v.expected)+'</td></tr>').join('')+
+      rows.every(([,v]) => !v.received) ? 'Menunggu Barang Masuk' : 'Selisih';
+    const queue = matched ? 'resolved' : status === 'Menunggu Barang Masuk' ? 'waiting' : 'review';
+    html += '<tr data-sj-doc="' + esc(doc) + '" data-sj-queue="' + queue + '"><td><button type="button" class="btn btn-sm" data-sj-detail aria-expanded="false">' + esc(doc) + '</button></td><td>' +
+      displayDates(sjDates.get(doc), '—') + '</td><td>' +
+      displayDates(receiptDates.get(doc), '—') + '</td><td><strong>' + status +
+      (status === 'Selisih' ? ' · ' + gapCount + ' SKU' : '') + '</strong></td></tr>' +
+      '<tr hidden><td colspan="4">' + (register.some(r => documentNumber(r) === doc)
+        ? '<div class="toolbar"><button type="button" class="btn btn-sm" data-sj-edit="'+esc(doc)+'">Edit</button> ' +
+          '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="'+esc(doc)+'">Hapus</button></div>' : '') + [...new Set(register.filter(r => documentNumber(r) === doc && r.created_by).map(r => String(r.created_by)))].map(name => '<p>Admin penginput: ' + esc(name) + '</p>').join('') + [...new Set(register.filter(r => documentNumber(r) === doc && r.ket).map(r => String(r.ket)))].map(note => '<p style="white-space:pre-wrap">Keterangan: ' + esc(note) + '</p>').join('') + '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
+      rows.map(([sku,v]) => '<tr data-sj-item><td>'+esc(sku)+'</td><td>'+esc(v.nama)+'</td><td>'+fmtNum(v.expected)+'</td><td>'+fmtNum(v.received)+'</td><td>'+(v.received > v.expected ? '+' : '')+fmtNum(v.received-v.expected)+'</td></tr>').join('')+
       '</tbody></table></div>'+(matched && pending ? '<button class="btn btn-primary" data-done="'+esc(doc)+'">Submit Done</button>' : '')+'</td></tr>';
   }
   root.innerHTML = html + '</tbody></table></div></div>';
@@ -102,31 +128,33 @@ export function renderDocumentComparison(root, d, legacy) {
   const kind = root.querySelector('#sj-date-kind') as HTMLSelectElement;
   const from = root.querySelector('#sj-date-from') as HTMLInputElement;
   const to = root.querySelector('#sj-date-to') as HTMLInputElement;
-  const dailyTotals = new Map<string, {date:string; sku:string; name:string; sj:number; masuk:number; hasSj:boolean; hasMasuk:boolean}>();
-  for (const [source, side] of [[register,'sj'],[receipts,'masuk']] as const) {
-    for (const row of source) {
-      const date = parseDate(row.tgl);
-      const sku = normSku(row.sku || row.barcode);
-      if (!date || !sku) continue;
-      const key = JSON.stringify([date,sku]);
-      const total = dailyTotals.get(key) || {date,sku,name:row.nama || sku,sj:0,masuk:0,hasSj:false,hasMasuk:false};
-      total[side] += Number(row.qty || 0);
-      if (side === 'sj') total.hasSj = true;
-      else total.hasMasuk = true;
-      dailyTotals.set(key,total);
-    }
-  }
-  const dailyRows = [...dailyTotals.values()].sort((a,b) => b.date.localeCompare(a.date) || a.name.localeCompare(b.name));
   function filteredDailyRows() {
     const query = find.value.trim().toLowerCase();
-    return dailyRows.filter(row => (!from.value || row.date >= from.value) &&
+    const dailyTotals = new Map<string, {date:string; sku:string; name:string; sj:number; masuk:number; hasSj:boolean; hasMasuk:boolean}>();
+    for (const [source, side] of [[register,'sj'],[receipts,'masuk']] as const) {
+      for (const row of source) {
+        const date = parseDate(row.tgl);
+        const sku = normSku(row.sku || row.barcode);
+        if (!date || !sku) continue;
+        if (query && ![documentNumber(row), sku, String(row.nama || '')]
+          .some(value => value.toLowerCase().includes(query))) continue;
+        const key = JSON.stringify([date,sku]);
+        const total = dailyTotals.get(key) || {date,sku,name:row.nama || sku,sj:0,masuk:0,hasSj:false,hasMasuk:false};
+        total[side] += Number(row.qty || 0);
+        if (side === 'sj') total.hasSj = true;
+        else total.hasMasuk = true;
+        dailyTotals.set(key,total);
+      }
+    }
+    return [...dailyTotals.values()].filter(row => (!from.value || row.date >= from.value) &&
       (!to.value || row.date <= to.value) && (kind.value !== 'sj' || row.hasSj) &&
-      (kind.value !== 'receipt' || row.hasMasuk) &&
-      [row.sku,row.name].some(value => value.toLowerCase().includes(query)));
+      (kind.value !== 'receipt' || row.hasMasuk))
+      .sort((a,b) => b.date.localeCompare(a.date) || a.name.localeCompare(b.name));
   }
   function filterDocuments() {
     const query = find.value.trim().toLowerCase();
     let visible = 0;
+    const counts = { review: 0, waiting: 0, resolved: 0, all: 0 };
     root.querySelectorAll<HTMLTableRowElement>('[data-sj-doc]').forEach(row => {
       const doc = row.dataset.sjDoc;
       const detail = row.nextElementSibling as HTMLTableRowElement;
@@ -138,13 +166,23 @@ export function renderDocumentComparison(root, d, legacy) {
         ...(kind.value === 'sj' ? [] : receiptDates.get(doc) || [])];
       const dateMatch = (!from.value && !to.value) || dates.some(date =>
         (!from.value || date >= from.value) && (!to.value || date <= to.value));
-      row.hidden = !dateMatch || Boolean(query && !docMatch && !productMatch.some(Boolean));
+      const queue = row.dataset.sjQueue as keyof typeof counts;
+      const filterMatch = dateMatch && (!query || docMatch || productMatch.some(Boolean));
+      if (filterMatch) { counts[queue]++; counts.all++; }
+      row.hidden = !filterMatch || (documentStatusFilter !== 'all' && queue !== documentStatusFilter);
       const button = row.querySelector('[data-sj-detail]')!;
       detail.hidden = row.hidden || button.getAttribute('aria-expanded') !== 'true';
       items.forEach((item, index) => { item.hidden = Boolean(query && !docMatch && !productMatch[index]); });
       if (!row.hidden) visible++;
     });
-    root.querySelector('#sj-daily')!.innerHTML =
+    statusButtons.forEach(button => {
+      const key = button.dataset.sjStatus as keyof typeof counts;
+      const active = key === documentStatusFilter;
+      button.classList.toggle('btn-primary', active);
+      button.setAttribute('aria-pressed', String(active));
+      button.querySelector('span')!.textContent = '(' + fmtNum(counts[key]) + ')';
+    });
+    if (!daily.hidden) daily.innerHTML =
       '<table><thead><tr><th>Tanggal</th><th>SKU</th><th>Produk</th><th>Qty SJ</th><th>Qty Masuk</th><th>Gap (Masuk − SJ)</th></tr></thead><tbody>' +
       (filteredDailyRows().map(row => '<tr><td>'+esc(row.date.split('-').reverse().join('/'))+'</td><td>'+esc(row.sku)+
         '</td><td>'+esc(row.name)+'</td><td>'+fmtNum(row.sj)+'</td><td>'+fmtNum(row.masuk)+'</td><td>'+
@@ -152,6 +190,20 @@ export function renderDocumentComparison(root, d, legacy) {
         '<tr><td colspan="6">Tidak ada produk yang cocok.</td></tr>') + '</tbody></table>';
     root.querySelector('#sj-filter-count')!.textContent = visible ? visible + ' dokumen ditemukan' : 'Tidak ada dokumen yang cocok.';
   }
+  const statusButtons = root.querySelectorAll('[data-sj-status]') as NodeListOf<HTMLButtonElement>;
+  const daily = root.querySelector('#sj-daily') as HTMLElement;
+  const recap = root.querySelector('#sj-recap') as HTMLButtonElement;
+  statusButtons.forEach(button => {
+    button.onclick = () => {
+      documentStatusFilter = button.dataset.sjStatus!;
+      filterDocuments();
+    };
+  });
+  recap.onclick = () => {
+    daily.hidden = !daily.hidden;
+    recap.setAttribute('aria-expanded', String(!daily.hidden));
+    filterDocuments();
+  };
   [find, kind, from, to].forEach(input => input.addEventListener('input', filterDocuments));
   filterDocuments();
   root.querySelector('#sj-export').onclick = () => {
@@ -204,8 +256,12 @@ export function renderDocumentComparison(root, d, legacy) {
     button.onclick = () => { suratJalanTab = button.dataset.sjTab; showTab(); };
   });
   root.querySelectorAll('[data-sj-detail]').forEach(button => {
+    const row = button.closest('tr');
+    row.addEventListener('click', event => {
+      if (!event.target.closest('button')) button.click();
+    });
     button.onclick = () => {
-      const detail = button.closest('tr').nextElementSibling;
+      const detail = row.nextElementSibling;
       detail.hidden = !detail.hidden;
       button.setAttribute('aria-expanded', String(!detail.hidden));
     };

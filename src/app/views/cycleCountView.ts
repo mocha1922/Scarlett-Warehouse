@@ -25,6 +25,7 @@ import { esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseQty, todayI
 import { byId, qsa, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 6B: CYCLE COUNT HARIAN & AKURASI ===
+const fieldCountByWarehouse = new Map<string, { id: string; tgl: string; createdBy: string }>();
 let cycleLocation = '';
 let cycleLocationSession = '';
 let cycleRole = 'admin'; // 'admin' | 'petugas'
@@ -63,20 +64,12 @@ export function renderCycleCount(root, d, an) {
     '<label class="field">SKU untuk barcode baru<input class="input" name="sku" maxlength="128" placeholder="Isi jika barcode belum dikenal"></label>' +
     (cycleRole === 'admin' ? '<label class="field">Tugaskan ke petugas<input class="input" name="petugas" placeholder="Semua Petugas"></label>' : '') +
     '<button class="btn btn-primary" ' + (activeSession?.status === 'SELESAI' ? 'disabled' : '') + '>Tambah lokasi / varian</button></form></div>';
-  function ensureSessionForDate(targetDate: string, opts?: any) {
-    var dt = parseDate(targetDate) || todayISO();
-    var dNow = curData();
-    dNow.cycleCounts = Array.isArray(dNow.cycleCounts) ? dNow.cycleCounts : [];
-    var existing = dNow.cycleCounts.find(function (s) { return !isRecordDeleted(s) && s.tgl === dt; });
-    if (existing && !opts?.newCount) {
-      cycleSelectedSessionId = existing.id;
-      return existing;
-    }
+  function makeCount(dt: string, title: string) {
     var actorName = getCurrentActorName(appState.W.user);
-    var created = stampCreateMetadata({
+    return stampCreateMetadata({
       id: 'cc_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
       tgl: dt,
-      judul: (opts && opts.judul) || 'Cycle Count Harian',
+      judul: title,
       status: 'AKTIF',
       blindCount: false,
       createdBy: actorName,
@@ -84,6 +77,17 @@ export function renderCycleCount(root, d, an) {
       closedAt: '',
       items: []
     }, { actor: actorName });
+  }
+  function ensureSessionForDate(targetDate: string) {
+    var dt = parseDate(targetDate) || todayISO();
+    var dNow = curData();
+    dNow.cycleCounts = Array.isArray(dNow.cycleCounts) ? dNow.cycleCounts : [];
+    var existing = dNow.cycleCounts.find(function (s) { return !isRecordDeleted(s) && s.tgl === dt; });
+    if (existing) {
+      cycleSelectedSessionId = existing.id;
+      return existing;
+    }
+    const created = makeCount(dt, 'Cycle Count Harian');
     dNow.cycleCounts.unshift(created);
     recordAuditEvent(dNow, {
       module: 'CYCLE_COUNT',
@@ -112,7 +116,7 @@ export function renderCycleCount(root, d, an) {
   );
 
   html += '<div class="card"><div class="form-grid">' +
-    '<div class="field"><label for="cc-session-sel">Sesi Tanggal Cycle Count</label><select id="cc-session-sel" class="input">' +
+    (fieldOnly ? '' : '<div class="field"><label for="cc-session-sel">Sesi Tanggal Cycle Count</label><select id="cc-session-sel" class="input">' +
     (sessions.length
       ? sessions.map(function (s) {
           var sm = computeCycleSessionMetrics(s, d.cycleCounts);
@@ -120,7 +124,7 @@ export function renderCycleCount(root, d, an) {
             esc(s.tgl) + ' · ' + (s.status === 'SELESAI' ? 'Selesai' : 'Aktif') + ' (' + sm.countedItems + '/' + sm.totalItems + ' SKU)</option>';
         }).join('')
       : '<option value="">(Belum ada sesi cycle count)</option>') +
-    '</select></div>' +
+    '</select></div>') +
     (fieldOnly ? '' : '<div class="field"><label for="cc-new-date">Buat / Buka Sesi Tanggal</label><div class="scan-row"><input id="cc-new-date" type="date" class="input" value="' + esc(today) + '" /><button type="button" class="btn btn-primary" id="cc-create-session-btn">Buka Sesi</button></div></div>') +
     '<div class="field"><label for="cc-user-inp">Nama User Aktif (' + (cycleRole === 'admin' ? 'Admin' : 'Petugas Hitung') + ')</label><div class="scan-row"><input id="cc-user-inp" type="text" class="input" value="' + esc(appState.W.user) + '" placeholder="Mis. Budi / Sari / Admin" /><button type="button" class="btn" id="cc-save-user-btn">Set</button></div></div>' +
     '</div></div>';
@@ -163,17 +167,27 @@ export function renderCycleCount(root, d, an) {
   }
 
   if (fieldOnly) {
+    const warehouse = appState.W.cur;
+    let fieldCount = fieldCountByWarehouse.get(warehouse);
+    let persisted = sessions.find(session => session.id === fieldCount?.id);
+    const actor = getCurrentActorName(appState.W.user);
+    if (!fieldCount || fieldCount.tgl !== today || fieldCount.createdBy !== actor || persisted?.status === 'SELESAI') {
+      persisted = sessions.find(session => session.tgl === today && session.status !== 'SELESAI' &&
+        session.judul === 'Hitungan Stockkeeper' && session.createdBy === actor);
+      fieldCount = persisted || makeCount(today, 'Hitungan Stokkeeper');
+      fieldCountByWarehouse.set(warehouse, fieldCount);
+    }
     root.innerHTML = html;
     root.insertAdjacentHTML('beforeend', '<div class="toolbar"><button type="button" class="btn btn-primary" id="cc-start-fresh">Mulai hitungan baru</button></div>');
     const start = byId('cc-start-fresh');
     start.onclick = () => {
       if (getEffectiveRole() !== 'stockkeeper') return;
       start.disabled = true;
-      ensureSessionForDate(todayISO(), { newCount: true });
+      fieldCountByWarehouse.set(warehouse, makeCount(todayISO(), 'Hitungan Stokkeeper'));
       renderApp();
       showToast('Hitungan baru dibuka dari sisa stok yang tersedia.', 'ok');
     };
-    renderFieldCountTable(root,d,activeSession,stock);
+    renderFieldCountTable(root,d,persisted || fieldCount,cycleLocationStock(d),!persisted);
     wireRoleAndSessionControls();
     return;
   }

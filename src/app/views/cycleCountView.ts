@@ -17,7 +17,7 @@ import {
 } from '../core/auditTimestamp.ts';
 import { buildCycleCountCSV, computeCycleSessionMetrics, downloadCSVFile, formatIndoDateUpper } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
-import { pushSharedWarehouseState, pullSharedWarehouseState, curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
+import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { closeTextModal, confirmDialog, openCopyTSV, openTextModal, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
@@ -25,7 +25,6 @@ import { esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseQty, todayI
 import { byId, qsa, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 6B: CYCLE COUNT HARIAN & AKURASI ===
-let startingCount = false;
 let cycleLocation = '';
 let cycleLocationSession = '';
 let cycleRole = 'admin'; // 'admin' | 'petugas'
@@ -107,7 +106,8 @@ export function renderCycleCount(root, d, an) {
 
   var html = pageHeaderHtml(
     'Cycle Count Harian & Akurasi',
-    'Admin menentukan lokasi target harian dan memantau akurasi stok, sementara petugas lapangan menghitung fisik via HP/scanner lalu unduh laporan CSV.',
+    fieldOnly ? 'Mulai hitungan baru dari sisa stok per lokasi.' :
+      'Admin menentukan lokasi target harian dan memantau akurasi stok, sementara petugas lapangan menghitung fisik via HP/scanner lalu unduh laporan CSV.',
     fieldOnly ? '' : headerActions
   );
 
@@ -166,54 +166,12 @@ export function renderCycleCount(root, d, an) {
     root.innerHTML = html;
     root.insertAdjacentHTML('beforeend', '<div class="toolbar"><button type="button" class="btn btn-primary" id="cc-start-fresh">Mulai hitungan baru</button></div>');
     const start = byId('cc-start-fresh');
-    start.onclick = async () => {
-      const sync = appState.sharedSyncState;
-      const wh = appState.W.cur;
-      if (startingCount) return;
-      if (navigator.onLine === false) {
-        showToast('Perangkat offline. Sambungkan internet untuk menarik stok terbaru.', 'warn');
-        return;
-      }
-      startingCount = true;
+    start.onclick = () => {
+      if (getEffectiveRole() !== 'stockkeeper') return;
       start.disabled = true;
-      start.textContent = 'Menyinkronkan stok…';
-      try {
-        const deadline = Date.now() + 15000;
-        while (sync.inFlight && Date.now() < deadline) {
-          await new Promise(resolve => setTimeout(resolve, 200));
-        }
-        if (sync.inFlight) {
-          showToast('Sinkronisasi masih berjalan. Coba lagi setelah selesai.', 'warn');
-          return;
-        }
-        if (appState.W.cur !== wh || getEffectiveRole() !== 'stockkeeper') return;
-        if (sync.pending || sync.dirty) {
-          if (sync.pushTimer) clearTimeout(sync.pushTimer);
-          if (sync.retryTimer) clearTimeout(sync.retryTimer);
-          sync.pushTimer = null;
-          sync.retryTimer = null;
-          await pushSharedWarehouseState();
-          if (sync.pending || sync.dirty) {
-            showToast(sync.lastError || 'Perubahan sebelumnya belum berhasil dikirim. Coba lagi.', 'warn');
-            return;
-          }
-        }
-        sync.lastError = '';
-        await pullSharedWarehouseState('manual');
-        if (appState.W.cur !== wh || getEffectiveRole() !== 'stockkeeper') return;
-        if (sync.lastError || sync.pending || !sync.initialCloudLoaded || navigator.onLine === false) {
-          showToast(sync.lastError || 'Stok terbaru belum berhasil dimuat. Coba lagi.', 'warn');
-          return;
-        }
-        ensureSessionForDate(todayISO(), { newCount: true });
-        await pushSharedWarehouseState();
-        if (sync.pending) showToast("Sesi baru masih menunggu sinkronisasi.", "warn");
-        renderApp();
-      } finally {
-        startingCount = false;
-        start.textContent = 'Mulai hitungan baru';
-        start.disabled = false;
-      }
+      ensureSessionForDate(todayISO(), { newCount: true });
+      renderApp();
+      showToast('Hitungan baru dibuka dari sisa stok yang tersedia.', 'ok');
     };
     renderFieldCountTable(root,d,activeSession,stock);
     wireRoleAndSessionControls();

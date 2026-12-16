@@ -4,10 +4,38 @@ import { cycleLineKey, cycleLocationStock } from '../core/cycleLocationStock.ts'
 import { curData, getWhMeta, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { showToast } from '../ui/feedback.ts';
-import { esc, fmtNum, normBarcode, normLoc, normSku, uid } from '../utils/format.ts';
+import { esc, fmtNum, normBarcode, normLoc, normSku, parseExpDate, uid } from '../utils/format.ts';
 
-type Line = {lok:string; sku:string; barcode:string; nama:string; qty:number; stokFisik?:number|null};
-const pending = new Map<string, Map<string, {line:Line; value:string; original:number|null}>>();
+type Line = {lok:string; sku:string; barcode:string; nama:string; qty:number; stokFisik?:number|null; exp?:string};
+type Draft = {line:Line; value:string; original:number|null; exp:string; originalExp:string|undefined};
+const pending = new Map<string, Map<string, Draft>>();
+
+function previousExpiries(data, throughDate: string) {
+  const dates = new Map<string, Set<string>>();
+  function add(row, location = row.lok) {
+    const expiry = parseExpDate(row.exp);
+    if (!expiry) return;
+    const key = cycleLineKey({...row,lok:location,sku:row.sku || row.barcode});
+    if (!dates.has(key)) dates.set(key,new Set());
+    dates.get(key)!.add(expiry);
+  }
+  const batches = filterActiveRecords(data.batches);
+  for (const row of batches) {
+    if (row.status !== 'HABIS' && Number(row.qty) > 0 && (!throughDate || !row.tglMasuk || row.tglMasuk <= throughDate)) add(row);
+  }
+  const keysWithBatches = new Set(dates.keys());
+  const sources = [
+    ...filterActiveRecords(data.mode === 'all' ? data.allstock : data.opening),
+    ...filterActiveRecords(data.masuk).filter(row => row.tgl && (!throughDate || row.tgl <= throughDate) &&
+      (!data.cutoff || row.tgl >= data.cutoff) && (data.mode !== 'all' || row.n === 1)),
+    ...filterActiveRecords(data.pindah).filter(row => row.tgl && (!throughDate || row.tgl <= throughDate) &&
+      (!data.cutoff || row.tgl >= data.cutoff) && (data.mode !== 'all' || row.n === 1)).map(row => ({...row,lok:row.ke})),
+  ];
+  for (const row of sources) {
+    if (!keysWithBatches.has(cycleLineKey({...row,sku:row.sku || row.barcode}))) add(row);
+  }
+  return dates;
+}
 
 export function renderFieldCountTable(root, data, session, stock: Map<string, Line>) {
   const wh = appState.W.cur;
@@ -15,6 +43,7 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
   const drafts = pending.get(scope) || new Map();
   pending.set(scope, drafts);
   const open = !!session && session.status !== 'SELESAI';
+  const previousExp = previousExpiries(data, session?.tgl || '');
   const blind = !!session?.blindCount;
   const rows = new Map<string, Line>();
   if (session?.status !== 'SELESAI') {
@@ -39,13 +68,22 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     (open ? '<details><summary class="btn">+ Tambah barang temuan</summary><form class="form-grid" id="cc-found">' +
       '<label class="field">Lokasi ditemukan<input class="input" name="lok" list="cc-racks" maxlength="128" required></label><datalist id="cc-racks">'+locations.map(l=>'<option value="'+esc(l)+'">').join('')+'</datalist>' +
       '<label class="field">Barcode varian<input class="input" name="barcode" maxlength="128" required></label><label class="field">SKU jika barcode baru<input class="input" name="sku" maxlength="128"></label>'+
+      '<label class="field">EXP (opsional)<input class="input" type="date" name="exp"></label>' +
       '<label class="field">Qty Actual<input class="input" type="number" name="actual" min="1" step="1" required></label><button class="btn">Tambahkan ke tabel</button></form></details>' : '') +
-    '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>SKU / Barcode</th><th>Nama barang</th><th>Qty Stock</th><th>Qty Actual</th><th>Gap (Actual − Stock)</th></tr></thead><tbody>' +
+    '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>SKU / Barcode</th><th>Nama barang</th><th>EXP</th><th>Qty Stock</th><th>Qty Actual</th><th>Gap (Actual − Stock)</th></tr></thead><tbody>' +
     sorted.map((line,i)=>{
-      const value = drafts.get(cycleLineKey(line))?.value ?? line.stokFisik ?? '';
-      return '<tr data-line="'+i+'"><td>'+esc(line.lok || 'Sesi lama tanpa lokasi')+'</td><td>'+esc(line.sku)+'<br>'+esc(line.barcode || '')+'</td><td>'+esc(line.nama)+'</td><td>'+(blind?'—':fmtNum(line.qty))+'</td><td>'+
-        (open ? '<input class="input" aria-label="Qty Actual '+esc(line.sku)+' di '+esc(line.lok)+'" style="width:7em" type="number" min="0" step="1" value="'+esc(value)+'">' : esc(value))+'</td><td data-gap>'+gap(value,line.qty)+'</td></tr>';
-    }).join('') + (!sorted.length ? '<tr><td colspan="6">Belum ada stok di lokasi untuk ditampilkan.</td></tr>' : '') + '</tbody></table></div>';
+      const key = cycleLineKey(line);
+      const draft = drafts.get(key);
+      const dates = [...(previousExp.get(key) || [])].sort();
+      const exp = draft?.exp ?? line.exp ?? (dates.length === 1 ? dates[0] : '');
+      const value = draft?.value ?? line.stokFisik ?? '';
+      const expiryInput = open
+        ? '<input class="input" type="date" data-cc-exp aria-label="EXP '+esc(line.sku)+' di '+esc(line.lok)+'" value="'+esc(exp)+'">' +
+          (line.exp === undefined && dates.length > 1 ? '<small>EXP sebelumnya: '+dates.map(esc).join(', ')+'</small>' : '')
+        : esc(exp || '—');
+      return '<tr data-line="'+i+'"><td>'+esc(line.lok || 'Sesi lama tanpa lokasi')+'</td><td>'+esc(line.sku)+'<br>'+esc(line.barcode || '')+'</td><td>'+esc(line.nama)+'</td><td>'+expiryInput+'</td><td>'+(blind?'—':fmtNum(line.qty))+'</td><td>'+
+        (open ? '<input class="input" aria-label="Qty Actual '+esc(line.sku)+' di '+esc(line.lok)+'" style="width:7em" type="number" data-cc-qty min="0" step="1" value="'+esc(value)+'">' : esc(value))+'</td><td data-gap>'+gap(value,line.qty)+'</td></tr>';
+    }).join('') + (!sorted.length ? '<tr><td colspan="7">Belum ada stok di lokasi untuk ditampilkan.</td></tr>' : '') + '</tbody></table></div>';
   root.appendChild(section);
   const find = section.querySelector<HTMLInputElement>('#cc-find-stock')!;
   find.oninput = () => section.querySelectorAll<HTMLElement>('tr[data-line]').forEach(tr=>{
@@ -58,9 +96,15 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     const tr = input.closest<HTMLTableRowElement>('tr[data-line]');
     if (!tr) return;
     const line = sorted[Number(tr.dataset.line)], key=cycleLineKey(line);
-    if (input.value === '' || input.value === String(line.stokFisik ?? '')) drafts.delete(key);
-    else drafts.set(key,{line,value:input.value,original:drafts.get(key)?.original ?? line.stokFisik ?? null});
-    tr.querySelector('[data-gap]')!.textContent=gap(input.value,line.qty);
+    const actual = tr.querySelector<HTMLInputElement>('[data-cc-qty]')!;
+    const expiry = tr.querySelector<HTMLInputElement>('[data-cc-exp]')!;
+    const dates = previousExp.get(key);
+    const storedExp = line.exp ?? (dates?.size === 1 ? [...dates][0] : '');
+    const original = drafts.get(key)?.original ?? line.stokFisik ?? null;
+    const originalExp = drafts.get(key) ? drafts.get(key)!.originalExp : line.exp;
+    if ((actual.value === '' || actual.value === String(original ?? '')) && expiry.value === storedExp) drafts.delete(key);
+    else drafts.set(key,{line,value:actual.value,original,exp:expiry.value,originalExp});
+    tr.querySelector('[data-gap]')!.textContent=gap(actual.value,line.qty);
   });
   const found = section.querySelector<HTMLFormElement>('#cc-found');
   if (found) found.onsubmit = event=>{
@@ -73,7 +117,7 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     const line={lok,sku,barcode,nama:known?.nama || sku,qty:0};
     const key=cycleLineKey(line);
     if(rows.has(key) || stock.get(key)?.qty) {showToast('Barang sudah ada. Isi Qty Actual pada barisnya.','warn');return;}
-    drafts.set(key,{line,value,original:null}); renderApp();
+    drafts.set(key,{line,value,original:null,exp:String(fields.get('exp') || ''),originalExp:undefined}); renderApp();
   };
   section.querySelector('#cc-save-grid')?.addEventListener('click',()=>{
     if (!drafts.size) {showToast('Belum ada hitungan baru','info');return;}
@@ -83,27 +127,31 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
       showToast('Tanggal DCC di luar periode stok aktif. Hitungan belum disimpan.','warn'); return;
     }
     const live=cycleLocationStock(fresh,target.tgl), items=new Map(filterActiveRecords(target.items).map(r=>[cycleLineKey(r),r]));
-    for (const [key,{line,value,original}] of drafts) {
+    for (const [key,{line,value,original,originalExp,exp}] of drafts) {
       const item=items.get(key);
-      if (!value.trim() || !Number.isSafeInteger(Number(value)) || Number(value)<0) {showToast('Qty Actual harus bilangan bulat 0 atau lebih','warn');return;}
+      if (value !== '' && (!Number.isSafeInteger(Number(value)) || Number(value)<0)) {showToast('Qty Actual harus bilangan bulat 0 atau lebih','warn');return;}
+      if (exp && parseExpDate(exp) !== exp) { showToast('Tanggal EXP tidak valid.','warn'); return; }
+      if (!value && !item && !live.get(key)?.qty) { showToast('Isi Qty Actual untuk barang temuan.','warn'); return; }
       if (!line.lok) { showToast('Hitungan lama tanpa lokasi. Pilih baris rak yang sesuai.','warn'); return; }
-      if ((item?.stokFisik ?? null)!==original || (live.get(key)?.qty || 0)!==(stock.get(key)?.qty || 0)) {
+      if ((item?.stokFisik ?? null)!==original || item?.exp!==originalExp || (live.get(key)?.qty || 0)!==(stock.get(key)?.qty || 0)) {
         drafts.delete(key); renderApp(); showToast('Data '+line.sku+' di '+line.lok+' berubah. Periksa dan isi ulang baris itu.','warn');return;
       }
     }
     const actor=getCurrentActorName(appState.W.user);
     let adjustments = 0;
-    for (const [key,{line,value}] of drafts) {
+    for (const [key,{line,value,exp}] of drafts) {
       let item=items.get(key);
       if (!item) {
         item=stampCreateMetadata({id:uid(),lok:line.lok,sku:line.sku,barcode:line.barcode,nama:line.nama,stokWms:line.qty,assignedTo:'Semua Petugas',selisihSebelumnya:null,catatan:''},{actor});
         (target.items ||= []).push(item);
       }
       const before={...item};
-      Object.assign(item,{stokFisik:Number(value),status:'TERHITUNG',countedBy:actor,countedAt:formatWibDateTime()});
+      item.exp = exp;
+      if (value !== '') Object.assign(item,{stokFisik:Number(value),status:'TERHITUNG',countedBy:actor,countedAt:formatWibDateTime()});
+      else if (!item.status) item.status = 'BELUM';
       stampUpdateMetadata(item,before,{actor});
       const balance = live.get(key)?.qty || 0;
-      const change = Number(value) - balance;
+      const change = value === '' ? 0 : Number(value) - balance;
       if (change) {
         const collection = change > 0 ? 'masuk' : 'keluar';
         const label = 'Adjustment DCC ' + target.tgl;
@@ -111,7 +159,7 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
         const tx = stampCreateMetadata({
           id:uid(), tgl:target.tgl, tx_at:day+'/'+month+'/'+year+' '+item.countedAt.slice(-8),
           lok:line.lok, sku:line.sku, barcode:line.barcode, nama:line.nama, qty:Math.abs(change),
-          by:actor, n:1, ket:label
+          by:actor, n:1, ket:label, exp
         },{actor});
         (fresh[collection] ||= []).push(tx);
         recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'ADJUSTMENT_DCC',entityId:tx.id,

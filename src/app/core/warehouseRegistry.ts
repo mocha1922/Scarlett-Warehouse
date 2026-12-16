@@ -143,7 +143,7 @@ export function updateSyncButtonUI() {
     span.textContent = appState.sharedSyncState.pending ? 'Menunggu' : 'Sinkron';
   }
   btn.title = appState.sharedSyncState.pending
-    ? 'Ada perubahan tersimpan di perangkat menunggu koneksi stabil untuk disinkronkan. Klik untuk coba sinkron sekarang.'
+    ? (appState.sharedSyncState.lastError || 'Perubahan lokal menunggu sinkronisasi. Klik untuk coba lagi.')
     : 'Sinkronkan data terbaru lintas perangkat & pengguna';
 }
 
@@ -588,7 +588,9 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       baseRev > 0 &&
       Boolean(baseSnap && baseSnap.warehouses) &&
       appState.sharedSyncState.storageMode !== 'firestore';
-    var deltaPayload = canDelta ? computeClientSnapshotDelta(baseSnap, outboundSnap) : null;
+    // Exclude audit history from both sides so a Stockkeeper save does not request audit deletions.
+    var deltaBase = canDelta && isServerStockkeeper ? stripAuditLogsFromSnapshot(baseSnap) : baseSnap;
+    var deltaPayload = canDelta ? computeClientSnapshotDelta(deltaBase, outboundSnap) : null;
 
     if (canDelta && deltaPayload && Object.keys(deltaPayload).length === 0) {
       appState.sharedSyncState.pending = false;
@@ -623,7 +625,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       appState.sharedSyncState.revision = Number(res.revision || 0);
       appState.sharedSyncState.snapshot = cloneJsonSafe(outboundSnap);
       appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
-      appState.sharedSyncState.pending = false;
+      appState.sharedSyncState.pending = appState.sharedSyncState.dirty;
       appState.sharedSyncState.retryDelayMs = 2000;
       appState.sharedSyncState.lastError = '';
       adaptivePollDelayMs = POLL_BASE_MS;
@@ -721,10 +723,11 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
         var conflictRev = Number(remoteLatest.revision || 0);
         var conflictIsServerStockkeeper = appState.sharedSyncState.storageMode !== 'firestore' && getEffectiveRole() === 'stockkeeper';
         var outboundMergedSnap = conflictIsServerStockkeeper ? stripAuditLogsFromSnapshot(mergedSnap) : mergedSnap;
+        var conflictRemoteSnap = { warehousesMeta: remoteLatest.warehousesMeta, warehouses: remoteLatest.warehouses || {} };
         var conflictDelta =
           conflictRev > 0 && appState.sharedSyncState.storageMode !== 'firestore'
             ? computeClientSnapshotDelta(
-                { warehousesMeta: remoteLatest.warehousesMeta, warehouses: remoteLatest.warehouses || {} },
+                conflictIsServerStockkeeper ? stripAuditLogsFromSnapshot(conflictRemoteSnap) : conflictRemoteSnap,
                 outboundMergedSnap
               )
             : null;
@@ -763,8 +766,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
           appState.sharedSyncState.revision = Number(resolvedRes.revision || 0);
           appState.sharedSyncState.snapshot = cloneJsonSafe(outboundMergedSnap);
           appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
-          appState.sharedSyncState.pending = false;
-          appState.sharedSyncState.dirty = false;
+          appState.sharedSyncState.pending = appState.sharedSyncState.dirty;
           appState.sharedSyncState.retryDelayMs = 2000;
           appState.sharedSyncState.lastError = '';
           appState.sharedSyncState.offlineNotified = false;
@@ -817,17 +819,26 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
   }
   if (appState.sharedSyncState.pending && appState.sharedSyncState.initialCloudLoaded) {
     if (isInitialOrManual === 'manual') {
+      if (appState.sharedSyncState.pushTimer) {
+        clearTimeout(appState.sharedSyncState.pushTimer);
+        appState.sharedSyncState.pushTimer = null;
+      }
       await pushSharedWarehouseState();
       if (!appState.sharedSyncState.pending) {
         var manualLabel = appState.sharedSyncState.storageMode === 'firestore'
           ? 'Firebase'
           : (appState.sharedSyncState.storageMode === 'postgres' ? 'Neon PostgreSQL' : 'server');
         showToast('Perubahan tertunda berhasil disimpan ke ' + manualLabel, 'ok');
+      } else {
+        showToast(appState.sharedSyncState.lastError || 'Perubahan lokal masih menunggu sinkronisasi.', 'warn');
+        return;
       }
-    } else if (!appState.sharedSyncState.inFlight && !appState.sharedSyncState.pushTimer && !appState.sharedSyncState.retryTimer) {
-      void pushSharedWarehouseState();
+    } else {
+      if (!appState.sharedSyncState.inFlight && !appState.sharedSyncState.pushTimer && !appState.sharedSyncState.retryTimer) {
+        void pushSharedWarehouseState();
+      }
+      return;
     }
-    return;
   }
   if (appState.sharedSyncState.inFlight || appState.sharedSyncState.dirty || appState.sharedSyncState.pushTimer) return;
   appState.sharedSyncState.inFlight = true;

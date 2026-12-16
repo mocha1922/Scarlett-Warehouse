@@ -58,6 +58,12 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     a.sku.localeCompare(b.sku) || String(a.barcode || '').localeCompare(b.barcode || ''));
   const gap = (value, qty) => value === '' || value == null || blind ? '—' : fmtNum(Number(value)-qty);
   const locations = [...new Set([...data.lokasi || [], ...sorted.map(r=>r.lok)].filter(Boolean))].sort();
+  const products = new Map<string, Line>();
+  for (const product of [...stock.values(), ...filterActiveRecords(data.master)]) {
+    const barcode = normBarcode(product.barcode);
+    const sku = normSku(product.sku);
+    if (barcode && sku) products.set(JSON.stringify([sku,barcode]),{...product,barcode,sku});
+  }
   const section = document.createElement('section');
   section.className = 'card';
   section.innerHTML = '<div class="toolbar"><h2>Stok per lokasi</h2><input class="input" type="search" id="cc-find-stock" placeholder="Cari lokasi, SKU, barcode, atau barang">' +
@@ -66,10 +72,12 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     (!session ? '<p>Stok tersedia di bawah. Untuk menyimpan hitungan, Super Admin perlu membuka sesi.</p>' : '') +
     (blind ? '<p>Mode hitung buta aktif. Qty Stock dan Gap disembunyikan selama penghitungan.</p>' : '') +
     (open ? '<details><summary class="btn">+ Tambah barang temuan</summary><form class="form-grid" id="cc-found">' +
-      '<label class="field">Lokasi ditemukan<input class="input" name="lok" list="cc-racks" maxlength="128" required></label><datalist id="cc-racks">'+locations.map(l=>'<option value="'+esc(l)+'">').join('')+'</datalist>' +
-      '<label class="field">Barcode varian<input class="input" name="barcode" maxlength="128" required></label><label class="field">SKU jika barcode baru<input class="input" name="sku" maxlength="128"></label>'+
+      '<label class="field">Lokasi ditemukan<input class="input" name="lok" list="cc-racks" maxlength="128" required></label>' +
+      '<label class="field">Barcode, SKU, atau nama varian<input class="input" name="barcode" list="cc-products" maxlength="250" autocomplete="off" required></label><label class="field">SKU jika barcode baru<input class="input" name="sku" maxlength="128"></label>'+
       '<label class="field">EXP (opsional)<input class="input" type="date" name="exp"></label>' +
       '<label class="field">Qty Actual<input class="input" type="number" name="actual" min="1" step="1" required></label><button class="btn">Tambahkan ke tabel</button></form></details>' : '') +
+    '<datalist id="cc-racks">'+locations.map(l=>'<option value="'+esc(l)+'">').join('')+'</datalist>' +
+    '<datalist id="cc-products">'+[...products.values()].map(p=>'<option value="'+esc(p.barcode)+'">'+esc(p.sku+' · '+p.nama)+'</option>').join('')+'</datalist>' +
     '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>SKU / Barcode</th><th>Nama barang</th><th>EXP</th><th>Qty Stock</th><th>Qty Actual</th><th>Gap (Actual − Stock)</th></tr></thead><tbody>' +
     sorted.map((line,i)=>{
       const key = cycleLineKey(line);
@@ -81,7 +89,9 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
         ? '<input class="input" type="date" data-cc-exp aria-label="EXP '+esc(line.sku)+' di '+esc(line.lok)+'" value="'+esc(exp)+'">' +
           (line.exp === undefined && dates.length > 1 ? '<small>EXP sebelumnya: '+dates.map(esc).join(', ')+'</small>' : '')
         : esc(exp || '—');
-      return '<tr data-line="'+i+'"><td>'+esc(line.lok || 'Sesi lama tanpa lokasi')+'</td><td>'+esc(line.sku)+'<br>'+esc(line.barcode || '')+'</td><td>'+esc(line.nama)+'</td><td>'+expiryInput+'</td><td>'+(blind?'—':fmtNum(line.qty))+'</td><td>'+
+      const correction = open && line.lok
+        ? '<details><summary>Ubah lokasi</summary><form data-cc-location><input class="input" name="destination" aria-label="Lokasi tujuan" list="cc-racks" maxlength="128" required><button class="btn btn-sm">Simpan lokasi</button></form></details>' : '';
+      return '<tr data-line="'+i+'"><td>'+esc(line.lok || 'Sesi lama tanpa lokasi')+correction+'</td><td>'+esc(line.sku)+'<br>'+esc(line.barcode || '')+'</td><td>'+esc(line.nama)+'</td><td>'+expiryInput+'</td><td>'+(blind?'—':fmtNum(line.qty))+'</td><td>'+
         (open ? '<input class="input" aria-label="Qty Actual '+esc(line.sku)+' di '+esc(line.lok)+'" style="width:7em" type="number" data-cc-qty min="0" step="1" value="'+esc(value)+'">' : esc(value))+'</td><td data-gap>'+gap(value,line.qty)+'</td></tr>';
     }).join('') + (!sorted.length ? '<tr><td colspan="7">Belum ada stok di lokasi untuk ditampilkan.</td></tr>' : '') + '</tbody></table></div>';
   root.appendChild(section);
@@ -94,7 +104,7 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
   section.addEventListener('input',event=>{
     const input = event.target as HTMLInputElement;
     const tr = input.closest<HTMLTableRowElement>('tr[data-line]');
-    if (!tr) return;
+    if (!tr || !input.matches('[data-cc-qty], [data-cc-exp]')) return;
     const line = sorted[Number(tr.dataset.line)], key=cycleLineKey(line);
     const actual = tr.querySelector<HTMLInputElement>('[data-cc-qty]')!;
     const expiry = tr.querySelector<HTMLInputElement>('[data-cc-exp]')!;
@@ -110,8 +120,15 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
   if (found) found.onsubmit = event=>{
     event.preventDefault();
     const fields = new FormData(found);
-    const barcode=normBarcode(fields.get('barcode')), lok=normLoc(fields.get('lok'));
-    const known=filterActiveRecords(data.master).find(r=>normBarcode(r.barcode)===barcode) || [...stock.values()].find(r=>r.barcode===barcode);
+    const query = String(fields.get('barcode') || '').trim();
+    const lok = normLoc(fields.get('lok'));
+    const barcodeMatches = [...products.values()].filter(p=>p.barcode===normBarcode(query));
+    const matches = barcodeMatches.length ? barcodeMatches : [...products.values()].filter(p=>
+      p.sku===normSku(query) || String(p.nama || '').toUpperCase().includes(normSku(query)));
+    if (matches.length > 1) {showToast('Ada beberapa varian yang cocok. Pilih barcode dari saran produk.','warn');return;}
+    const known = matches[0];
+    if (!known && !/^[0-9a-z_-]{1,128}$/i.test(query)) {showToast('Pilih varian dari saran atau masukkan barcode baru.','warn');return;}
+    const barcode = known?.barcode || normBarcode(query);
     const sku=normSku(known?.sku || fields.get('sku')), value=String(fields.get('actual'));
     if (!barcode || !lok || !sku) {showToast('Isi lokasi, barcode, dan SKU untuk varian baru','warn');return;}
     const line={lok,sku,barcode,nama:known?.nama || sku,qty:0};
@@ -119,6 +136,55 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     if(rows.has(key) || stock.get(key)?.qty) {showToast('Barang sudah ada. Isi Qty Actual pada barisnya.','warn');return;}
     drafts.set(key,{line,value,original:null,exp:String(fields.get('exp') || ''),originalExp:undefined}); renderApp();
   };
+  section.querySelectorAll<HTMLFormElement>('[data-cc-location]').forEach(form=>{
+    form.onsubmit = event=>{
+      event.preventDefault();
+      const line=sorted[Number(form.closest('tr')!.dataset.line)], key=cycleLineKey(line);
+      const destination=normLoc(new FormData(form).get('destination'));
+      if (!destination || destination===line.lok) {showToast('Pilih lokasi tujuan yang berbeda.','warn');return;}
+      if (!locations.some(location=>normLoc(location)===destination)) {showToast('Pilih lokasi tujuan yang terdaftar.','warn');return;}
+      const corrected={...line,lok:destination}, nextKey=cycleLineKey(corrected);
+      const fresh=curData(), target=filterActiveRecords(fresh.cycleCounts).find(s=>s.id===session.id);
+      if (wh!==appState.W.cur || !target || target.status==='SELESAI' || !target.tgl ||
+          (fresh.cutoff && target.tgl<fresh.cutoff)) {showToast('Sesi Cycle Count sudah berubah.','warn');return;}
+      const live=cycleLocationStock(fresh,target.tgl), current=cycleLocationStock(fresh);
+      const items=filterActiveRecords(target.items);
+      if (drafts.has(nextKey) || items.some(item=>cycleLineKey(item)===nextKey) || live.get(nextKey)?.qty || current.get(nextKey)?.qty) {
+        showToast('Varian sudah tercatat di lokasi tujuan. Cek kedua baris sebelum koreksi.','warn');return;
+      }
+      const draft=drafts.get(key);
+      const item=items.find(item=>cycleLineKey(item)===key);
+      const qty=live.get(key)?.qty || 0;
+      if (draft && !item && !qty && !current.get(key)?.qty && !stock.get(key)?.qty) {
+        drafts.delete(key);
+        drafts.set(nextKey,{...draft,line:corrected});
+        renderApp(); showToast('Lokasi barang temuan diperbarui.','ok');return;
+      }
+      if (draft || qty<=0 || qty!==(stock.get(key)?.qty || 0) || qty!==current.get(key)?.qty) {
+        showToast('Simpan hitungan yang tertunda dan pastikan stok asal masih sesuai.','warn');return;
+      }
+      const dates=previousExpiries(fresh,target.tgl).get(key);
+      if (dates && dates.size>1) {showToast('Stok punya beberapa EXP. Gunakan Perpindahan Barang per EXP.','warn');return;}
+      if (!window.confirm('Koreksi lokasi '+line.sku+': '+line.lok+' → '+destination+' ('+fmtNum(qty)+' PCS)?')) return;
+      const actor=getCurrentActorName(appState.W.user);
+      const label='Koreksi Lokasi DCC '+target.tgl;
+      const move=stampCreateMetadata({
+        id:uid(),tgl:target.tgl,dari:line.lok,ke:destination,sku:line.sku,barcode:line.barcode,nama:line.nama,
+        qty,exp:dates?.values().next().value || item?.exp || '',by:actor,n:1,ket:label,
+      },{actor});
+      (fresh.pindah ||= []).push(move);
+      if (item) {
+        const before={...item};
+        item.lok=destination;
+        stampUpdateMetadata(item,before,{actor});
+        stampUpdateMetadata(target,target,{actor});
+      }
+      recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'CORRECT_LOCATION',entityId:move.id,entityLabel:label,actor,
+        summary:label+' · '+line.sku+' · '+line.lok+' → '+destination,after:move});
+      writeWarehouseData(wh,fresh);
+      renderApp(); showToast('Lokasi stok diperbarui.','ok');
+    };
+  });
   section.querySelector('#cc-save-grid')?.addEventListener('click',()=>{
     if (!drafts.size) {showToast('Belum ada hitungan baru','info');return;}
     const fresh=curData(), target=filterActiveRecords(fresh.cycleCounts).find(s=>s.id===session.id);

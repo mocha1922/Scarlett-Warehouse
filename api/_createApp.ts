@@ -1337,10 +1337,11 @@ function canUpdateFieldCount(prev: Record<string, unknown> | undefined, next: Re
   if (!prev) {
     const allowed = ['id', 'tgl', 'judul', 'status', 'blindCount', 'createdBy', 'createdAt', 'closedAt',
       'items', 'created_at', 'created_by', 'updated_at', 'updated_by', 'tx_at'];
-    return typeof next.id === 'string' && /^cc_[a-z0-9]+_[a-z0-9]+$/.test(next.id) &&
+    if (!(typeof next.id === 'string' && /^cc_[a-z0-9]+_[a-z0-9]+$/.test(next.id) &&
       next.tgl === todayServerWibISO() && next.status === 'AKTIF' && next.closedAt === '' &&
-      next.blindCount === false && Array.isArray(next.items) && next.items.length === 0 &&
-      Object.keys(next).every(key => allowed.includes(key));
+      next.blindCount === false && Object.keys(next).every(key => allowed.includes(key)))) return false;
+    // A first sync can include counts entered before the session reached the server.
+    prev = { ...next, items: [] };
   }
   if (prev.deleted_at || prev.status === 'SELESAI' || !Array.isArray(next.items)) return false;
   const unchangedExcept = (a: Record<string, unknown>, b: Record<string, unknown>, allowed: string[]) =>
@@ -1350,20 +1351,24 @@ function canUpdateFieldCount(prev: Record<string, unknown> | undefined, next: Re
   if (!unchangedExcept(prev, next, ['items', ...stamps])) return false;
   const old = new Map((Array.isArray(prev.items) ? prev.items : []).filter(isPlainObject).map(row => [row.id, row]));
   const ids = new Set();
-  const countFields = ['stokFisik', 'status', 'countedBy', 'countedAt', 'catatan', ...stamps];
+  const countFields = ['stokFisik', 'status', 'countedBy', 'countedAt', 'catatan', 'exp', ...stamps];
   for (const row of next.items) {
     if (!isPlainObject(row) || typeof row.id !== 'string' || !row.id || ids.has(row.id)) return false;
     ids.add(row.id);
     const before = old.get(row.id);
     if (before && stableStringify(row) === stableStringify(before)) continue;
-    if (row.stokFisik !== null && !(typeof row.stokFisik === 'number' && Number.isFinite(row.stokFisik) && row.stokFisik >= 0)) return false;
+    if (row.exp != null && (typeof row.exp !== 'string' || (row.exp !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(row.exp)))) return false;
+    if ((row.status === 'TERHITUNG' || row.stokFisik != null) &&
+        !(typeof row.stokFisik === 'number' && Number.isFinite(row.stokFisik) && row.stokFisik >= 0)) return false;
     if (before) {
-      if (before.deleted_at || row.status !== 'TERHITUNG' || !unchangedExcept(before, row, countFields)) return false;
+      if (before.deleted_at || !unchangedExcept(before, row, countFields) ||
+          (row.status !== 'TERHITUNG' && !unchangedExcept(before, row, ['exp', ...stamps]))) return false;
     } else {
       const allowed = [...countFields, 'id','lok','sku','barcode','nama','assignedTo','stokWms','selisihSebelumnya','created_at','created_by','tx_at'];
       if (Object.keys(row).some(k => !allowed.includes(k)) || !row.lok || !row.sku ||
           typeof row.stokWms !== 'number' || !Number.isFinite(row.stokWms) || row.selisihSebelumnya !== null ||
-          row.assignedTo !== 'Semua Petugas' || !['MENUNGGU','TERHITUNG'].includes(String(row.status))) return false;
+          row.assignedTo !== 'Semua Petugas' ||
+          (!['MENUNGGU','TERHITUNG'].includes(String(row.status)) && !(row.status === 'BELUM' && row.stokFisik == null && row.exp !== undefined))) return false;
     }
   }
   return [...old.keys()].every(id => ids.has(id));

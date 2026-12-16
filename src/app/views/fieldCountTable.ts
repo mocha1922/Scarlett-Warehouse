@@ -149,18 +149,15 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
           (fresh.cutoff && target.tgl<fresh.cutoff)) {showToast('Sesi Cycle Count sudah berubah.','warn');return;}
       const live=cycleLocationStock(fresh,target.tgl), current=cycleLocationStock(fresh);
       const items=filterActiveRecords(target.items);
-      const destinationItem=items.find(item=>cycleLineKey(item)===nextKey);
-      const destinationQty=current.get(nextKey)?.qty || 0;
-      if (drafts.has(nextKey)) {
-        showToast('Simpan hitungan di lokasi tujuan sebelum koreksi lokasi.','warn');return;
+      if (drafts.has(nextKey) || items.some(item=>cycleLineKey(item)===nextKey) ||
+          live.get(nextKey)?.qty || current.get(nextKey)?.qty) {
+        showToast('Varian sudah tercatat di rak tujuan. Cek Qty Actual di baris rak tujuan agar stok tidak tercatat dua kali.','warn');
+        return;
       }
       const draft=drafts.get(key);
       const item=items.find(item=>cycleLineKey(item)===key);
       const qty=live.get(key)?.qty || 0;
       if (draft && !item && !qty && !current.get(key)?.qty && !stock.get(key)?.qty) {
-        if (destinationItem || live.get(nextKey)?.qty || destinationQty) {
-          showToast('Barang temuan sudah tercatat di rak tujuan. Isi total Qty Actual di baris rak tujuan.','warn');return;
-        }
         drafts.delete(key);
         drafts.set(nextKey,{...draft,line:corrected});
         renderApp(); showToast('Lokasi barang temuan diperbarui.','ok');return;
@@ -171,8 +168,7 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
       const dates=previousExpiries(fresh,target.tgl).get(key);
       if (dates && dates.size>1) {showToast('Stok punya beberapa EXP. Gunakan Perpindahan Barang per EXP.','warn');return;}
       const confirmation = 'Koreksi lokasi '+line.sku+' dari '+line.lok+' ke '+destination+'?' +
-        (target.blindCount ? '' : '\nQty dipindahkan: '+fmtNum(qty)+' PCS. Stok tujuan: '+fmtNum(destinationQty)+' → '+fmtNum(destinationQty+qty)+' PCS.') +
-        (destinationItem?.stokFisik != null ? '\nQty Actual yang sudah disimpan di rak tujuan tetap tercatat. Cek kembali dengan stok yang baru.' : '');
+        (target.blindCount ? '' : '\nQty dipindahkan: '+fmtNum(qty)+' PCS.');
       if (!window.confirm(confirmation)) return;
       const actor=getCurrentActorName(appState.W.user);
       const label='Koreksi Lokasi DCC '+target.tgl;
@@ -181,16 +177,10 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
         qty,exp:dates?.values().next().value || item?.exp || '',by:actor,n:1,ket:label,
       },{actor});
       (fresh.pindah ||= []).push(move);
-      if (item && !destinationItem && !destinationQty && !live.get(nextKey)?.qty) {
+      if (item) {
         const before={...item};
         item.lok=destination;
         stampUpdateMetadata(item,before,{actor});
-        stampUpdateMetadata(target,target,{actor});
-      }
-      if (destinationItem && destinationItem.stokFisik == null) {
-        const before={...destinationItem};
-        destinationItem.stokWms=(live.get(nextKey)?.qty || 0)+qty;
-        stampUpdateMetadata(destinationItem,before,{actor});
         stampUpdateMetadata(target,target,{actor});
       }
       recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'CORRECT_LOCATION',entityId:move.id,entityLabel:label,actor,

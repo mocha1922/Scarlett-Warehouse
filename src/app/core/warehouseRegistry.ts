@@ -494,13 +494,14 @@ export function scheduleSharedSyncRetry() {
   if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending) return;
   if (appState.sharedSyncState.retryTimer) clearTimeout(appState.sharedSyncState.retryTimer);
   var delay = appState.sharedSyncState.retryDelayMs;
-  appState.sharedSyncState.retryDelayMs = Math.min(15000, Math.round(appState.sharedSyncState.retryDelayMs * 1.8));
+  const jitter = Math.round(Math.random() * Math.min(5000, delay * 0.25));
+  appState.sharedSyncState.retryDelayMs = Math.min(60000, Math.round(delay * 1.8));
   appState.sharedSyncState.retryTimer = setTimeout(function () {
     appState.sharedSyncState.retryTimer = null;
     if (appState.sharedSyncState.pending && appState.appAuthStatusCache.authenticated) {
       void pushSharedWarehouseState();
     }
-  }, delay);
+  }, delay + jitter);
 }
 
 let realtimePending = false;

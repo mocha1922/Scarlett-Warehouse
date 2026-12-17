@@ -41,7 +41,7 @@ async function fetchRevision(channel: string): Promise<number | null> {
         return revision;
       }
     }
-    if (response.status === 429 || response.status === 503) {
+    if (response.status === 429 || response.status >= 500) {
       busyDelayMs = busyDelayMs ? Math.min(120000, busyDelayMs * 2) : 15000;
       const retryAfter = response.headers.get('Retry-After');
       const seconds = retryAfter !== null ? Number(retryAfter) : NaN;

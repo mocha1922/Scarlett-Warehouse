@@ -2923,7 +2923,7 @@ export function createApp(options?: CreateAppOptions) {
           res.status(304).end();
           return;
         }
-        if (Number.isFinite(sinceRaw) && sinceRaw >= 0 && sinceRaw >= fastMeta.revision) {
+        if (Number.isFinite(sinceRaw) && sinceRaw >= 0 && sinceRaw === fastMeta.revision) {
           res.json({
             changed: false,
             revision: fastMeta.revision,
@@ -2983,7 +2983,7 @@ export function createApp(options?: CreateAppOptions) {
         return;
       }
 
-      if (Number.isFinite(sinceRaw) && sinceRaw >= 0 && sinceRaw >= state.revision) {
+      if (Number.isFinite(sinceRaw) && sinceRaw >= 0 && sinceRaw === state.revision) {
         res.json({
           changed: false,
           revision: state.revision,

@@ -182,7 +182,7 @@ export function renderDocumentComparison(root, d, legacy) {
     const query = find.value.trim().toLowerCase();
     let visible = 0;
     const counts = { review: 0, waiting: 0, ready: 0, resolved: 0, all: 0 };
-    root.querySelectorAll<HTMLTableRowElement>('[data-sj-doc]').forEach(row => {
+    (root as HTMLElement).querySelectorAll<HTMLTableRowElement>('[data-sj-doc]').forEach(row => {
       const doc = row.dataset.sjDoc;
       const detail = row.nextElementSibling as HTMLTableRowElement;
       const items = [...detail.querySelectorAll<HTMLTableRowElement>('[data-sj-item]')];
@@ -222,7 +222,7 @@ export function renderDocumentComparison(root, d, legacy) {
   }
   const bulkApproval = root.querySelector('#sj-bulk-done') as HTMLButtonElement;
   function selectedDocuments(): string[] {
-    return Array.from(root.querySelectorAll<HTMLInputElement>('[data-sj-select]:checked'))
+    return Array.from((root as HTMLElement).querySelectorAll<HTMLInputElement>('[data-sj-select]:checked'))
       .map(check => check.closest<HTMLTableRowElement>('[data-sj-doc]'))
       .flatMap(row => row && !row.hidden && row.dataset.sjDoc ? [row.dataset.sjDoc] : []);
   }
@@ -255,9 +255,9 @@ export function renderDocumentComparison(root, d, legacy) {
   };
   [find, kind, from, to].forEach(input => input.addEventListener('input', filterDocuments));
   filterDocuments();
-  root.querySelector('#sj-export').onclick = () => {
+  (root as HTMLElement).querySelector<HTMLButtonElement>('#sj-export')!.onclick = () => {
     if (typeof XLSX === 'undefined') { showToast('Excel belum siap. Coba refresh halaman.', 'warn'); return; }
-    const visible = [...root.querySelectorAll<HTMLTableRowElement>('[data-sj-doc]')].filter(row => !row.hidden);
+    const visible = [...(root as HTMLElement).querySelectorAll<HTMLTableRowElement>('[data-sj-doc]')].filter(row => !row.hidden);
     if (!visible.length && !filteredDailyRows().length) { showToast('Tidak ada dokumen yang cocok dengan filter.', 'warn'); return; }
     const selected = new Map(visible.map(row => [row.dataset.sjDoc, new Set(
       [...row.nextElementSibling!.querySelectorAll<HTMLTableRowElement>('[data-sj-item]')]
@@ -459,7 +459,7 @@ export function renderDocumentComparison(root, d, legacy) {
         '</tbody></table></div><button type="button" class="btn" data-cancel>Batal</button> <button class="btn btn-primary">Simpan Perubahan</button></form>';
       root.append(dialog);
       dialog.onclose = () => dialog.remove();
-      dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+      dialog.querySelector<HTMLButtonElement>('[data-cancel]')!.onclick = () => dialog.close();
       const editor = dialog.querySelector('form')!;
       const removeButtons = Array.from(dialog.querySelectorAll<HTMLButtonElement>('[data-remove-sku]'));
       const removed = new Set<number>();
@@ -606,7 +606,7 @@ export function renderDocumentComparison(root, d, legacy) {
     }
     writeWarehouseData(warehouse,data); renderApp(); showToast(approvals.length+' dokumen ditandai Done','ok');
   }
-  root.querySelectorAll<HTMLButtonElement>('[data-done]').forEach(button => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-done]').forEach(button => {
     button.onclick = () => {
       if (button.dataset.done) submitDone([button.dataset.done]);
     };

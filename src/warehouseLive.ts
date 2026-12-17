@@ -3,6 +3,10 @@ let liveToken = '';
 let source: EventSource | null = null;
 let onRevision: ((revision: number) => void) | null = null;
 
+export function isWarehouseLiveConnected(): boolean {
+  return source?.readyState === 1;
+}
+
 export function setWarehouseLiveToken(token: string | null) {
   if (typeof EventSource === 'undefined') return;
   const next = onRevision ? token || '' : '';

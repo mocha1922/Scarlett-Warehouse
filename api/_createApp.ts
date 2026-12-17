@@ -1333,7 +1333,11 @@ function txFieldNorm(val: unknown): string {
   return String(val).trim();
 }
 
-function canUpdateFieldCount(prev: Record<string, unknown> | undefined, next: Record<string, unknown>) {
+function canUpdateFieldCount(
+  prev: Record<string, unknown> | undefined,
+  next: Record<string, unknown>,
+  locationMoves: Record<string, unknown>[] = []
+) {
   if (!prev) {
     const allowed = ['id', 'tgl', 'judul', 'status', 'blindCount', 'createdBy', 'createdAt', 'closedAt',
       'items', 'created_at', 'created_by', 'updated_at', 'updated_by', 'tx_at'];
@@ -1361,7 +1365,18 @@ function canUpdateFieldCount(prev: Record<string, unknown> | undefined, next: Re
     if ((row.status === 'TERHITUNG' || row.stokFisik != null) &&
         !(typeof row.stokFisik === 'number' && Number.isFinite(row.stokFisik) && row.stokFisik >= 0)) return false;
     if (before) {
-      if (before.deleted_at || !unchangedExcept(before, row, countFields) ||
+      if (before.deleted_at) return false;
+      const locationChanged = stableStringify(before.lok) !== stableStringify(row.lok);
+      if (locationChanged) {
+        const matchesMove = locationMoves.some(move =>
+          move.dari === before.lok && move.ke === row.lok && move.sku === before.sku &&
+          String(move.barcode || '') === String(before.barcode || '') &&
+          move.tgl === next.tgl && move.ket === 'Koreksi Lokasi DCC ' + next.tgl &&
+          move.n === 1 && typeof move.qty === 'number' && Number.isSafeInteger(move.qty) && move.qty > 0
+        );
+        if (!matchesMove || typeof row.lok !== 'string' || !row.lok.trim() ||
+            !unchangedExcept(before, row, ['lok', ...stamps])) return false;
+      } else if (!unchangedExcept(before, row, countFields) ||
           (row.status !== 'TERHITUNG' && !unchangedExcept(before, row, ['exp', ...stamps]))) return false;
     } else {
       const allowed = [...countFields, 'id','lok','sku','barcode','nama','assignedTo','stokWms','selisihSebelumnya','created_at','created_by','tx_at'];
@@ -1487,8 +1502,12 @@ function authorizeWarehouseDelta(
         }
         if (colKey === 'cycleCounts' && role === 'stockkeeper') {
           const sessions = Array.isArray(prevWh.cycleCounts) ? prevWh.cycleCounts.filter(isPlainObject) : [];
+          const existingMoves = new Set((Array.isArray(prevWh.pindah) ? prevWh.pindah : [])
+            .filter(isPlainObject).map(move => move.id));
+          const locationMoves = (patch.collections.pindah?.upserts || []).filter(isPlainObject)
+            .filter(move => typeof move.id === 'string' && move.id.trim() && !existingMoves.has(move.id));
           const valid = !colPatch.removes?.length && (colPatch.upserts || []).every(next =>
-            isPlainObject(next) && canUpdateFieldCount(sessions.find(s => s.id === next.id), next));
+            isPlainObject(next) && canUpdateFieldCount(sessions.find(s => s.id === next.id), next, locationMoves));
           if (!valid) return { ok: false, status: 403, error: 'Stockkeeper hanya dapat mencatat hitungan dan temuan pada sesi aktif.' };
           continue;
         }

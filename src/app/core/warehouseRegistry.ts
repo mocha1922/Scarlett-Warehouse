@@ -1,3 +1,4 @@
+import { onWarehouseLiveRevision } from '../../warehouseLive.ts';
 import { hasRevisionChannel, checkWarehouseRevision, setRevisionChannel } from '../../warehouseRevision.ts';
 import { FIELDS, REG_KEY, SYNC_BASE_KEY, SYNC_META_KEY, appState, renderApp, safeDel, safeGet, safeGetRaw, safeSet } from '../state/store.ts';
 import { syncAppAuthStatus } from '../ui/authGate.ts';
@@ -566,11 +567,14 @@ export function scheduleSharedSyncRetry() {
 }
 
 let realtimePending = false;
+let liveRevision = 0;
 function drainRealtimeUpdate() {
   const state = appState.sharedSyncState;
-  if (!realtimePending || document.hidden || !appState.appAuthStatusCache.authenticated ||
+  if ((!realtimePending && liveRevision <= Number(state.revision || 0)) ||
+      document.hidden || navigator.onLine === false || !appState.appAuthStatusCache.authenticated ||
       state.inFlight || state.dirty || state.pending || state.pushTimer) return;
   realtimePending = false;
+  liveRevision = 0;
   void pullSharedWarehouseState('realtime');
 }
 
@@ -1265,6 +1269,7 @@ export function refreshSharedSyncSchedule(event: 'visibility' | 'online' | 'offl
     scheduleNextPoll();
   } else {
     // Returning to a tab shortly after a check should not create a second request.
+    drainRealtimeUpdate();
     scheduleNextPoll(Math.max(0, REVISION_POLL_MIN_MS - (Date.now() - Math.max(lastPollAt, lastAuthenticatedReadAttemptAt))));
   }
 }
@@ -1272,6 +1277,10 @@ export function refreshSharedSyncSchedule(event: 'visibility' | 'online' | 'offl
 export function startSharedSyncLoop() {
   stopSharedSyncLoop(false);
   syncLoopActive = true;
+  onWarehouseLiveRevision(revision => {
+    liveRevision = Math.max(liveRevision, revision);
+    drainRealtimeUpdate();
+  });
   revisionPollDelayMs = REVISION_POLL_MIN_MS;
   lastPollAt = 0;
   lastAuthenticatedReadAttemptAt = 0;
@@ -1288,6 +1297,8 @@ export function startSharedSyncLoop() {
 export function stopSharedSyncLoop(resetState?: boolean) {
   syncLoopActive = false;
   realtimePending = false;
+  liveRevision = 0;
+  onWarehouseLiveRevision(null);
   setRevisionChannel(null);
   if (window.__sgpCloud && window.__sgpCloud.warehouse && window.__sgpCloud.warehouse.stopRealtime) {
     window.__sgpCloud.warehouse.stopRealtime();

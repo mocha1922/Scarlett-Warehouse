@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { createWarehouseLiveToken, publishWarehouseRevision } from './_warehouseLive.js';
 import { mountCombinedCycleCount } from './_combinedCycleCount.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -2900,6 +2901,8 @@ export function createApp(options?: CreateAppOptions) {
 
       if (hasPostgresConfig()) {
         res.setHeader('X-Warehouse-Channel', revisionChannel(secret, Math.floor(Date.now() / 86400000)));
+        const liveToken = createWarehouseLiveToken();
+        if (liveToken) res.setHeader('X-Warehouse-Live', liveToken);
       }
 
       const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
@@ -3855,6 +3858,7 @@ export function createApp(options?: CreateAppOptions) {
 
         memoryWarehouseState = casOutcome.nextState;
         invalidateServerStockIndexCache();
+        await publishWarehouseRevision(casOutcome.nextState.revision);
         res.json({
           ok: true,
           revision: casOutcome.nextState.revision,
@@ -4036,6 +4040,7 @@ export function createApp(options?: CreateAppOptions) {
       if(!outcome.ok||!outcome.nextState)throw new AppHttpError(outcome.conflict?409:503,error||'Adjustment dibatalkan. Muat ulang sesi dan stok sebelum mencoba lagi.');
       memoryWarehouseState=outcome.nextState;
       invalidateServerStockIndexCache();
+      await publishWarehouseRevision(outcome.nextState.revision);
     },
   });
 

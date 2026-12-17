@@ -1,3 +1,4 @@
+import './dashboardView.css';
 import {
   filterActiveRecords,
   getRecordCreator,
@@ -28,8 +29,8 @@ export function renderDashboard(root, d, an) {
   var hasData = activeMaster.length > 0 || d.lokasi.length > 0 || filterActiveRecords(d.opening).length > 0 || filterActiveRecords(d.allstock).length > 0 || activeMasuk.length > 0 || activeKeluar.length > 0 || activePindah.length > 0;
   var html = pageHeaderHtml(
     'Dashboard — ' + getWhMeta(appState.W.cur).nama,
-    'Fokus operasional harian: Barang Masuk, Antrean Inbound Matching, Barang Keluar, dan Perpindahan Barang.',
-    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+    '',
+    '<div class="dashboard-report-actions">' +
     (hasData ? '<button type="button" class="btn btn-primary btn-sm" id="dash-export-xlsx-btn">' + iconSvg('download') + '<span>Download Excel Laporan</span></button>' : '') +
     (hasData ? '<button type="button" class="btn btn-sm" id="dash-export-all-btn">' + iconSvg('download') + '<span>Database Lengkap</span></button>' : '') +
     (hasData ? '<button type="button" class="btn btn-wa btn-sm" id="dash-wa-btn">' + iconSvg('whatsapp') + '<span>Laporan Harian WA</span></button>' : '') +
@@ -38,13 +39,14 @@ export function renderDashboard(root, d, an) {
 
   var dashboardRole = getEffectiveRole();
   var st = an.stats;
+  let occupancy = '';
   if (dashboardRole === 'admin' || dashboardRole === 'super_admin') {
     var total = st.totalLokasi;
     var filled = st.lokasiMasterTerisi;
     var empty = total - filled;
     var percent = total ? filled / total * 100 : 0;
-    html += '<section class="card" aria-labelledby="dash-occupancy-title">' +
-      '<div class="card-header"><h2 class="card-title" id="dash-occupancy-title">Occupancy Lokasi</h2>' +
+    occupancy = '<section class="card dashboard-occupancy" aria-labelledby="dash-occupancy-title">' +
+      '<div class="card-header"><h2 class="card-title" id="dash-occupancy-title">Kapasitas Lokasi</h2>' +
       (total ? '<span class="badge badge-neutral">' + fmtNum(percent) + '% terisi</span>' : '') + '</div>' +
       '<div class="occupancy-counts">' +
         '<div><span class="muted">Lokasi Terisi</span><strong class="num" id="dash-occupancy-filled">' + fmtNum(filled) + '</strong></div>' +
@@ -84,22 +86,48 @@ export function renderDashboard(root, d, an) {
     return;
   }
 
-  html += '<div class="meta-strip">' +
-    '<span>Cutoff <strong>' + esc(d.cutoff || '-') + '</strong></span>' +
-    '<span aria-hidden="true">·</span>' +
-    '<span>Mode Stok <strong>' + (d.mode === 'all' ? 'ALL STOCK + Baru' : 'Mutasi') + '</strong></span>' +
-    '<span aria-hidden="true">·</span>' +
-    '<span>Petugas <strong>' + esc(appState.W.user) + '</strong></span>' +
-    '</div>';
+  const todayWib = new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
+  }).format(new Date());
+  const metrics = [
+    { icon:'masuk', label:'Barang Masuk', value:st.masukToday, unit:'PCS', tab:'masuk', detail:'Hari ini' },
+    { icon:'keluar', label:'Barang Keluar', value:st.keluarToday, unit:'PCS', tab:'keluar', detail:'Hari ini' },
+    { icon:'pindah', label:'Perpindahan', value:st.pindahTodayCount, unit:'mutasi', tab:'pindah', detail:fmtNum(st.pindahTodayQty)+' PCS dipindah hari ini' },
+    { icon:'stok', label:'Total Stok Bagus', value:st.totalPcs, unit:'PCS', tab:'stok', detail:fmtNum(st.skuAktif)+' SKU aktif' },
+  ];
+  html += '<div class="dashboard-workspace"><section class="dashboard-overview" aria-labelledby="dashboard-overview-title">' +
+    '<div class="dashboard-section-heading"><div><h2 id="dashboard-overview-title">Ringkasan Operasional</h2>' +
+    '<time datetime="'+esc(todayISO())+'">'+esc(todayWib)+' · WIB</time></div>' +
+    '<span class="dashboard-stock-mode">Stok '+(d.mode === 'all' ? 'All Stock' : 'Mutasi')+
+    (d.cutoff ? ' · Cutoff '+esc(d.cutoff) : '')+'</span></div>' +
+    '<div class="dashboard-metrics">'+metrics.map(metric =>
+      '<button type="button" class="dashboard-metric" data-jump="'+metric.tab+'">' +
+      '<span class="dashboard-metric-label">'+iconSvg(metric.icon)+esc(metric.label)+'</span>' +
+      '<strong>'+fmtNum(metric.value)+' <small>'+esc(metric.unit)+'</small></strong>' +
+      '<span class="dashboard-metric-detail">'+esc(metric.detail)+'</span></button>'
+    ).join('')+'</div></section>';
 
-  html += '<div class="quick-grid dash-stagger">' +
-    '<button type="button" class="quick-tile primary" data-jump="masuk">' + iconSvg('masuk') + '<span>Catat Masuk</span></button>' +
-    '<button type="button" class="quick-tile" data-jump="inbound">' + iconSvg('inbound') + '<span>Antrean Inbound' + (an.stats.masukPending > 0 ? ' (' + an.stats.masukPending + ')' : '') + '</span></button>' +
-    '<button type="button" class="quick-tile" data-jump="keluar">' + iconSvg('keluar') + '<span>Catat Keluar</span></button>' +
-    '<button type="button" class="quick-tile" data-jump="pindah">' + iconSvg('pindah') + '<span>Pindah Barang</span></button>' +
-    '<button type="button" class="quick-tile" data-jump="stok">' + iconSvg('stok') + '<span>Stok Aktif</span></button>' +
-    '<button type="button" class="quick-tile" id="dash-wa-tile">' + iconSvg('whatsapp') + '<span>Laporan WA</span></button>' +
-    '</div>';
+  const queue = [
+    { label:'Barang masuk menunggu Ancantho', count:st.masukPending, detail:fmtNum(st.inboundMismatch)+' baris selisih', tab:'inbound' },
+    { label:'Barang keluar menunggu transfer', count:st.keluarPending, detail:'Antrean Barang Keluar', tab:'keluar' },
+    { label:'Stok menipis', count:st.lowCount, detail:'≤ '+fmtNum(d.min)+' PCS per baris', tab:'stok' },
+    { label:'Stok minus', count:st.minusCount, detail:'Baris dengan saldo di bawah 0', tab:'stok' },
+  ];
+  html += '<div class="dashboard-priority-grid"><section class="card dashboard-priorities" aria-labelledby="dashboard-priority-title">' +
+    '<h2 class="card-title" id="dashboard-priority-title">Perlu Ditindaklanjuti</h2>' +
+    '<div class="dashboard-queue">'+queue.map((item,index) =>
+      '<button type="button" class="dashboard-queue-item'+(item.count > 0 ? ' has-queue' : '')+'"'+
+      (index===1 ? ' id="dash-keluar-priority-btn"' : ' data-jump="'+item.tab+'"')+'>' +
+      '<span><strong>'+esc(item.label)+'</strong><small>'+esc(item.detail)+'</small></span>' +
+      '<span class="dashboard-queue-count">'+fmtNum(item.count)+'</span></button>'
+    ).join('')+'</div></section>'+occupancy+'</div>';
+
+  html += '<nav class="dashboard-shortcuts" aria-label="Akses cepat gudang">' +
+    '<button type="button" class="btn btn-primary" data-jump="masuk">' + iconSvg('masuk') + '<span>Catat Masuk</span></button>' +
+    '<button type="button" class="btn" data-jump="keluar">' + iconSvg('keluar') + '<span>Catat Keluar</span></button>' +
+    '<button type="button" class="btn" data-jump="pindah">' + iconSvg('pindah') + '<span>Pindah Barang</span></button>' +
+    '<button type="button" class="btn" data-jump="stok">' + iconSvg('stok') + '<span>Stok Aktif</span></button>' +
+    '</nav>';
 
   var expMonths = Number(d.expMonths || 7);
 
@@ -126,15 +154,6 @@ export function renderDashboard(root, d, an) {
     '<button type="button" class="btn btn-primary" id="dash-scan-cam">Kamera HP</button>' +
     '</div>' +
     '<div id="dash-scan-res"></div>' +
-    '</div>';
-
-  html += '<div class="kpi-grid dash-stagger">' +
-    '<div class="kpi-card ok clickable" data-jump="masuk"><div class="kpi-top"><div class="kpi-label">Masuk Hari Ini</div><div class="kpi-tag num">' + todayISO() + '</div></div><div class="kpi-value num">+' + fmtNum(st.masukToday) + ' PCS</div><div class="kpi-sub">Menunggu Admin Ancantho: ' + fmtNum(st.masukPending) + ' baris</div></div>' +
-    '<div class="kpi-card ' + (st.masukPending > 0 ? 'warn' : 'ok') + ' clickable" data-jump="inbound"><div class="kpi-top"><div class="kpi-label">Antrean Inbound</div><div class="kpi-tag">Matching</div></div><div class="kpi-value num">' + fmtNum(st.masukPending) + ' baris</div><div class="kpi-sub">✓ ' + fmtNum(st.inboundMatched) + ' Match · ' + fmtNum(st.inboundMismatch) + ' Selisih · ' + fmtNum(st.inboundUnfilled) + ' Belum Isi</div></div>' +
-    '<div class="kpi-card clickable" data-jump="keluar"><div class="kpi-top"><div class="kpi-label">Keluar Hari Ini</div><div class="kpi-tag num">' + todayISO() + '</div></div><div class="kpi-value num">-' + fmtNum(st.keluarToday) + ' PCS</div><div class="kpi-sub">Menunggu Ancantho: ' + fmtNum(st.keluarPending) + ' baris</div></div>' +
-    '<div class="kpi-card clickable" data-jump="pindah"><div class="kpi-top"><div class="kpi-label">Perpindahan Hari Ini</div><div class="kpi-tag">Mutasi Rak</div></div><div class="kpi-value num">' + fmtNum(st.pindahTodayCount) + ' mutasi</div><div class="kpi-sub">Total ' + fmtNum(st.pindahTodayQty) + ' PCS dipindah antar rak</div></div>' +
-    '<div class="kpi-card ok clickable" data-jump="stok"><div class="kpi-top"><div class="kpi-label">Total Stok Bagus</div><div class="kpi-tag">' + fmtNum(st.skuAktif) + ' SKU</div></div><div class="kpi-value num">' + fmtNum(st.totalPcs) + ' PCS</div></div>' +
-    '<div class="kpi-card ' + ((st.lowCount + st.minusCount) > 0 ? 'warn' : 'ok') + ' clickable" data-jump="stok"><div class="kpi-top"><div class="kpi-label">Stok Menipis / Minus</div><div class="kpi-tag">≤ ' + fmtNum(d.min) + ' PCS</div></div><div class="kpi-value num">' + fmtNum(st.lowCount) + ' / ' + fmtNum(st.minusCount) + '</div><div class="kpi-sub">Menipis: ' + fmtNum(st.lowCount) + ' · Minus: ' + fmtNum(st.minusCount) + ' baris</div></div>' +
     '</div>';
 
   // Prioritas Tindakan Hari Ini (2 Kolom: Antrean Inbound & Keluar/Pindah)
@@ -431,7 +450,7 @@ export function renderDashboard(root, d, an) {
     '</tbody></table></div>' +
     '</section>';
 
-  root.innerHTML = html;
+  root.innerHTML = html + '</div>';
   root.querySelectorAll('[data-jump]').forEach(function (b) {
     b.addEventListener('click', function () {
       appState.currentTab = b.getAttribute('data-jump');
@@ -439,14 +458,13 @@ export function renderDashboard(root, d, an) {
     });
   });
 
-  var keluarAdminJumpBtn = byId('dash-keluar-admin-btn');
-  if (keluarAdminJumpBtn) {
-    keluarAdminJumpBtn.addEventListener('click', function () {
-      appState.keluarRole = pendingKeluarList.length > 0 ? 'admin' : 'stockkeeper';
+  root.querySelectorAll('#dash-keluar-admin-btn, #dash-keluar-priority-btn').forEach(function (button) {
+    button.addEventListener('click', function () {
+      appState.keluarRole = dashboardRole !== 'stockkeeper' && pendingKeluarList.length > 0 ? 'admin' : 'stockkeeper';
       appState.currentTab = 'keluar';
       renderApp();
     });
-  }
+  });
 
   function openDashWhatsapp() {
     openWhatsappSlipModal(
@@ -539,9 +557,7 @@ export function renderDashboard(root, d, an) {
   }
 
   var dashWaBtn = byId('dash-wa-btn');
-  var dashWaTile = byId('dash-wa-tile');
   if (dashWaBtn) dashWaBtn.addEventListener('click', openDashWhatsapp);
-  if (dashWaTile) dashWaTile.addEventListener('click', openDashWhatsapp);
 
   var dashScanInp = byId('dash-scan-inp');
   var dashScanRes = byId('dash-scan-res');

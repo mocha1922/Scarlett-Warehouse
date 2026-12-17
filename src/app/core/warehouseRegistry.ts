@@ -1015,7 +1015,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
         appState.sharedSyncState.partialWarehouses = false;
         appState.sharedSyncState.hydratedWarehouseIds = (res.warehousesMeta || []).map(function (w: any) { return w.id; });
       }
-      appState.sharedSyncState.revision = Number(res.revision || appState.sharedSyncState.revision || 1);
+      appState.sharedSyncState.revision = Number(res.revision ?? appState.sharedSyncState.revision ?? 0);
       appState.sharedSyncState.snapshot = cloneJsonSafe(buildHydratedSnapshotFromLocal());
       appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
       saveSyncPersistence(true);
@@ -1148,7 +1148,7 @@ function scheduleNextPoll(delay?: number) {
         const needsAuthRead = lastPollAt - lastAuthenticatedReadAttemptAt >= AUTHENTICATED_READ_INTERVAL_MS;
         const changed = needsAuthRead || !hasRevisionChannel()
           || await checkWarehouseRevision(Number(state.revision || 0));
-        if (changed && syncLoopActive && navigator.onLine !== false) {
+        if (changed && syncLoopActive) {
           revisionPollDelayMs = REVISION_POLL_MIN_MS;
           await pullSharedWarehouseState('revision');
         } else {

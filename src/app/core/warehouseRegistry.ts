@@ -532,8 +532,8 @@ const POLL_MAX_MS = 60000;
 const PULL_BACKGROUND_COOLDOWN_MS = 10000;
 let adaptivePollDelayMs = POLL_BASE_MS;
 let lastBackgroundPullAt = 0;
-let lastAuthenticatedReadAt = 0;
-const AUTHENTICATED_READ_INTERVAL_MS = 180000;
+let lastAuthenticatedReadAttemptAt = 0;
+const AUTHENTICATED_READ_INTERVAL_MS = 10 * 60 * 1000;
 let revisionPollDelayMs = 10000;
 
 function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: Record<string, any> }) {
@@ -892,6 +892,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
       isInitialBootPull && appState.sharedSyncState.storageMode !== 'firestore'
         ? { warehouseId: activeWid }
         : undefined;
+    lastAuthenticatedReadAttemptAt = Date.now();
     var res = await window.__sgpCloud.warehouse.getState(sinceParam, appState.appAuthToken || null, getStateOpts);
     // A user may save while a background read is in flight. Let the
     // pending write reconcile against the server before applying remote data.
@@ -900,7 +901,6 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
       if (isInitialOrManual === 'manual') showToast('Masih ada transaksi lokal yang menunggu dikirim.', 'warn');
       return;
     }
-    if (res) lastAuthenticatedReadAt = Date.now();
     if (res && res.storageMode) {
       appState.sharedSyncState.storageMode = res.storageMode;
     }
@@ -1129,7 +1129,7 @@ function scheduleNextPoll() {
           await pushSharedWarehouseState();
         }
       } else if (appState.sharedSyncState.storageMode !== 'firestore' && !appState.sharedSyncState.inFlight && navigator.onLine !== false) {
-        if (Date.now() - lastAuthenticatedReadAt >= AUTHENTICATED_READ_INTERVAL_MS) {
+        if (Date.now() - lastAuthenticatedReadAttemptAt >= AUTHENTICATED_READ_INTERVAL_MS) {
           await pullSharedWarehouseState('revision');
         } else if (await checkWarehouseRevision(Number(appState.sharedSyncState.revision || 0))) {
           revisionPollDelayMs = 10000;
@@ -1147,7 +1147,7 @@ function scheduleNextPoll() {
 export function startSharedSyncLoop() {
   stopSharedSyncLoop(false);
   revisionPollDelayMs = 10000;
-  lastAuthenticatedReadAt = 0;
+  lastAuthenticatedReadAttemptAt = 0;
   adaptivePollDelayMs = POLL_BASE_MS;
   updateSyncButtonUI();
   scheduleNextPoll();

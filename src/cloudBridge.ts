@@ -846,6 +846,7 @@ export function initCloudBridge(): void {
             `/api/warehouse/state?${sp.toString()}`,
             {
               method: 'GET',
+              signal: AbortSignal.timeout(15000),
               headers: buildAuthHeaders(authToken, options?.pinToken),
             },
             { useEtag: true, dedupKey: 'warehouse_state' }

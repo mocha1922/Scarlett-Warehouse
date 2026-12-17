@@ -228,6 +228,20 @@ export function isSharedSnapshotEmpty(snap) {
 
 const syncSafeSearchIds = new Set(['search-masuk', 'search-keluar', 'search-stok', 'search-stok-sku']);
 
+function isIdleScanner(input: Element | null): input is HTMLInputElement {
+  if (!(input instanceof HTMLInputElement) || input.value || !input.form ||
+      !['in-bc', 'out-lok'].includes(input.id)) return false;
+  return Array.from(input.form.elements).every(field => {
+    if (field instanceof HTMLInputElement) {
+      if (field.readOnly || field.disabled) return true;
+      return field.type === 'checkbox' ? field.checked === field.defaultChecked : field.value === field.defaultValue;
+    }
+    if (field instanceof HTMLTextAreaElement) return field.value === field.defaultValue;
+    if (field instanceof HTMLSelectElement) return !field.value;
+    return true;
+  });
+}
+
 export function isUserEditingFormInView() {
   var ae = document.activeElement;
   if (!ae) return false;
@@ -235,6 +249,7 @@ export function isUserEditingFormInView() {
   if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
   const inModal = Boolean(ae.closest('.modal-backdrop.open, dialog[open]'));
   if (inModal) return true;
+  if (isIdleScanner(ae)) return false;
   if (!ae.closest('#view-root')) return false;
   // Search controls are safe to restore after a render. Transaction forms remain protected.
   if (ae instanceof HTMLInputElement && ae.type === 'search' && syncSafeSearchIds.has(ae.id)) return false;
@@ -247,6 +262,7 @@ export function triggerRenderOrDefer() {
     return;
   }
   const active = document.activeElement;
+  const scannerId = isIdleScanner(active) ? active.id : null;
   const search = active instanceof HTMLInputElement && active.type === 'search' &&
     syncSafeSearchIds.has(active.id) && active.closest('#view-root') ? active : null;
   const searchValue = search?.value;
@@ -256,6 +272,7 @@ export function triggerRenderOrDefer() {
   appState.sharedSyncState.pendingRender = false;
   renderApp();
 
+  if (scannerId) document.getElementById(scannerId)?.focus({ preventScroll: true });
   const replacement = search && document.getElementById(search.id);
   if (replacement instanceof HTMLInputElement && replacement.type === 'search' && replacement.value === searchValue) {
     replacement.focus({ preventScroll: true });
@@ -1191,11 +1208,12 @@ export function scheduleSharedSyncPush() {
     clearTimeout(appState.sharedSyncState.retryTimer);
     appState.sharedSyncState.retryTimer = null;
   }
-  if (appState.sharedSyncState.pushTimer) clearTimeout(appState.sharedSyncState.pushTimer);
+  // Batch mutations from one save without resetting the deadline on each change.
+  if (appState.sharedSyncState.pushTimer) return;
   appState.sharedSyncState.pushTimer = setTimeout(function () {
     appState.sharedSyncState.pushTimer = null;
     void pushSharedWarehouseState();
-  }, 1000);
+  }, 0);
 }
 
 export function flushSharedSyncPush() {

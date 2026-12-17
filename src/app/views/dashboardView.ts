@@ -217,10 +217,15 @@ export function renderDashboard(root, d, an) {
   // Laporan & Filter Dinamis (Inbound, Outbound, Surat Jalan) -> Terhubung ke Export Excel
   var rf = appState.reportFilter || (appState.reportFilter = { category: 'all', period: 'all', from: '', to: '', status: 'all', q: '' });
   var whName = getWhMeta(appState.W.cur).nama;
-  var registerAll = filterActiveRecords(safeGet(whPrefix(appState.W.cur) + 'inboundRegister', []));
+  let registerAll: ReturnType<typeof filterActiveRecords> | undefined;
+  const getRegister = () => (registerAll ??= filterActiveRecords(safeGet(whPrefix(appState.W.cur) + 'inboundRegister', [])));
   var allMasukRev = activeMasuk.slice().reverse();
   var allKeluarRev = activeKeluar.slice().reverse();
-  var adminMatchFn = getAdminInboundMatches(allMasukRev, registerAll);
+  let matchInbound: ReturnType<typeof getAdminInboundMatches> | undefined;
+  function adminMatchFn(row) {
+    matchInbound ??= getAdminInboundMatches(allMasukRev, getRegister());
+    return matchInbound(row);
+  }
 
   function computeReportFiltered() {
     var qRep = String(rf.q || '').trim().toUpperCase();
@@ -235,21 +240,25 @@ export function renderDashboard(root, d, an) {
       return true;
     };
 
-    var inboundRows = allMasukRev.filter(function (r) {
+    const showInbound = rf.category === 'all' || rf.category === 'inbound';
+    const showOutbound = rf.category === 'all' || rf.category === 'outbound';
+    const showDeliveryNotes = rf.category === 'surat_jalan';
+    var inboundRows = (showInbound ? allMasukRev : []).filter(function (r) {
       if (!matchesDatePeriod(r.tgl, rf.period, rf.from, rf.to)) return false;
       if (!matchStatus(r)) return false;
       return matchSearch([r.tgl, r.barcode, r.sku, r.nama, r.lok, r.by, r.ancanthoBy, r.ket, r.ancanthoKet]);
     });
 
-    var outboundRows = allKeluarRev.filter(function (r) {
+    var outboundRows = (showOutbound ? allKeluarRev : []).filter(function (r) {
       if (!matchesDatePeriod(r.tgl, rf.period, rf.from, rf.to)) return false;
       if (!matchStatus(r)) return false;
       return matchSearch([r.tgl, r.barcode, r.sku, r.nama, r.lok, r.by, r.ancanthoBy, r.ket, r.ancanthoKet]);
     });
 
-    var suratJalanQueueRows = allMasukRev.filter(function (r) {
+    var suratJalanQueueRows = (showDeliveryNotes ? allMasukRev : []).filter(function (r) {
       if (!matchesDatePeriod(r.tgl, rf.period, rf.from, rf.to)) return false;
       if (!matchStatus(r)) return false;
+      if (!qRep) return true;
       var im = adminMatchFn(r);
       return matchSearch([
         r.tgl,
@@ -268,7 +277,7 @@ export function renderDashboard(root, d, an) {
       ]);
     });
 
-    var suratJalanRegisterRows = (registerAll || []).slice().reverse().map(normalizeSuratJalanRecord).filter(function (ib) {
+    var suratJalanRegisterRows = (showDeliveryNotes ? getRegister().slice().reverse() : []).map(normalizeSuratJalanRecord).filter(function (ib) {
       if (!matchesDatePeriod(ib.tgl, rf.period, rf.from, rf.to)) return false;
       return matchSearch([
         ib.tgl,

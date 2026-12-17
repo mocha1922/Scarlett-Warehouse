@@ -955,6 +955,9 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
 
     var hasRemoteWarehouses = Array.isArray(res.warehousesMeta) && res.warehousesMeta.length > 0;
     if (!hasRemoteWarehouses) {
+      if (sinceParam && isServer) {
+        throw new Error('Snapshot server kosong. Data lokal dipertahankan sampai database dapat diperiksa.');
+      }
       var localSnap = buildHydratedSnapshotFromLocal();
       if (!isSharedSnapshotEmpty(localSnap)) {
         appState.sharedSyncState.inFlight = false;

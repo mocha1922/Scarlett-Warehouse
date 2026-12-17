@@ -27,12 +27,19 @@ export function compareDocuments(data) {
   return docs;
 }
 
+function hasSupplierMismatch(registerRows, receiptRows) {
+  const suppliers = [...registerRows, ...receiptRows].map(row =>
+    String(row.supplier || '').trim().toUpperCase().replace(/\s+/g, ' ')).filter(Boolean);
+  return new Set(suppliers).size > 1;
+}
+
 let suratJalanTab = "list";
 let documentStatusFilter = "review";
 const queueLabels = {
   review: 'Perlu Dicek',
   waiting: 'Menunggu Barang Masuk',
-  resolved: 'Cocok / Done',
+  ready: 'Siap Submit',
+  resolved: 'Sudah Done',
   all: 'Semua',
 };
 
@@ -50,6 +57,13 @@ export function renderDocumentComparison(root, d, legacy) {
     registerByDocument.set(doc, lines);
   }
   const pendingDocuments = new Set(receipts.filter(row => !isMasukAncanthoDone(row)).map(documentNumber));
+  const receiptsByDocument = new Map<string, typeof receipts>();
+  for (const row of receipts) {
+    const doc = documentNumber(row);
+    const lines = receiptsByDocument.get(doc) || [];
+    lines.push(row);
+    receiptsByDocument.set(doc, lines);
+  }
   const field = (name, label, type = 'text', attrs = '') =>
     '<label class="field">' + label + '<input class="input" name="' + name + '" type="' + type + '" required ' + attrs + ' /></label>';
   function datesByDocument(records) {
@@ -91,7 +105,8 @@ export function renderDocumentComparison(root, d, legacy) {
     Object.entries(queueLabels).map(([key,label]) =>
       '<button type="button" class="btn" data-sj-status="'+key+'">'+label+' <span></span></button>').join('') + '</div>';
   const missing = receipts.filter(r => !documentNumber(r));
-  html += '<label class="field">Cari No. Dokumen, nama barang, atau SKU<input id="sj-find" class="input" type="search"></label>' +
+  html += '<div class="toolbar"><button type="button" id="sj-bulk-done" class="btn btn-primary" disabled>Bulk Submit Done</button></div>' +
+    '<label class="field">Cari No. Dokumen, nama barang, atau SKU<input id="sj-find" class="input" type="search"></label>' +
     '<div class="toolbar"><details><summary class="btn">Filter Tanggal</summary><div class="form-grid">' +
     '<label class="field">Jenis tanggal<select id="sj-date-kind" class="input"><option value="all">Surat Jalan atau Barang Masuk</option><option value="sj">Tanggal Surat Jalan</option><option value="receipt">Tanggal Barang Masuk</option></select></label>' +
     '<label class="field">Dari tanggal<input id="sj-date-from" class="input" type="date"></label>' +
@@ -115,14 +130,17 @@ export function renderDocumentComparison(root, d, legacy) {
     const rows = [...items.entries()].sort(([,a],[,b]) =>
       Number(b.expected !== b.received) - Number(a.expected !== a.received));
     const gapCount = rows.filter(([,v]) => v.expected !== v.received).length;
-    const matched = rows.every(([,v]) => v.expected > 0 && v.expected === v.received);
+    const supplierMismatch = hasSupplierMismatch(registerByDocument.get(doc) || [], receiptsByDocument.get(doc) || []);
+    const matched = !supplierMismatch && rows.every(([,v]) => v.expected > 0 && v.expected === v.received);
     const pending = pendingDocuments.has(doc);
     const documentLines = registerByDocument.get(doc) || [];
-    const status = matched ? (pending ? 'Cocok' : 'Done') :
+    const status = supplierMismatch ? 'Supplier berbeda' : matched ? (pending ? 'Cocok' : 'Done') :
       rows.every(([,v]) => !v.expected) ? 'Belum ada Surat Jalan' :
       rows.every(([,v]) => !v.received) ? 'Menunggu Barang Masuk' : 'Selisih';
-    const queue = matched ? 'resolved' : status === 'Menunggu Barang Masuk' ? 'waiting' : 'review';
-    html += '<tr data-sj-doc="' + esc(doc) + '" data-sj-queue="' + queue + '"><td><button type="button" class="btn btn-sm" data-sj-detail aria-expanded="false">' + esc(doc) + '</button></td><td>' +
+    const queue = matched ? (pending ? 'ready' : 'resolved') : status === 'Menunggu Barang Masuk' ? 'waiting' : 'review';
+    html += '<tr data-sj-doc="' + esc(doc) + '" data-sj-queue="' + queue + '"><td>' +
+      (queue === 'ready' ? '<input type="checkbox" data-sj-select aria-label="Pilih '+esc(doc)+' untuk Submit Done"> ' : '') +
+      '<button type="button" class="btn btn-sm" data-sj-detail aria-expanded="false">' + esc(doc) + '</button></td><td>' +
       displayDates(sjDates.get(doc), '—') + '</td><td>' +
       displayDates(receiptDates.get(doc), '—') + '</td><td><strong>' + status +
       (status === 'Selisih' ? ' · ' + gapCount + ' SKU' : '') + '</strong></td></tr>' +
@@ -163,7 +181,7 @@ export function renderDocumentComparison(root, d, legacy) {
   function filterDocuments() {
     const query = find.value.trim().toLowerCase();
     let visible = 0;
-    const counts = { review: 0, waiting: 0, resolved: 0, all: 0 };
+    const counts = { review: 0, waiting: 0, ready: 0, resolved: 0, all: 0 };
     root.querySelectorAll<HTMLTableRowElement>('[data-sj-doc]').forEach(row => {
       const doc = row.dataset.sjDoc;
       const detail = row.nextElementSibling as HTMLTableRowElement;
@@ -179,6 +197,8 @@ export function renderDocumentComparison(root, d, legacy) {
       const filterMatch = dateMatch && (!query || docMatch || productMatch.some(Boolean));
       if (filterMatch) { counts[queue]++; counts.all++; }
       row.hidden = !filterMatch || (documentStatusFilter !== 'all' && queue !== documentStatusFilter);
+      const check = row.querySelector<HTMLInputElement>('[data-sj-select]');
+      if (check && row.hidden) check.checked = false;
       const button = row.querySelector('[data-sj-detail]')!;
       detail.hidden = row.hidden || button.getAttribute('aria-expanded') !== 'true';
       items.forEach((item, index) => { item.hidden = Boolean(query && !docMatch && !productMatch[index]); });
@@ -191,6 +211,7 @@ export function renderDocumentComparison(root, d, legacy) {
       button.setAttribute('aria-pressed', String(active));
       button.querySelector('span')!.textContent = '(' + fmtNum(counts[key]) + ')';
     });
+    updateBulkApproval();
     if (!daily.hidden) daily.innerHTML =
       '<table><thead><tr><th>Tanggal</th><th>SKU</th><th>Produk</th><th>Qty SJ</th><th>Qty Masuk</th><th>Gap (Masuk − SJ)</th></tr></thead><tbody>' +
       (filteredDailyRows().map(row => '<tr><td>'+esc(row.date.split('-').reverse().join('/'))+'</td><td>'+esc(row.sku)+
@@ -199,6 +220,25 @@ export function renderDocumentComparison(root, d, legacy) {
         '<tr><td colspan="6">Tidak ada produk yang cocok.</td></tr>') + '</tbody></table>';
     root.querySelector('#sj-filter-count')!.textContent = visible ? visible + ' dokumen ditemukan' : 'Tidak ada dokumen yang cocok.';
   }
+  const bulkApproval = root.querySelector('#sj-bulk-done') as HTMLButtonElement;
+  function selectedDocuments(): string[] {
+    return Array.from(root.querySelectorAll<HTMLInputElement>('[data-sj-select]:checked'))
+      .map(check => check.closest<HTMLTableRowElement>('[data-sj-doc]'))
+      .flatMap(row => row && !row.hidden && row.dataset.sjDoc ? [row.dataset.sjDoc] : []);
+  }
+  function updateBulkApproval() {
+    const count = selectedDocuments().length;
+    bulkApproval.disabled = !count;
+    bulkApproval.textContent = 'Bulk Submit Done (' + count + ')';
+  }
+  root.querySelectorAll('[data-sj-select]').forEach(check => {
+    check.addEventListener('click', event => event.stopPropagation());
+    check.addEventListener('change', updateBulkApproval);
+  });
+  bulkApproval.onclick = () => {
+    const selected = selectedDocuments();
+    if (selected.length && window.confirm('Tandai '+selected.length+' Surat Jalan yang sudah selesai diproses di Ancantho?')) submitDone(selected);
+  };
   const statusButtons = root.querySelectorAll('[data-sj-status]') as NodeListOf<HTMLButtonElement>;
   const daily = root.querySelector('#sj-daily') as HTMLElement;
   const recap = root.querySelector('#sj-recap') as HTMLButtonElement;
@@ -524,26 +564,51 @@ export function renderDocumentComparison(root, d, legacy) {
     if (next) { next.admin.value = actor; next.noDoc.value = doc; next.noDoc.dispatchEvent(new Event('change')); next.sku.focus(); }
     showToast('Qty Surat Jalan tersimpan','ok');
   };
-  root.querySelectorAll('[data-done]').forEach(button => {
-    button.onclick = () => {
-      const data = curData();
-      const doc = button.dataset.done;
-      const items = compareDocuments(data).get(doc);
-      if (!items?.size || [...items.values()].some(v => !v.expected || v.received !== v.expected)) {
-        showToast('Qty berubah. Periksa kembali perbandingan dokumen.','warn'); renderApp(); return;
+  function submitDone(selected: string[]) {
+    if (warehouse !== appState.W.cur) return;
+    const data = curData();
+    const comparisons = compareDocuments(data);
+    const approvals = [];
+    const selectedSet = new Set(selected);
+    const registerByDoc = new Map<string, any[]>();
+    const receiptByDoc = new Map<string, any[]>();
+    for (const [collection,index] of [['inboundRegister',registerByDoc],['masuk',receiptByDoc]] as const) {
+      for (const row of filterActiveRecords(data[collection])) {
+        const doc = documentNumber(row);
+        if (!selectedSet.has(doc)) continue;
+        const lines = index.get(doc) || [];
+        lines.push(row);
+        index.set(doc,lines);
       }
-      const header = filterActiveRecords(data.inboundRegister).find(r => documentNumber(r) === doc);
-      const targets = filterActiveRecords(data.masuk).filter(r => documentNumber(r) === doc && !isMasukAncanthoDone(r));
-      if (!header || !targets.length) return;
-      const actor = appState.masukAdminName || appState.W.user;
-      for (const r of targets) {
-        const prev = {...r};
-        Object.assign(r,{inboundQty:r.qty,ancanthoDone:true,ancanthoBy:actor,ancanthoAt:formatWibDateTime(),
+    }
+    for (const doc of selectedSet) {
+      const items = comparisons.get(doc);
+      const registerRows = registerByDoc.get(doc) || [];
+      const receiptRows = receiptByDoc.get(doc) || [];
+      const targets = receiptRows.filter(row => !isMasukAncanthoDone(row));
+      if (!items?.size || [...items.values()].some(v => !v.expected || v.received !== v.expected) ||
+          !registerRows[0] || !targets.length || hasSupplierMismatch(registerRows, receiptRows)) {
+        showToast('Periksa kembali qty, supplier, atau status '+doc+' sebelum Submit Done.','warn');
+        return;
+      }
+      approvals.push({doc,header:registerRows[0],targets});
+    }
+    if (!approvals.length) return;
+    const actor = appState.masukAdminName || appState.W.user;
+    for (const {doc,header,targets} of approvals) {
+      for (const row of targets) {
+        const before = {...row};
+        Object.assign(row,{inboundQty:row.qty,sjApprovalDocument:doc,ancanthoDone:true,ancanthoBy:actor,ancanthoAt:formatWibDateTime(),
           supplier:header.supplier,vehicle_plate_number:header.vehicle_plate_number,driver_name:header.driver_name,po_delivery_number:header.po_delivery_number});
-        stampUpdateMetadata(r,prev,{actor});
+        stampUpdateMetadata(row,before,{actor});
       }
-      recordAuditEvent(data,{module:'SURAT_JALAN',action:'SUBMIT_DONE',entityId:doc,entityLabel:doc,actor,summary:'Submit Done dokumen '+doc,after:{ids:targets.map(r=>r.id)}});
-      writeWarehouseData(appState.W.cur,data); renderApp(); showToast('Dokumen selesai','ok');
+      recordAuditEvent(data,{module:'SURAT_JALAN',action:'SUBMIT_DONE',entityId:doc,entityLabel:doc,actor,summary:'Submit Done dokumen '+doc,after:{ids:targets.map(row=>row.id)}});
+    }
+    writeWarehouseData(warehouse,data); renderApp(); showToast(approvals.length+' dokumen ditandai Done','ok');
+  }
+  root.querySelectorAll<HTMLButtonElement>('[data-done]').forEach(button => {
+    button.onclick = () => {
+      if (button.dataset.done) submitDone([button.dataset.done]);
     };
   });
 }

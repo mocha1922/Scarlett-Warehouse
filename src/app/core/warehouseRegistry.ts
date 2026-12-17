@@ -740,7 +740,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
     var isFullConflict = Boolean(
       err && (err.status === 409 || err.conflict) && err.latest && Array.isArray(err.latest.warehousesMeta)
     );
-    if (err?.status === 422 && msg.startsWith('Saldo Cycle Count berubah')) {
+    if (err?.status === 422 && (msg.startsWith('Saldo Cycle Count berubah') || msg.startsWith('Surat Jalan berubah'))) {
       pauseWarehouseConflict(msg);
     } else if (err && err.status === 401) {
       appState.sharedSyncState.pending = true;

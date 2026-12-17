@@ -3583,6 +3583,46 @@ export function createApp(options?: CreateAppOptions) {
     return null;
   }
 
+  function checkSuratJalanApprovals(
+    previous: SharedWarehouseState['warehouses'],
+    next: SharedWarehouseState['warehouses'],
+    delta: WarehouseSnapshotDelta
+  ): string | null {
+    for (const [warehouse, patch] of Object.entries(delta.warehouses || {})) {
+      const receipts = (patch.collections?.masuk?.upserts || []).filter(isPlainObject)
+        .filter(row => row.ancanthoDone === true && typeof row.sjApprovalDocument === 'string' && !row.deleted_at);
+      if (!receipts.length) continue;
+      const before = previous[warehouse] || {};
+      const after = next[warehouse] || {};
+      const active = (value: unknown) => (Array.isArray(value) ? value : []).filter(isPlainObject).filter(row => !row.deleted_at);
+      const oldById = new Map(active(before.masuk).map(row => [row.id, row]));
+      const document = (row: Record<string, unknown>) => String(row.noDoc || row.po_delivery_number || '').trim().toUpperCase();
+      const targetDocs = new Set(receipts.filter(row => oldById.get(row.id)?.ancanthoDone !== true).map(row => document(row)));
+      if (!targetDocs.size) continue;
+      const docs = new Map<string, { expected: Map<string, number>; actual: Map<string, number>; suppliers: Set<string> }>();
+      for (const doc of targetDocs) docs.set(doc,{expected:new Map(),actual:new Map(),suppliers:new Set()});
+      for (const [collection, side] of [['masuk','actual'],['inboundRegister','expected']] as const) {
+        for (const row of active(after[collection])) {
+          const details = docs.get(document(row));
+          if (!details) continue;
+          const sku = normSku(row.sku || row.barcode);
+          details[side].set(sku,(details[side].get(sku) || 0) + Number(row.qty || 0));
+          const previousReceipt = collection === 'masuk' ? oldById.get(row.id) : undefined;
+          const supplier = String(previousReceipt?.supplier || row.supplier || '').trim().toUpperCase().replace(/\s+/g,' ');
+          if (supplier) details.suppliers.add(supplier);
+        }
+      }
+      for (const [doc, details] of docs) {
+        if (!doc || !details.expected.size || details.actual.size !== details.expected.size ||
+            details.suppliers.size > 1 ||
+            [...details.expected].some(([sku, qty]) => qty <= 0 || details.actual.get(sku) !== qty)) {
+          return 'Surat Jalan berubah atau memiliki selisih supplier/qty: ' + (doc || '(tanpa nomor)') + '. Periksa kembali sebelum Submit Done.';
+        }
+      }
+    }
+    return null;
+  }
+
   function prepareNextStateAndDelta(
     currentState: SharedWarehouseState,
     bodyData: z.infer<typeof saveWarehouseStateBodySchema>,
@@ -3618,6 +3658,8 @@ export function createApp(options?: CreateAppOptions) {
       }
       const dccError = checkDccBalances(currentState.warehouses || {}, applied.warehouses, incomingDelta);
       if (dccError) return { ok: false, status: 422, error: dccError };
+      const sjError = checkSuratJalanApprovals(currentState.warehouses || {}, applied.warehouses, incomingDelta);
+      if (sjError) return { ok: false, status: 422, error: sjError };
       const stampedWarehouses = stampServerWarehouseState(
         currentState.warehouses || {},
         applied.warehouses,
@@ -3671,6 +3713,8 @@ export function createApp(options?: CreateAppOptions) {
     }
     const dccError = checkDccBalances(currentState.warehouses || {}, bodyData.warehouses, fullDiff);
     if (dccError) return { ok: false, status: 422, error: dccError };
+    const sjError = checkSuratJalanApprovals(currentState.warehouses || {}, bodyData.warehouses, fullDiff);
+    if (sjError) return { ok: false, status: 422, error: sjError };
 
     const stampedWarehouses = stampServerWarehouseState(
       currentState.warehouses || {},

@@ -216,14 +216,19 @@ export function isSharedSnapshotEmpty(snap) {
   });
 }
 
+const syncSafeSearchIds = new Set(['search-masuk', 'search-keluar', 'search-stok', 'search-stok-sku']);
+
 export function isUserEditingFormInView() {
   var ae = document.activeElement;
   if (!ae) return false;
   var tag = String(ae.tagName || '').toUpperCase();
   if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
-  var inView = Boolean(ae.closest && ae.closest('#view-root'));
-  var inModal = Boolean(ae.closest && ae.closest('.modal-backdrop.open'));
-  return inView || inModal;
+  const inModal = Boolean(ae.closest('.modal-backdrop.open, dialog[open]'));
+  if (inModal) return true;
+  if (!ae.closest('#view-root')) return false;
+  // Search controls are safe to restore after a render. Transaction forms remain protected.
+  if (ae instanceof HTMLInputElement && ae.type === 'search' && syncSafeSearchIds.has(ae.id)) return false;
+  return true;
 }
 
 export function triggerRenderOrDefer() {
@@ -231,8 +236,21 @@ export function triggerRenderOrDefer() {
     appState.sharedSyncState.pendingRender = true;
     return;
   }
+  const active = document.activeElement;
+  const search = active instanceof HTMLInputElement && active.type === 'search' &&
+    syncSafeSearchIds.has(active.id) && active.closest('#view-root') ? active : null;
+  const searchValue = search?.value;
+  const selectionStart = search?.selectionStart;
+  const selectionEnd = search?.selectionEnd;
+
   appState.sharedSyncState.pendingRender = false;
   renderApp();
+
+  const replacement = search && document.getElementById(search.id);
+  if (replacement instanceof HTMLInputElement && replacement.type === 'search' && replacement.value === searchValue) {
+    replacement.focus({ preventScroll: true });
+    if (selectionStart != null && selectionEnd != null) replacement.setSelectionRange(selectionStart, selectionEnd);
+  }
 }
 
 export function applySharedStateLocally(remote) {

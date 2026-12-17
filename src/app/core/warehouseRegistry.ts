@@ -513,6 +513,7 @@ const POLL_MAX_MS = 60000;
 const PULL_BACKGROUND_COOLDOWN_MS = 10000;
 let adaptivePollDelayMs = POLL_BASE_MS;
 let lastBackgroundPullAt = 0;
+let revisionPollDelayMs = 10000;
 
 function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: Record<string, any> }) {
   var cleanWarehouses: Record<string, any> = {};
@@ -817,8 +818,11 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
   if (isInitialOrManual === false && Date.now() - lastBackgroundPullAt < PULL_BACKGROUND_COOLDOWN_MS) {
     return;
   }
-  if (appState.sharedSyncState.pending && appState.sharedSyncState.initialCloudLoaded) {
-    if (isInitialOrManual === 'manual') {
+  const state = appState.sharedSyncState;
+  const canResumePending = state.initialCloudLoaded ||
+    (Number(state.revision) > 0 && Boolean(state.lastSyncedSnapshot?.warehouses));
+  if (state.pending && canResumePending) {
+    if (isInitialOrManual === 'manual' || isInitialOrManual === true) {
       if (appState.sharedSyncState.pushTimer) {
         clearTimeout(appState.sharedSyncState.pushTimer);
         appState.sharedSyncState.pushTimer = null;
@@ -828,9 +832,9 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
         var manualLabel = appState.sharedSyncState.storageMode === 'firestore'
           ? 'Firebase'
           : (appState.sharedSyncState.storageMode === 'postgres' ? 'Neon PostgreSQL' : 'server');
-        showToast('Perubahan tertunda berhasil disimpan ke ' + manualLabel, 'ok');
+        if (isInitialOrManual === 'manual') showToast('Perubahan tertunda berhasil disimpan ke ' + manualLabel, 'ok');
       } else {
-        showToast(appState.sharedSyncState.lastError || 'Perubahan lokal masih menunggu sinkronisasi.', 'warn');
+        if (isInitialOrManual === 'manual') showToast(state.lastError || 'Perubahan lokal masih menunggu sinkronisasi.', 'warn');
         return;
       }
     } else {
@@ -857,7 +861,11 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     var res = await window.__sgpCloud.warehouse.getState(sinceParam, appState.appAuthToken || null, getStateOpts);
     // A user may save while a background read is in flight. Let the
     // pending write reconcile against the server before applying remote data.
-    if (!isInitialBootPull && (appState.sharedSyncState.dirty || appState.sharedSyncState.pending)) return;
+    if (state.dirty || state.pending) {
+      // A late boot response must never replace transactions saved on this device.
+      if (isInitialOrManual === 'manual') showToast('Masih ada transaksi lokal yang menunggu dikirim.', 'warn');
+      return;
+    }
     if (res && res.storageMode) {
       appState.sharedSyncState.storageMode = res.storageMode;
     }
@@ -1072,25 +1080,29 @@ function scheduleNextPoll() {
   appState.sharedSyncState.pollTimer = setTimeout(async function () {
     appState.sharedSyncState.pollTimer = null;
     if (!appState.appAuthStatusCache.authenticated) return;
-    if (!document.hidden) {
+    try {
+      if (document.hidden || navigator.onLine === false) return;
       if (appState.sharedSyncState.pending) {
         if (!appState.sharedSyncState.inFlight && !appState.sharedSyncState.pushTimer && !appState.sharedSyncState.retryTimer) {
           await pushSharedWarehouseState();
         }
       } else if (appState.sharedSyncState.storageMode !== 'firestore' && !appState.sharedSyncState.inFlight && navigator.onLine !== false) {
         if (await checkWarehouseRevision(Number(appState.sharedSyncState.revision || 0))) {
+          revisionPollDelayMs = 10000;
           await pullSharedWarehouseState(hasRevisionChannel() ? 'revision' : false);
+        } else {
+          revisionPollDelayMs = Math.min(30000, revisionPollDelayMs + 5000);
         }
       }
+    } finally {
+      if (appState.appAuthStatusCache.authenticated && !appState.sharedSyncState.pollTimer) scheduleNextPoll();
     }
-    if (appState.appAuthStatusCache.authenticated) {
-      scheduleNextPoll();
-    }
-  }, hasRevisionChannel() ? 10000 : adaptivePollDelayMs) as unknown as ReturnType<typeof setInterval>;
+  }, hasRevisionChannel() ? revisionPollDelayMs : adaptivePollDelayMs) as unknown as ReturnType<typeof setInterval>;
 }
 
 export function startSharedSyncLoop() {
   stopSharedSyncLoop(false);
+  revisionPollDelayMs = 10000;
   adaptivePollDelayMs = POLL_BASE_MS;
   updateSyncButtonUI();
   scheduleNextPoll();

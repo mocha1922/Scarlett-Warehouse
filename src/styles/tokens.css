@@ -1,19 +1,19 @@
 :root {
-  --bg: #303035;
-  --surface: #3d3d44;
-  --surface-2: #484850;
-  --surface-hover: #494951;
-  --surface-glass: rgba(61, 61, 68, 0.96);
-  --border: #55555e;
-  --border-strong: #73737e;
-  --text: #fafafa;
-  --text-muted: #e2e2e8;
-  --text-subtle: #c4c4ce;
-  --accent: #d4a2f5;
-  --accent-hover: #e3b9fa;
-  --accent-soft: rgba(212, 162, 245, 0.18);
-  --accent-border: rgba(212, 162, 245, 0.36);
-  --accent-text: #f0c6ff;
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-2: #eef1f6;
+  --surface-hover: #e8edf5;
+  --surface-glass: rgba(255, 255, 255, 0.96);
+  --border: #dbe2ec;
+  --border-strong: #aeb9ca;
+  --text: #182235;
+  --text-muted: #43536a;
+  --text-subtle: #53637a;
+  --accent: #6d28d9;
+  --accent-hover: #5b21b6;
+  --accent-soft: #f3edff;
+  --accent-border: #d8c5fa;
+  --accent-text: #5b21b6;
   --ok: #16a34a;
   --ok-bg: #ecfdf5;
   --ok-text: #166534;
@@ -38,7 +38,7 @@
   --header-h: 58px;
   --dock-h: 60px;
   --sidebar-w: 256px;
-  color-scheme: light dark;
+  color-scheme: light;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -77,6 +77,7 @@
     --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
     --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4);
     --shadow-md: 0 14px 32px rgba(0, 0, 0, 0.55);
+    color-scheme: dark;
   }
 }
 
@@ -179,18 +180,13 @@ body {
 
 
 
-:root[data-theme="light"] .btn:not(.btn-danger, .btn-wa) {
-  background: #e89af4;
-  border-color: #b76ac5;
-  color: #301743;
+:root[data-theme="light"] .btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
 }
-:root[data-theme="light"] .btn:not(.btn-danger, .btn-wa):hover { background: #dc84ee; }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .btn:not(.btn-danger, .btn-wa) {
-    background: #e89af4;
-    border-color: #b76ac5;
-    color: #301743;
-  }
-  :root:not([data-theme="dark"]) .btn:not(.btn-danger, .btn-wa):hover { background: #dc84ee; }
+:root[data-theme="light"] .btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }

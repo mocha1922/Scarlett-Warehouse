@@ -110,9 +110,167 @@ export function registerToastHandler(fn: (msg: string, type?: string) => void): 
   toastListener = fn;
 }
 
+const WAREHOUSE_RECOVERY_KEY = 'sgp1_storage_recovery';
+const warehouseFields = new Set<string>([...FIELDS, 'updatedAt']);
+const warehouseCache = new Map<string, string>();
+let warehouseStorage: IDBDatabase | null = null;
+let storageWrites = new Map<string, string | null>();
+let storageWriteScheduled = false;
+let storageWarningShown = false;
+
+function isWarehouseStorageKey(key: string): boolean {
+  if (key === SYNC_BASE_KEY || key === SYNC_META_KEY || warehouseFields.has(key)) return true;
+  if (!key.startsWith('wh_')) return false;
+  return warehouseFields.has(key.slice(key.lastIndexOf('_') + 1));
+}
+
+function reportStorageError(): void {
+  appState.storageQuotaError = true;
+  document.getElementById('storage-banner')?.classList.add('visible');
+  if (!storageWarningShown && toastListener) {
+    storageWarningShown = true;
+    toastListener('Perubahan belum berhasil disimpan di perangkat. Jangan tutup halaman sebelum tersinkron.', 'err');
+  }
+}
+
+function queueWarehouseWrite(key: string, value: string | null): void {
+  storageWrites.set(key, value);
+  if (storageWriteScheduled) return;
+  storageWriteScheduled = true;
+  queueMicrotask(() => {
+    storageWriteScheduled = false;
+    const writes = storageWrites;
+    storageWrites = new Map();
+    function fallBackToLocalStorage() {
+      const recovered = new Set<string>();
+      try {
+        for (const key of JSON.parse(localStorage.getItem(WAREHOUSE_RECOVERY_KEY) || '[]')) recovered.add(key);
+      } catch { /* No local recovery marker was available. */ }
+      for (const [name, raw] of writes) {
+        const desired = warehouseCache.get(name) ?? null;
+        if (desired !== raw) continue;
+        try {
+          if (raw === null) localStorage.removeItem(name);
+          else localStorage.setItem(name, raw);
+          recovered.add(name);
+          localStorage.setItem(WAREHOUSE_RECOVERY_KEY, JSON.stringify([...recovered]));
+        } catch {
+          reportStorageError();
+        }
+      }
+      reportStorageError();
+    }
+    try {
+      const tx = warehouseStorage!.transaction('cache', 'readwrite');
+      tx.onabort = fallBackToLocalStorage;
+      tx.oncomplete = () => {
+        try {
+          const recovered = JSON.parse(localStorage.getItem(WAREHOUSE_RECOVERY_KEY) || '[]');
+          if (!Array.isArray(recovered) || !recovered.length) return;
+          const remaining = recovered.filter(name => {
+            if (!writes.has(name) || (warehouseCache.get(name) ?? null) !== writes.get(name)) return true;
+            localStorage.removeItem(name);
+            return false;
+          });
+          if (remaining.length) localStorage.setItem(WAREHOUSE_RECOVERY_KEY, JSON.stringify(remaining));
+          else localStorage.removeItem(WAREHOUSE_RECOVERY_KEY);
+        } catch { /* The IndexedDB transaction already committed. */ }
+      };
+      const cache = tx.objectStore('cache');
+      for (const [name, raw] of writes) {
+        if (raw === null) cache.delete(name);
+        else cache.put(raw, name);
+      }
+    } catch {
+      fallBackToLocalStorage();
+    }
+  });
+}
+
+export async function openWarehouseStorage(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  let database: IDBDatabase | null = null;
+  try {
+    database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('scarlett-warehouse-local', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('cache');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => reject(new Error('Warehouse storage is blocked'));
+    });
+    const legacy = new Map<string, string>();
+    let recoveryKeys: string[] = [];
+    try {
+      const recovery = JSON.parse(localStorage.getItem(WAREHOUSE_RECOVERY_KEY) || '[]');
+      if (Array.isArray(recovery)) recoveryKeys = recovery.filter(key => typeof key === 'string' && isWarehouseStorageKey(key));
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !isWarehouseStorageKey(key)) continue;
+        const raw = localStorage.getItem(key);
+        if (raw !== null) legacy.set(key, raw);
+      }
+    } catch {
+      // IndexedDB may still be usable when localStorage is restricted.
+    }
+    const db = database;
+    const loaded = await new Promise<Map<string, string>>((resolve, reject) => {
+      const values = new Map<string, string>();
+      const tx = db.transaction('cache', 'readwrite');
+      tx.oncomplete = () => resolve(values);
+      tx.onabort = () => reject(tx.error);
+      const cache = tx.objectStore('cache');
+      const cursor = cache.openCursor();
+      cursor.onsuccess = () => {
+        const entry = cursor.result;
+        if (entry) {
+          if (typeof entry.key === 'string' && typeof entry.value === 'string') values.set(entry.key, entry.value);
+          entry.continue();
+          return;
+        }
+        for (const key of recoveryKeys) {
+          const raw = legacy.get(key);
+          if (raw === undefined) {
+            values.delete(key);
+            cache.delete(key);
+          } else {
+            values.set(key, raw);
+            cache.put(raw, key);
+          }
+        }
+        for (const [key, raw] of legacy) {
+          if (!values.has(key)) {
+            values.set(key, raw);
+            cache.put(raw, key);
+          }
+        }
+      };
+    });
+    for (const [key, raw] of loaded) warehouseCache.set(key, raw);
+    warehouseStorage = db;
+    try { localStorage.removeItem(WAREHOUSE_RECOVERY_KEY); } catch { /* Storage may be restricted. */ }
+    // Retain any legacy value that differs, including data written by an older tab.
+    for (const [key, raw] of legacy) {
+      try {
+        if (loaded.get(key) === raw && localStorage.getItem(key) === raw) localStorage.removeItem(key);
+      } catch {
+        break;
+      }
+    }
+    const meta = loadInitialSyncMeta();
+    Object.assign(appState.sharedSyncState, meta, {
+      dirty: meta.pending,
+      snapshot: safeGet(SYNC_BASE_KEY, null),
+      lastSyncedSnapshot: safeGet(SYNC_BASE_KEY, null),
+    });
+  } catch {
+    database?.close();
+    // Existing browsers can continue using the legacy storage.
+  }
+}
+
 export function safeGet<T = any>(key: string, fallback: T): T {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = safeGetRaw(key);
     if (raw === null || raw === undefined) return fallback;
     return JSON.parse(raw) as T;
   } catch {
@@ -121,6 +279,7 @@ export function safeGet<T = any>(key: string, fallback: T): T {
 }
 
 export function safeGetRaw(key: string): string | null {
+  if (warehouseStorage && isWarehouseStorageKey(key)) return warehouseCache.get(key) ?? null;
   try {
     return localStorage.getItem(key);
   } catch {
@@ -130,13 +289,18 @@ export function safeGetRaw(key: string): string | null {
 
 export function safeSet(key: string, val: unknown): boolean {
   try {
-    localStorage.setItem(key, JSON.stringify(val));
+    const raw = JSON.stringify(val) ?? 'null';
+    if (warehouseStorage && isWarehouseStorageKey(key)) {
+      if (warehouseCache.get(key) !== raw) {
+        warehouseCache.set(key, raw);
+        queueWarehouseWrite(key, raw);
+      }
+    } else {
+      localStorage.setItem(key, raw);
+    }
     return true;
   } catch {
-    appState.storageQuotaError = true;
-    const banner = document.getElementById('storage-banner');
-    if (banner) banner.classList.add('visible');
-    if (toastListener) toastListener('Penyimpanan browser penuh! Segera backup data JSON.', 'err');
+    reportStorageError();
     return false;
   }
 }
@@ -150,6 +314,11 @@ export function safeSetRaw(key: string, val: string): void {
 }
 
 export function safeDel(key: string): void {
+  if (warehouseStorage && isWarehouseStorageKey(key)) {
+    warehouseCache.delete(key);
+    queueWarehouseWrite(key, null);
+    return;
+  }
   try {
     localStorage.removeItem(key);
   } catch {

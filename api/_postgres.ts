@@ -452,34 +452,29 @@ export async function pgCasWarehouseStateWithDelta<
 
     if (decision.deltaEntry) {
       const maxEntries = Math.max(1, decision.maxDeltaEntries || 180);
-      const deltaRes = await client.query<{ value: unknown }>(
-        'SELECT value FROM sgp_store WHERE key = $1 FOR UPDATE',
-        [deltasKey]
-      );
-      const prevRaw = deltaRes.rows.length
-        ? parseJsonColumn<unknown>(deltaRes.rows[0].value)
-        : [];
-      const prevList: TDeltaEntry[] = Array.isArray(prevRaw)
-        ? (prevRaw.filter(
-            (e): e is TDeltaEntry =>
-              Boolean(e) &&
-              typeof e === 'object' &&
-              typeof (e as Partial<TDeltaEntry>).revision === 'number'
-          ) as TDeltaEntry[])
-        : [];
-      const minRev = Math.max(1, decision.deltaEntry.revision - maxEntries + 1);
-      const filtered = prevList.filter(
-        (e) => e.revision >= minRev && e.revision < decision.deltaEntry!.revision
-      );
-      filtered.push(decision.deltaEntry);
-      filtered.sort((a, b) => a.revision - b.revision);
-      const nextDeltas = filtered.slice(-maxEntries);
+      const revision = decision.deltaEntry.revision;
+      const minRev = Math.max(1, revision - maxEntries + 1);
+      // Append inside PostgreSQL so the previous log never crosses the network.
       await client.query(
-        `INSERT INTO sgp_store (key, value, updated_at)
+        `INSERT INTO sgp_store AS store (key, value, updated_at)
          VALUES ($1, $2::jsonb, NOW())
-         ON CONFLICT (key) DO UPDATE
-         SET value = EXCLUDED.value, updated_at = NOW()`,
-        [deltasKey, JSON.stringify(nextDeltas)]
+         ON CONFLICT (key) DO UPDATE SET
+           value = COALESCE((
+             SELECT jsonb_agg(recent.entry ORDER BY recent.entry->'revision')
+             FROM (
+               SELECT previous.entry
+               FROM jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(store.value) = 'array' THEN store.value ELSE '[]'::jsonb END
+               ) AS previous(entry)
+               WHERE jsonb_typeof(previous.entry->'revision') = 'number'
+                 AND previous.entry->'revision' >= to_jsonb($3::bigint)
+                 AND previous.entry->'revision' < to_jsonb($4::bigint)
+               ORDER BY previous.entry->'revision' DESC
+               LIMIT $5
+             ) AS recent
+           ), '[]'::jsonb) || EXCLUDED.value,
+           updated_at = NOW()`,
+        [deltasKey, JSON.stringify([decision.deltaEntry]), minRev, revision, maxEntries - 1]
       );
     }
 

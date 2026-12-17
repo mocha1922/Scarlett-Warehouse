@@ -42,6 +42,14 @@ export function renderDocumentComparison(root, d, legacy) {
   const register = filterActiveRecords(d.inboundRegister);
   const receipts = filterActiveRecords(d.masuk);
   const suppliers = getAllSuppliers(d);
+  const registerByDocument = new Map<string, typeof register>();
+  for (const row of register) {
+    const doc = documentNumber(row);
+    const lines = registerByDocument.get(doc) || [];
+    lines.push(row);
+    registerByDocument.set(doc, lines);
+  }
+  const pendingDocuments = new Set(receipts.filter(row => !isMasukAncanthoDone(row)).map(documentNumber));
   const field = (name, label, type = 'text', attrs = '') =>
     '<label class="field">' + label + '<input class="input" name="' + name + '" type="' + type + '" required ' + attrs + ' /></label>';
   function datesByDocument(records) {
@@ -108,7 +116,8 @@ export function renderDocumentComparison(root, d, legacy) {
       Number(b.expected !== b.received) - Number(a.expected !== a.received));
     const gapCount = rows.filter(([,v]) => v.expected !== v.received).length;
     const matched = rows.every(([,v]) => v.expected > 0 && v.expected === v.received);
-    const pending = receipts.some(r => documentNumber(r) === doc && !isMasukAncanthoDone(r));
+    const pending = pendingDocuments.has(doc);
+    const documentLines = registerByDocument.get(doc) || [];
     const status = matched ? (pending ? 'Cocok' : 'Done') :
       rows.every(([,v]) => !v.expected) ? 'Belum ada Surat Jalan' :
       rows.every(([,v]) => !v.received) ? 'Menunggu Barang Masuk' : 'Selisih';
@@ -117,9 +126,9 @@ export function renderDocumentComparison(root, d, legacy) {
       displayDates(sjDates.get(doc), '—') + '</td><td>' +
       displayDates(receiptDates.get(doc), '—') + '</td><td><strong>' + status +
       (status === 'Selisih' ? ' · ' + gapCount + ' SKU' : '') + '</strong></td></tr>' +
-      '<tr hidden><td colspan="4">' + (register.some(r => documentNumber(r) === doc)
+      '<tr hidden><td colspan="4">' + (documentLines.length
         ? '<div class="toolbar"><button type="button" class="btn btn-sm" data-sj-edit="'+esc(doc)+'">Edit</button> ' +
-          '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="'+esc(doc)+'">Hapus</button></div>' : '') + [...new Set(register.filter(r => documentNumber(r) === doc && r.created_by).map(r => String(r.created_by)))].map(name => '<p>Admin penginput: ' + esc(name) + '</p>').join('') + [...new Set(register.filter(r => documentNumber(r) === doc && r.ket).map(r => String(r.ket)))].map(note => '<p style="white-space:pre-wrap">Keterangan: ' + esc(note) + '</p>').join('') + '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
+          '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="'+esc(doc)+'">Hapus</button></div>' : '') + [...new Set(documentLines.filter(r => r.created_by).map(r => String(r.created_by)))].map(name => '<p>Admin penginput: ' + esc(name) + '</p>').join('') + [...new Set(documentLines.filter(r => r.ket).map(r => String(r.ket)))].map(note => '<p style="white-space:pre-wrap">Keterangan: ' + esc(note) + '</p>').join('') + '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Barang</th><th>Qty SJ</th><th>Qty diterima</th><th>Selisih (terima − SJ)</th></tr></thead><tbody>' +
       rows.map(([sku,v]) => '<tr data-sj-item><td>'+esc(sku)+'</td><td>'+esc(v.nama)+'</td><td>'+fmtNum(v.expected)+'</td><td>'+fmtNum(v.received)+'</td><td>'+(v.received > v.expected ? '+' : '')+fmtNum(v.received-v.expected)+'</td></tr>').join('')+
       '</tbody></table></div>'+(matched && pending ? '<button class="btn btn-primary" data-done="'+esc(doc)+'">Submit Done</button>' : '')+'</td></tr>';
   }

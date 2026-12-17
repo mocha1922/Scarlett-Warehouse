@@ -317,6 +317,7 @@ export function applySharedStateLocally(remote) {
 
   appState.W.list.forEach(function (w) {
     if (touchedIds && !touchedIds.has(w.id)) return;
+    if (remote.mode === 'delta' && appState.sharedSyncState.partialWarehouses && !isWarehouseHydrated(w.id)) return;
     if (resolvedWarehouses && !(w.id in resolvedWarehouses) && appState.sharedSyncState.partialWarehouses) return;
     var incoming = resolvedWarehouses && resolvedWarehouses[w.id];
     var mergedWh = Object.assign(defaultWhData(), incoming || {});
@@ -531,6 +532,8 @@ const POLL_MAX_MS = 60000;
 const PULL_BACKGROUND_COOLDOWN_MS = 10000;
 let adaptivePollDelayMs = POLL_BASE_MS;
 let lastBackgroundPullAt = 0;
+let lastAuthenticatedReadAt = 0;
+const AUTHENTICATED_READ_INTERVAL_MS = 180000;
 let revisionPollDelayMs = 10000;
 
 function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: Record<string, any> }) {
@@ -870,8 +873,21 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
   try {
     var curRev = Number(appState.sharedSyncState.revision || 0);
     var isInitialBootPull = !appState.sharedSyncState.initialCloudLoaded;
-    var sinceParam = isInitialOrManual === 'manual' ? (curRev > 0 ? curRev : null) : curRev;
     var activeWid = (appState.W && appState.W.cur) || 'gp1';
+    const cached = state.lastSyncedSnapshot;
+    const isServer = state.storageMode !== 'firestore';
+    const hasCachedWarehouse = Boolean(cached?.warehouses &&
+      Object.prototype.hasOwnProperty.call(cached.warehouses, activeWid));
+    // A global cursor cannot certify a warehouse absent from the local snapshot.
+    var sinceParam = isInitialBootPull && isServer && !hasCachedWarehouse
+      ? null
+      : (curRev > 0 ? curRev : null);
+    if (isInitialBootPull && isServer && hasCachedWarehouse) {
+      const hydrated = Object.keys(cached.warehouses);
+      state.hydratedWarehouseIds = hydrated;
+      const knownWarehouses = (cached.warehousesMeta || []).map(warehouse => warehouse.id);
+      state.partialWarehouses = knownWarehouses.some(id => !hydrated.includes(id));
+    }
     var getStateOpts =
       isInitialBootPull && appState.sharedSyncState.storageMode !== 'firestore'
         ? { warehouseId: activeWid }
@@ -884,6 +900,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
       if (isInitialOrManual === 'manual') showToast('Masih ada transaksi lokal yang menunggu dikirim.', 'warn');
       return;
     }
+    if (res) lastAuthenticatedReadAt = Date.now();
     if (res && res.storageMode) {
       appState.sharedSyncState.storageMode = res.storageMode;
     }
@@ -1028,11 +1045,18 @@ export async function hydrateWarehouseIfNeeded(wid?: string): Promise<boolean> {
   var cloud = await waitForCloudBridge(2000);
   if (!cloud || !cloud.warehouse || !cloud.warehouse.getState) return false;
   try {
-    var res = await cloud.warehouse.getState(null, appState.appAuthToken || null, { warehouseId: targetId });
-    if (res && Array.isArray(res.warehousesMeta)) {
-      applySharedStateLocally(res);
-      appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
+    const state = appState.sharedSyncState;
+    const res = await cloud.warehouse.getState(null, appState.appAuthToken || null, { warehouseId: targetId });
+    if (state.inFlight || state.pending || state.dirty || state.pushTimer) return false;
+    if (res && Array.isArray(res.warehousesMeta) && res.warehouses?.[targetId]) {
+      const currentRevision = Number(state.revision || 0);
+      // A single warehouse response must not skip revisions for the other warehouses.
+      applySharedStateLocally(res.partialWarehouses
+        ? { ...res, revision: Math.min(currentRevision, Number(res.revision || 0)) }
+        : res);
+      state.lastSyncedSnapshot = state.snapshot;
       triggerRenderOrDefer();
+      if (res.partialWarehouses && Number(res.revision) > currentRevision) void pullSharedWarehouseState('revision');
       return true;
     }
   } catch {
@@ -1105,7 +1129,9 @@ function scheduleNextPoll() {
           await pushSharedWarehouseState();
         }
       } else if (appState.sharedSyncState.storageMode !== 'firestore' && !appState.sharedSyncState.inFlight && navigator.onLine !== false) {
-        if (await checkWarehouseRevision(Number(appState.sharedSyncState.revision || 0))) {
+        if (Date.now() - lastAuthenticatedReadAt >= AUTHENTICATED_READ_INTERVAL_MS) {
+          await pullSharedWarehouseState('revision');
+        } else if (await checkWarehouseRevision(Number(appState.sharedSyncState.revision || 0))) {
           revisionPollDelayMs = 10000;
           await pullSharedWarehouseState(hasRevisionChannel() ? 'revision' : false);
         } else {
@@ -1121,6 +1147,7 @@ function scheduleNextPoll() {
 export function startSharedSyncLoop() {
   stopSharedSyncLoop(false);
   revisionPollDelayMs = 10000;
+  lastAuthenticatedReadAt = 0;
   adaptivePollDelayMs = POLL_BASE_MS;
   updateSyncButtonUI();
   scheduleNextPoll();

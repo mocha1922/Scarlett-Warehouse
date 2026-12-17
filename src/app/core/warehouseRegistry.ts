@@ -491,7 +491,7 @@ export function mergeSnapshots3Way(baseSnap, localSnap, remoteSnap) {
 }
 
 export function scheduleSharedSyncRetry() {
-  if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending) return;
+  if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending || navigator.onLine === false) return;
   if (appState.sharedSyncState.retryTimer) clearTimeout(appState.sharedSyncState.retryTimer);
   var delay = appState.sharedSyncState.retryDelayMs;
   const jitter = Math.round(Math.random() * Math.min(5000, delay * 0.25));
@@ -535,7 +535,12 @@ let adaptivePollDelayMs = POLL_BASE_MS;
 let lastBackgroundPullAt = 0;
 let lastAuthenticatedReadAttemptAt = 0;
 const AUTHENTICATED_READ_INTERVAL_MS = 10 * 60 * 1000;
-let revisionPollDelayMs = 10000;
+const REVISION_POLL_MIN_MS = 15000;
+const REVISION_POLL_MAX_MS = 27000;
+let revisionPollDelayMs = REVISION_POLL_MIN_MS;
+let pollRunning = false;
+let syncLoopActive = false;
+let lastPollAt = 0;
 
 function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: Record<string, any> }) {
   var cleanWarehouses: Record<string, any> = {};
@@ -950,6 +955,9 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
 
     var hasRemoteWarehouses = Array.isArray(res.warehousesMeta) && res.warehousesMeta.length > 0;
     if (!hasRemoteWarehouses) {
+      if (sinceParam && isServer) {
+        throw new Error('Snapshot server kosong. Data lokal dipertahankan sampai database dapat diperiksa.');
+      }
       var localSnap = buildHydratedSnapshotFromLocal();
       if (!isSharedSnapshotEmpty(localSnap)) {
         appState.sharedSyncState.inFlight = false;
@@ -1010,7 +1018,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
         appState.sharedSyncState.partialWarehouses = false;
         appState.sharedSyncState.hydratedWarehouseIds = (res.warehousesMeta || []).map(function (w: any) { return w.id; });
       }
-      appState.sharedSyncState.revision = Number(res.revision || appState.sharedSyncState.revision || 1);
+      appState.sharedSyncState.revision = Number(res.revision ?? appState.sharedSyncState.revision ?? 0);
       appState.sharedSyncState.snapshot = cloneJsonSafe(buildHydratedSnapshotFromLocal());
       appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
       saveSyncPersistence(true);
@@ -1092,7 +1100,7 @@ export function scheduleSharedSyncPush() {
   appState.sharedSyncState.pending = true;
   adaptivePollDelayMs = POLL_BASE_MS;
   saveSyncPersistence(false);
-  if (!appState.appAuthStatusCache.authenticated) return;
+  if (!appState.appAuthStatusCache.authenticated || navigator.onLine === false) return;
   if (appState.sharedSyncState.retryTimer) {
     clearTimeout(appState.sharedSyncState.retryTimer);
     appState.sharedSyncState.retryTimer = null;
@@ -1115,39 +1123,74 @@ export function flushSharedSyncPush() {
   }
 }
 
-function scheduleNextPoll() {
-  if (appState.sharedSyncState.pollTimer) {
-    clearTimeout(appState.sharedSyncState.pollTimer);
-    appState.sharedSyncState.pollTimer = null;
-  }
-  appState.sharedSyncState.pollTimer = setTimeout(async function () {
-    appState.sharedSyncState.pollTimer = null;
-    if (!appState.appAuthStatusCache.authenticated) return;
+function clearSyncPoll() {
+  const state = appState.sharedSyncState;
+  if (state.pollTimer !== null) clearTimeout(state.pollTimer);
+  state.pollTimer = null;
+}
+
+function scheduleNextPoll(delay?: number) {
+  clearSyncPoll();
+  const state = appState.sharedSyncState;
+  if (!syncLoopActive || pollRunning || !appState.appAuthStatusCache.authenticated ||
+      navigator.onLine === false || (state.storageMode === 'firestore' && !state.pending)) return;
+
+  const interval = document.hidden ? 90000
+    : hasRevisionChannel() ? revisionPollDelayMs : adaptivePollDelayMs;
+  const jitter = document.hidden ? 15000 : 3000;
+  state.pollTimer = setTimeout(async () => {
+    state.pollTimer = null;
+    if (!syncLoopActive || !appState.appAuthStatusCache.authenticated || navigator.onLine === false) return;
+    pollRunning = true;
+    lastPollAt = Date.now();
     try {
-      if (document.hidden || navigator.onLine === false) return;
-      if (appState.sharedSyncState.pending) {
-        if (!appState.sharedSyncState.inFlight && !appState.sharedSyncState.pushTimer && !appState.sharedSyncState.retryTimer) {
-          await pushSharedWarehouseState();
-        }
-      } else if (appState.sharedSyncState.storageMode !== 'firestore' && !appState.sharedSyncState.inFlight && navigator.onLine !== false) {
-        if (Date.now() - lastAuthenticatedReadAttemptAt >= AUTHENTICATED_READ_INTERVAL_MS) {
+      if (state.inFlight || state.pushTimer || state.retryTimer) return;
+      if (state.pending && (state.initialCloudLoaded || (state.revision > 0 && state.lastSyncedSnapshot?.warehouses))) {
+        await pushSharedWarehouseState();
+      } else if (state.storageMode !== 'firestore') {
+        const needsAuthRead = lastPollAt - lastAuthenticatedReadAttemptAt >= AUTHENTICATED_READ_INTERVAL_MS;
+        const changed = needsAuthRead || !hasRevisionChannel()
+          || await checkWarehouseRevision(Number(state.revision || 0));
+        if (changed && syncLoopActive) {
+          revisionPollDelayMs = REVISION_POLL_MIN_MS;
           await pullSharedWarehouseState('revision');
-        } else if (await checkWarehouseRevision(Number(appState.sharedSyncState.revision || 0))) {
-          revisionPollDelayMs = 10000;
-          await pullSharedWarehouseState(hasRevisionChannel() ? 'revision' : false);
         } else {
-          revisionPollDelayMs = Math.min(45000, revisionPollDelayMs + 5000);
+          revisionPollDelayMs = Math.min(REVISION_POLL_MAX_MS, revisionPollDelayMs + 5000);
         }
       }
     } finally {
-      if (appState.appAuthStatusCache.authenticated && !appState.sharedSyncState.pollTimer) scheduleNextPoll();
+      pollRunning = false;
+      scheduleNextPoll();
     }
-  }, hasRevisionChannel() ? revisionPollDelayMs : adaptivePollDelayMs) as unknown as ReturnType<typeof setInterval>;
+  }, delay ?? interval + Math.round(Math.random() * jitter));
+}
+
+export function refreshSharedSyncSchedule(event: 'visibility' | 'online' | 'offline') {
+  if (!syncLoopActive || !appState.appAuthStatusCache.authenticated) return;
+  if (event === 'offline') {
+    clearSyncPoll();
+    const state = appState.sharedSyncState;
+    if (state.retryTimer) clearTimeout(state.retryTimer);
+    state.retryTimer = null;
+    return;
+  }
+  if (navigator.onLine === false) return;
+  if (event === 'online') {
+    scheduleNextPoll(0);
+  } else if (document.hidden) {
+    flushSharedSyncPush();
+    scheduleNextPoll();
+  } else {
+    // Returning to a tab shortly after a check should not create a second request.
+    scheduleNextPoll(Math.max(0, REVISION_POLL_MIN_MS - (Date.now() - Math.max(lastPollAt, lastAuthenticatedReadAttemptAt))));
+  }
 }
 
 export function startSharedSyncLoop() {
   stopSharedSyncLoop(false);
-  revisionPollDelayMs = 10000;
+  syncLoopActive = true;
+  revisionPollDelayMs = REVISION_POLL_MIN_MS;
+  lastPollAt = 0;
   lastAuthenticatedReadAttemptAt = 0;
   adaptivePollDelayMs = POLL_BASE_MS;
   updateSyncButtonUI();
@@ -1160,15 +1203,13 @@ export function startSharedSyncLoop() {
 }
 
 export function stopSharedSyncLoop(resetState?: boolean) {
+  syncLoopActive = false;
   realtimePending = false;
   setRevisionChannel(null);
   if (window.__sgpCloud && window.__sgpCloud.warehouse && window.__sgpCloud.warehouse.stopRealtime) {
     window.__sgpCloud.warehouse.stopRealtime();
   }
-  if (appState.sharedSyncState.pollTimer) {
-    clearTimeout(appState.sharedSyncState.pollTimer);
-    appState.sharedSyncState.pollTimer = null;
-  }
+  clearSyncPoll();
   if (appState.sharedSyncState.pushTimer) {
     clearTimeout(appState.sharedSyncState.pushTimer);
     appState.sharedSyncState.pushTimer = null;

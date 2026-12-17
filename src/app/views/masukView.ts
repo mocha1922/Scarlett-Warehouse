@@ -17,8 +17,14 @@ let masukRole = 'stockkeeper';
 
 
 
-function expiryInputValue(value: unknown) {
-  return String(value ?? '').replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$3/$2/$1');
+function openExpiryPicker(event: MouseEvent) {
+  const input = event.currentTarget as HTMLInputElement;
+  // The native calendar icon remains available where showPicker is unsupported.
+  try {
+    input.showPicker?.();
+  } catch {
+    // Some browser contexts only allow the native control to open itself.
+  }
 }
 
 export function renderMasuk(root, d) {
@@ -77,7 +83,7 @@ export function renderMasuk(root, d) {
     '<div class="field"><label for="in-sku">SKU</label><input id="in-sku" class="input mono" required value="' + esc(editItem ? editItem.sku : '') + '" /></div>' +
     '<div class="field"><label for="in-product">Nama Barang</label><input id="in-product" class="input" required value="' + esc(editItem ? editItem.nama : '') + '" /></div>' +
     '<div class="field"><label for="in-lok">Lokasi (opsional)</label><input id="in-lok" type="text" class="input" list="dl-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Bisa diisi nanti" autocomplete="off" /></div>' +
-    '<div class="field"><label for="in-exp">Expiry Date</label><input id="in-exp" type="text" placeholder="dd/mm/yyyy" autocomplete="off" required class="input" value="' + esc(expiryInputValue(defaultExp)) + '" /></div>' +
+    '<div class="field"><label for="in-exp">Expiry Date</label><input id="in-exp" type="date" required class="input" value="' + esc(parseExpDate(defaultExp)) + '" /></div>' +
     '<div class="field"><label for="in-qty">Qty</label><input id="in-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
     '<div class="field span-2"><label for="in-ket">Keterangan (opsional)</label><input id="in-ket" class="input" maxlength="500" value="' + esc(editItem ? editItem.ket || '' : '') + '" /></div>' +
     '<div class="field"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
@@ -206,11 +212,14 @@ export function renderMasuk(root, d) {
       '<th>Barang</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
       rows.map(r => '<tr><td>' + esc(r.nama) + '<br>' + esc(r.sku) + '</td>' +
         input('Dokumen',r.noDoc || r.po_delivery_number,'maxlength="128"') + input('Tanggal',r.tgl,'type="date"') +
-        input('Lokasi',r.lok,'list="dl-lokasi"','<small>Awal: ' + esc(r.lok || 'Belum diisi') + '</small>') + input('Expiry',expiryInputValue(r.exp),'placeholder="dd/mm/yyyy" autocomplete="off"') +
+        input('Lokasi',r.lok,'list="dl-lokasi"','<small>Awal: ' + esc(r.lok || 'Belum diisi') + '</small>') + input('Expiry',parseExpDate(r.exp),'type="date"') +
         input('Qty',r.qty,'inputmode="decimal"','<small>Awal: ' + fmtNum(r.qty) + '</small>') + input('Keterangan',r.ket,'maxlength="500"') +
         '</tr>').join('') + '</tbody></table></div><button type="button" class="btn" data-cancel>Batal</button> ' +
         '<button class="btn btn-primary">Simpan Perubahan</button></form>';
     root.append(dialog);
+    dialog.querySelectorAll<HTMLInputElement>('input[name="Expiry"]').forEach(input => {
+      input.addEventListener('click', openExpiryPicker);
+    });
     dialog.addEventListener('close', () => dialog.remove());
     dialog.querySelector('[data-cancel]')!.addEventListener('click', () => dialog.close());
     dialog.querySelector('form')!.onsubmit = event => {
@@ -306,6 +315,7 @@ export function renderMasuk(root, d) {
   }
 
   checkInputExpiry();
+  expEl.addEventListener('click', openExpiryPicker);
   expEl.addEventListener('input', checkInputExpiry);
   bcEl.addEventListener('input', lookupBarcode);
 

@@ -2898,6 +2898,17 @@ export function createApp(options?: CreateAppOptions) {
     res.json({ revision: meta.revision });
   }));
 
+  function attachSyncHeaders(res: Response, secret: Buffer) {
+    if (!hasPostgresConfig()) return;
+    const channel = revisionChannel(secret, Math.floor(Date.now() / 86400000));
+    res.setHeader('X-Warehouse-Channel', channel);
+    const liveToken = createWarehouseLiveToken();
+    if (liveToken) res.setHeader('X-Warehouse-Live', liveToken);
+    else if (directDatabaseUrl() && process.env.WAREHOUSE_LIVE !== 'off') {
+      res.setHeader('X-Warehouse-Live', 'pg-' + channel);
+    }
+  }
+
   app.get(
     '/api/warehouse/state',
     asyncHandler(async (req: Request, res: Response) => {
@@ -2910,14 +2921,7 @@ export function createApp(options?: CreateAppOptions) {
         return;
       }
 
-      if (hasPostgresConfig()) {
-        res.setHeader('X-Warehouse-Channel', revisionChannel(secret, Math.floor(Date.now() / 86400000)));
-        const liveToken = createWarehouseLiveToken();
-        if (liveToken) res.setHeader('X-Warehouse-Live', liveToken);
-        else if (directDatabaseUrl() && process.env.WAREHOUSE_LIVE !== 'off') {
-          res.setHeader('X-Warehouse-Live', 'pg-' + revisionChannel(secret, Math.floor(Date.now() / 86400000)));
-        }
-      }
+      attachSyncHeaders(res, secret);
 
       const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
       const effectiveRole = resolveRequestRole(authState.session, pinSession);
@@ -3780,6 +3784,8 @@ export function createApp(options?: CreateAppOptions) {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
         return;
       }
+
+      attachSyncHeaders(res, secret);
 
       const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
       const effectiveRole = resolveRequestRole(authState.session, pinSession);

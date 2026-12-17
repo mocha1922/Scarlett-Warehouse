@@ -7,7 +7,7 @@ import { getEffectiveRole, waitForCloudBridge } from '../ui/rbac.ts';
 import { defaultCutoffISO, normBarcode, normLoc, normSku } from '../utils/format.ts';
 import { getCurrentActorName, parseWibDateTimeToMs, reconcileMutationsAndAuditLogs, trimAuditLogs } from './auditTimestamp.ts';
 import { migrateLegacySuratJalanList } from './suratJalan.ts';
-import { applyClientSnapshotDelta, clientDeltaRecordKey, computeClientSnapshotDelta, stableStringify } from './warehouseDelta.ts';
+import { independentChanges, applyClientSnapshotDelta, clientDeltaRecordKey, computeClientSnapshotDelta, stableStringify } from './warehouseDelta.ts';
 
 export function loadRegistry() {
   var reg = safeGet(REG_KEY, null);
@@ -144,15 +144,16 @@ export function updateSyncStatusUI() {
   const state = appState.sharedSyncState;
   const authenticated = appState.appAuthStatusCache.authenticated;
   const offline = navigator.onLine === false;
-  let label = 'Sinkron otomatis';
+  let label = isWarehouseLiveConnected() ? 'Live' : 'Sinkron berkala';
   if (offline) label = 'Offline';
   else if (conflictPaused) label = 'Perlu ditinjau';
   else if (state.pending) label = 'Menunggu sinkron';
   else if (state.lastError) label = 'Koneksi terganggu';
   else if (!state.initialCloudLoaded) label = 'Menghubungkan…';
 
+  if (state.pendingRender && !state.lastError && !offline && !state.pending) label = 'Tampilan tertunda';
   if (status.textContent !== label) status.textContent = label;
-  status.title = state.lastError || label;
+  status.title = state.lastError || (state.pendingRender ? 'Selesaikan input untuk melihat pembaruan.' : label + ' · Revisi ' + state.revision);
   status.style.display = authenticated ? '' : 'none';
   retry.style.display = authenticated && !offline && state.pending && state.lastError ? '' : 'none';
 }
@@ -280,7 +281,7 @@ export function triggerRenderOrDefer() {
   }
 }
 
-export function applySharedStateLocally(remote) {
+export function applySharedStateLocally(remote, serverBase?: any) {
   if (!remote) return;
   if (remote.auditLogsMeta && typeof remote.auditLogsMeta === 'object') {
     appState.sharedSyncState.auditLogsMeta = remote.auditLogsMeta;
@@ -355,7 +356,11 @@ export function applySharedStateLocally(remote) {
   appState.sharedSyncState.snapshot = cloneJsonSafe(buildHydratedSnapshotFromLocal());
   appState.stokDataVersion += 1;
   window.__sgpCloud?.warehouse?.invalidateQueryCaches?.();
-  saveSyncPersistence(true);
+  if (serverBase) {
+    appState.sharedSyncState.lastSyncedSnapshot = serverBase;
+    safeSet(SYNC_BASE_KEY, serverBase);
+  }
+  saveSyncPersistence(!serverBase);
 }
 
 export function mergeArrayByKey3Way(baseArr, localArr, remoteArr, keyFn) {
@@ -568,6 +573,34 @@ export function findWarehouseSyncConflict(base, local, remote): string | null {
 }
 
 let conflictPaused = false;
+let reviewRevision = 0;
+
+async function readDuringReview() {
+  const state = appState.sharedSyncState;
+  const base = state.lastSyncedSnapshot;
+  if (state.inFlight || !base?.warehouses || !state.revision || state.storageMode !== 'postgres') return;
+  state.inFlight = true;
+  const cursor = reviewRevision || state.revision;
+  lastAuthenticatedReadAttemptAt = Date.now();
+  try {
+    const result = await window.__sgpCloud.warehouse.getState(cursor, appState.appAuthToken || null);
+    if (!conflictPaused || !syncLoopActive || state.lastSyncedSnapshot !== base ||
+        !result?.changed || result.revision <= cursor) return;
+    // Never replace a pending draft with a full recovery snapshot.
+    reviewRevision = result.revision;
+    if (result.mode !== 'delta' || !result.delta) return;
+    const update = independentChanges(base, buildHydratedSnapshotFromLocal(), result.delta);
+    if (!update || !Object.keys(update.safe.warehouses).length) return;
+    applySharedStateLocally({mode: 'delta', delta: update.safe, revision: state.revision}, update.nextBase);
+    triggerRenderOrDefer();
+  } catch (err) {
+    if (err?.status === 401) void syncAppAuthStatus(true);
+  } finally {
+    state.inFlight = false;
+    updateSyncStatusUI();
+    drainRealtimeUpdate();
+  }
+}
 
 export function scheduleSharedSyncRetry() {
   if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending || navigator.onLine === false) return;
@@ -587,12 +620,13 @@ let realtimePending = false;
 let liveRevision = 0;
 function drainRealtimeUpdate() {
   const state = appState.sharedSyncState;
-  if ((!realtimePending && liveRevision <= Number(state.revision || 0)) ||
+  if ((!realtimePending && liveRevision <= Number(reviewRevision || state.revision || 0)) ||
       document.hidden || navigator.onLine === false || !appState.appAuthStatusCache.authenticated ||
-      state.inFlight || state.dirty || state.pending || state.pushTimer) return;
+      state.inFlight || (!conflictPaused && (state.dirty || state.pending || state.pushTimer))) return;
   realtimePending = false;
   liveRevision = 0;
-  void pullSharedWarehouseState('realtime');
+  if (conflictPaused) void readDuringReview();
+  else void pullSharedWarehouseState('realtime');
 }
 
 function refreshRealtimeSubscription() {
@@ -606,7 +640,7 @@ function refreshRealtimeSubscription() {
     if (!appState.appAuthStatusCache.authenticated) return;
     realtimePending = true;
     drainRealtimeUpdate();
-  });
+  }, updateSyncStatusUI);
 }
 
 const POLL_BASE_MS = 30000;
@@ -642,6 +676,8 @@ function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: R
 
 function pauseWarehouseConflict(message: string) {
   conflictPaused = true;
+  reviewRevision = 0;
+  realtimePending = true;
   appState.sharedSyncState.lastError = message;
   appState.sharedSyncState.pending = true;
   appState.sharedSyncState.dirty = false;
@@ -818,6 +854,12 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
         appState.sharedSyncState.partialWarehouses && Array.isArray(appState.sharedSyncState.hydratedWarehouseIds)
           ? appState.sharedSyncState.hydratedWarehouseIds
           : null;
+      // A partial client must never send removals for unloaded warehouses.
+      if (hydratedSetConflict) {
+        remoteLatest = { ...remoteLatest, warehouses: Object.fromEntries(
+          Object.entries(remoteLatest.warehouses || {}).filter(([id]) => hydratedSetConflict.includes(id))
+        ) };
+      }
       const conflict = conflictBaseSnap && findWarehouseSyncConflict(conflictBaseSnap, localSnapConflict, remoteLatest);
       if (conflict) {
         pauseWarehouseConflict('Perubahan bersamaan di ' + conflict + '. Perubahan lokal masih tersimpan.');
@@ -831,19 +873,18 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
         });
         mergedSnap.warehouses = filteredMergedWarehouses;
       }
-      applySharedStateLocally({
-        revision: Number(remoteLatest.revision || 0),
-        partialWarehouses: isFullConflict ? false : Boolean(appState.sharedSyncState.partialWarehouses),
-        hydratedWarehouseIds: hydratedSetConflict || (mergedSnap.warehousesMeta || []).map(function (m: any) { return m.id; }),
-        auditLogsMeta: remoteLatest.auditLogsMeta,
-        warehousesMeta: mergedSnap.warehousesMeta,
-        warehouses: mergedSnap.warehouses
-      });
       var cleanRemoteSnap = cloneJsonSafe({
         warehousesMeta: remoteLatest.warehousesMeta,
         warehouses: remoteLatest.warehouses || {}
       });
-      appState.sharedSyncState.lastSyncedSnapshot = cleanRemoteSnap;
+      applySharedStateLocally({
+        revision: Number(remoteLatest.revision || 0),
+        partialWarehouses: Boolean(appState.sharedSyncState.partialWarehouses),
+        hydratedWarehouseIds: hydratedSetConflict || (mergedSnap.warehousesMeta || []).map(function (m: any) { return m.id; }),
+        auditLogsMeta: remoteLatest.auditLogsMeta,
+        warehousesMeta: mergedSnap.warehousesMeta,
+        warehouses: mergedSnap.warehouses
+      }, cleanRemoteSnap);
       if (err.storageMode) appState.sharedSyncState.storageMode = err.storageMode;
       triggerRenderOrDefer();
       try {
@@ -954,7 +995,11 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
         clearTimeout(appState.sharedSyncState.pushTimer);
         appState.sharedSyncState.pushTimer = null;
       }
-      if (isInitialOrManual === 'manual') conflictPaused = false;
+      if (isInitialOrManual === 'manual') {
+        if (state.inFlight) return;
+        conflictPaused = false;
+        reviewRevision = 0;
+      }
       await pushSharedWarehouseState();
       if (!appState.sharedSyncState.pending) {
         var manualLabel = appState.sharedSyncState.storageMode === 'firestore'
@@ -1250,7 +1295,12 @@ function scheduleNextPoll(delay?: number) {
     lastPollAt = Date.now();
     try {
       if (state.inFlight || state.pushTimer || state.retryTimer) return;
-      if (state.pending && (state.initialCloudLoaded || (state.revision > 0 && state.lastSyncedSnapshot?.warehouses))) {
+      if (conflictPaused) {
+        if (lastPollAt - lastAuthenticatedReadAttemptAt >= AUTHENTICATED_READ_INTERVAL_MS ||
+            await checkWarehouseRevision(reviewRevision || state.revision)) {
+          if (conflictPaused && syncLoopActive) await readDuringReview();
+        }
+      } else if (state.pending && (state.initialCloudLoaded || (state.revision > 0 && state.lastSyncedSnapshot?.warehouses))) {
         await pushSharedWarehouseState();
       } else if (state.storageMode !== 'firestore') {
         const needsAuthRead = lastPollAt - lastAuthenticatedReadAttemptAt >= AUTHENTICATED_READ_INTERVAL_MS;
@@ -1299,7 +1349,7 @@ export function startSharedSyncLoop() {
   onWarehouseLiveRevision(revision => {
     liveRevision = Math.max(liveRevision, revision);
     drainRealtimeUpdate();
-  });
+  }, updateSyncStatusUI);
   revisionPollDelayMs = REVISION_POLL_MIN_MS;
   lastPollAt = 0;
   lastAuthenticatedReadAttemptAt = 0;
@@ -1332,6 +1382,7 @@ export function stopSharedSyncLoop(resetState?: boolean) {
     appState.sharedSyncState.retryTimer = null;
   }
   if (resetState) {
+    reviewRevision = 0;
     conflictPaused = false;
     appState.sharedSyncState.revision = 0;
     appState.sharedSyncState.snapshot = null;

@@ -458,6 +458,7 @@ export async function initAppAuthGate(_hadValidLocalSession?: boolean) {
       if (appState.sharedSyncState.pendingRender && !isUserEditingFormInView()) {
         appState.sharedSyncState.pendingRender = false;
         renderApp();
+        updateSyncStatusUI();
       }
     }, 120);
   });

@@ -332,3 +332,41 @@ export function applyClientSnapshotDelta(
 
   return { warehousesMeta: nextMeta, warehouses: nextWarehouses };
 }
+
+// Keep the write cursor and original values of disputed records intact. The
+// caller advances only its read cursor while user review is pending.
+type SyncSnapshot = Parameters<typeof computeClientSnapshotDelta>[1];
+export function independentChanges(base: SyncSnapshot, local: SyncSnapshot, delta: WarehouseSnapshotDelta) {
+  const pending = computeClientSnapshotDelta(base, local);
+  if (!pending || pending.warehousesMeta || pending.removedWarehouses?.length ||
+      delta.warehousesMeta || delta.removedWarehouses?.length) return null;
+  const warehouses: Record<string, WarehousePatch> = {};
+  for (const [id, incoming] of Object.entries(delta.warehouses || {})) {
+    if (!base.warehouses?.[id] || !local.warehouses?.[id]) continue;
+    const edits = pending.warehouses?.[id];
+    // A count or approval depends on other records in the warehouse.
+    const linked = ['masuk', 'keluar'].some(name =>
+      edits?.collections?.[name]?.upserts?.some((row: any) =>
+        row?.sjApprovalDocument || /^Adjustment DCC |^CYCLE COUNT /.test(row?.ket || '')));
+    if (linked || edits?.collections?.inboundRegister) continue;
+    const collections: Record<string, CollectionPatch> = {};
+    for (const [name, patch] of Object.entries(incoming.collections || {})) {
+      const changed = edits?.collections?.[name];
+      const keys = new Set(changed?.removes || []);
+      for (const row of changed?.upserts || []) keys.add(clientDeltaRecordKey(name, row));
+      const upserts = (patch.upserts || []).filter(row => !keys.has(clientDeltaRecordKey(name, row)));
+      const removes = (patch.removes || []).filter(key => !keys.has(key));
+      if (upserts.length || removes.length) collections[name] = { upserts, removes };
+    }
+    const scalars = Object.fromEntries(Object.entries(incoming.scalars || {})
+      .filter(([key]) => !Object.hasOwn(edits?.scalars || {}, key)));
+    const metaMaps = Object.fromEntries(Object.entries(incoming.metaMaps || {})
+      .filter(([key]) => !Object.hasOwn(edits?.metaMaps || {}, key)));
+    warehouses[id] = {collections, scalars, metaMaps};
+  }
+  const safe = {warehouses};
+  const nextBase = applyClientSnapshotDelta(base.warehousesMeta || [], base.warehouses || {}, safe);
+  const nextLocal = applyClientSnapshotDelta(local.warehousesMeta || [], local.warehouses || {}, safe);
+  if (stableStringify(computeClientSnapshotDelta(nextBase, nextLocal)) !== stableStringify(pending)) return null;
+  return {safe, nextBase};
+}

@@ -1,10 +1,10 @@
 import { Client } from 'pg';
 import type { Response } from 'express';
 
-export function directDatabaseUrl() {
-  return process.env.DATABASE_URL_UNPOOLED || process.env.POSTGRES_URL_NON_POOLING;
-}
+import { directDatabaseUrl } from './_postgres.js';
+export { directDatabaseUrl };
 
+// Send observable heartbeats so a sleeping or disconnected device can recover.
 // Share a single direct LISTEN connection across concurrent requests on one worker.
 const subscribers = new Set<Response>();
 let listener: Client | undefined;
@@ -53,7 +53,7 @@ export async function streamRevisions(res: Response, current: () => Promise<numb
   });
   res.write('retry: 5000\n\n');
   subscribers.add(res);
-  const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 20000);
+  const heartbeat = setInterval(() => res.write('event: heartbeat\ndata: 1\n\n'), 20000);
   const expiry = setTimeout(() => {
     res.end('event: renew\ndata: 1\n\n');
   }, 250000);

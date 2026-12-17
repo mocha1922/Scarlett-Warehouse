@@ -32,6 +32,19 @@ function getPgEnvUrl(): string {
   return '';
 }
 
+// LISTEN needs a session connection. Only derive a direct host for Neon.
+export function directDatabaseUrl() {
+  const explicit = process.env.DATABASE_URL_UNPOOLED || process.env.POSTGRES_URL_NON_POOLING;
+  if (explicit) return explicit;
+  try {
+    const url = new URL(getPgEnvUrl());
+    if (!/^ep-[a-z0-9-]+\.[a-z0-9.-]+\.neon\.tech$/i.test(url.hostname)) return;
+    url.hostname = url.hostname.replace(/-pooler\./i, '.');
+    url.searchParams.delete('pgbouncer');
+    return url.toString();
+  } catch { return undefined; }
+}
+
 function resolveSslOption(
   sslModeRaw: string | null,
   host: string
@@ -480,7 +493,7 @@ export async function pgCasWarehouseStateWithDelta<
 
     if(beforeCommit) await beforeCommit(client);
     if (process.env.WAREHOUSE_LIVE !== 'off' &&
-        (process.env.DATABASE_URL_UNPOOLED || process.env.POSTGRES_URL_NON_POOLING)) {
+        directDatabaseUrl()) {
       await client.query("SELECT pg_notify('scarlett_revision', $1)", [String(nextState.revision)]);
     }
     await client.query('COMMIT');

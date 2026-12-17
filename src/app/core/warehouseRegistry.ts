@@ -6,7 +6,7 @@ import { getEffectiveRole, waitForCloudBridge } from '../ui/rbac.ts';
 import { defaultCutoffISO, normBarcode, normLoc, normSku } from '../utils/format.ts';
 import { getCurrentActorName, parseWibDateTimeToMs, reconcileMutationsAndAuditLogs, trimAuditLogs } from './auditTimestamp.ts';
 import { migrateLegacySuratJalanList } from './suratJalan.ts';
-import { applyClientSnapshotDelta, computeClientSnapshotDelta, stableStringify } from './warehouseDelta.ts';
+import { applyClientSnapshotDelta, clientDeltaRecordKey, computeClientSnapshotDelta, stableStringify } from './warehouseDelta.ts';
 
 export function loadRegistry() {
   var reg = safeGet(REG_KEY, null);
@@ -471,6 +471,57 @@ export function mergeSnapshots3Way(baseSnap, localSnap, remoteSnap) {
   return { warehousesMeta: mergedMeta, warehouses: mergedWarehouses };
 }
 
+// Preserve both versions until the operator can compare conflicting edits.
+export function findWarehouseSyncConflict(base, local, remote): string | null {
+  const localChanges = computeClientSnapshotDelta(base, local).warehouses || {};
+  const remoteChanges = computeClientSnapshotDelta(base, remote).warehouses || {};
+  for (const [warehouse, localPatch] of Object.entries(localChanges)) {
+    if (!remote.warehouses?.[warehouse]) continue;
+    const remotePatch = remoteChanges[warehouse];
+    if (!remotePatch) continue;
+    const localCollections = localPatch.collections || {};
+    const remoteCollections = remotePatch.collections || {};
+    for (const [collection, patch] of Object.entries(localCollections)) {
+      if (collection === 'auditLogs' || !remoteCollections[collection]) continue;
+      const other = remoteCollections[collection];
+      const remoteRecords = new Map((other.upserts || []).map(record => [clientDeltaRecordKey(collection, record), record]));
+      const remoteRemovals = new Set(other.removes || []);
+      for (const record of patch.upserts || []) {
+        const key = clientDeltaRecordKey(collection, record);
+        if (remoteRemovals.has(key) || (remoteRecords.has(key) &&
+            stableStringify(record) !== stableStringify(remoteRecords.get(key)))) return warehouse + ' / ' + collection;
+      }
+      if ((patch.removes || []).some(key => remoteRecords.has(key))) return warehouse + ' / ' + collection;
+    }
+    for (const [map, patch] of Object.entries(localPatch.metaMaps || {})) {
+      const other = remotePatch.metaMaps?.[map] || {};
+      if (Object.entries(patch).some(([key,value]) =>
+          Object.hasOwn(other,key) && stableStringify(value) !== stableStringify(other[key]))) return warehouse + ' / ' + map;
+    }
+    for (const [key,value] of Object.entries(localPatch.scalars || {})) {
+      const other = remotePatch.scalars || {};
+      if (Object.hasOwn(other,key) && stableStringify(value) !== stableStringify(other[key])) return warehouse + ' / ' + key;
+    }
+    const stockCollections = ['masuk','keluar','pindah','opening','allstock'];
+    const sameSku = (records, sku) => records.some(row => normSku(row?.sku || row?.barcode) === sku);
+    for (const collection of ['masuk','keluar']) {
+      for (const row of (localCollections[collection]?.upserts || []) as any[]) {
+        if (!/^Adjustment DCC |^CYCLE COUNT /.test(String(row.ket || ''))) continue;
+        const sku = normSku(row.sku || row.barcode);
+        if (stockCollections.some(name => {
+          const patch = remoteCollections[name];
+          if (!patch) return false;
+          const key = clientDeltaRecordKey(collection,row);
+          const changed = (patch.upserts || []).filter(record =>
+            name !== collection || clientDeltaRecordKey(name,record) !== key);
+          return Boolean(patch.removes?.length) || sameSku(changed,sku);
+        })) return warehouse + ' / ' + sku;
+      }
+    }
+  }
+  return null;
+}
+
 export function scheduleSharedSyncRetry() {
   if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending) return;
   if (appState.sharedSyncState.retryTimer) clearTimeout(appState.sharedSyncState.retryTimer);
@@ -485,6 +536,7 @@ export function scheduleSharedSyncRetry() {
 }
 
 let realtimePending = false;
+let pausedConflict = false;
 function drainRealtimeUpdate() {
   const state = appState.sharedSyncState;
   if (!realtimePending || document.hidden || !appState.appAuthStatusCache.authenticated ||
@@ -532,6 +584,7 @@ function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: R
 }
 
 export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
+  if (pausedConflict) return;
   var cloud = await waitForCloudBridge(2000);
   if (!appState.appAuthStatusCache.authenticated || !cloud || !cloud.warehouse) return;
   if (!appState.sharedSyncState.initialCloudLoaded && !forceInitialPush) {
@@ -697,6 +750,17 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
         appState.sharedSyncState.partialWarehouses && Array.isArray(appState.sharedSyncState.hydratedWarehouseIds)
           ? appState.sharedSyncState.hydratedWarehouseIds
           : null;
+      const conflict = conflictBaseSnap && findWarehouseSyncConflict(conflictBaseSnap, localSnapConflict, remoteLatest);
+      if (conflict) {
+        pausedConflict = true;
+        const message = 'Perubahan bersamaan di ' + conflict + '. Data lokal tersimpan. Cocokkan stok sebelum mengirim ulang.';
+        if (appState.sharedSyncState.lastError !== message) showToast(message, 'warn');
+        appState.sharedSyncState.lastError = message;
+        appState.sharedSyncState.pending = true;
+        appState.sharedSyncState.dirty = false;
+        saveSyncPersistence(false);
+        return;
+      }
       var mergedSnap = mergeSnapshots3Way(conflictBaseSnap, localSnapConflict, remoteLatest);
       if (hydratedSetConflict) {
         var filteredMergedWarehouses: Record<string, any> = {};
@@ -823,6 +887,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     (Number(state.revision) > 0 && Boolean(state.lastSyncedSnapshot?.warehouses));
   if (state.pending && canResumePending) {
     if (isInitialOrManual === 'manual' || isInitialOrManual === true) {
+      if (isInitialOrManual === 'manual') pausedConflict = false;
       if (appState.sharedSyncState.pushTimer) {
         clearTimeout(appState.sharedSyncState.pushTimer);
         appState.sharedSyncState.pushTimer = null;
@@ -1132,6 +1197,7 @@ export function stopSharedSyncLoop(resetState?: boolean) {
     appState.sharedSyncState.retryTimer = null;
   }
   if (resetState) {
+    pausedConflict = false;
     appState.sharedSyncState.revision = 0;
     appState.sharedSyncState.snapshot = null;
     appState.sharedSyncState.lastSyncedSnapshot = null;

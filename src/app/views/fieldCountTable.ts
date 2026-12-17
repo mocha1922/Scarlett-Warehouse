@@ -230,7 +230,8 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
         const tx = stampCreateMetadata({
           id:uid(), tgl:target.tgl, tx_at:day+'/'+month+'/'+year+' '+item.countedAt.slice(-8),
           lok:line.lok, sku:line.sku, barcode:line.barcode, nama:line.nama, qty:Math.abs(change),
-          by:actor, n:1, ket:label, exp
+          by:actor, n:1, ket:label, exp,
+          dccExpectedStock:balance, dccThroughDate:target.tgl === todayISO() ? '' : target.tgl
         },{actor});
         (fresh[collection] ||= []).push(tx);
         recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'ADJUSTMENT_DCC',entityId:tx.id,

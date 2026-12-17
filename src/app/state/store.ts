@@ -117,6 +117,23 @@ let warehouseStorage: IDBDatabase | null = null;
 let storageWrites = new Map<string, string | null>();
 let storageWriteScheduled = false;
 let storageWarningShown = false;
+let storageTransactions = 0;
+const failedStorageKeys = new Set<string>();
+
+function protectStorageWrite(event: BeforeUnloadEvent): void {
+  if (storageWriteScheduled || storageTransactions > 0 || failedStorageKeys.size > 0) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+}
+
+function refreshStorageCloseGuard(): void {
+  if (storageWriteScheduled || storageTransactions > 0 || failedStorageKeys.size > 0) {
+    window.addEventListener('beforeunload', protectStorageWrite);
+  } else {
+    window.removeEventListener('beforeunload', protectStorageWrite);
+  }
+}
 
 function isWarehouseStorageKey(key: string): boolean {
   if (key === SYNC_BASE_KEY || key === SYNC_META_KEY || warehouseFields.has(key)) return true;
@@ -137,6 +154,7 @@ function queueWarehouseWrite(key: string, value: string | null): void {
   storageWrites.set(key, value);
   if (storageWriteScheduled) return;
   storageWriteScheduled = true;
+  refreshStorageCloseGuard();
   queueMicrotask(() => {
     storageWriteScheduled = false;
     const writes = storageWrites;
@@ -154,16 +172,28 @@ function queueWarehouseWrite(key: string, value: string | null): void {
           else localStorage.setItem(name, raw);
           recovered.add(name);
           localStorage.setItem(WAREHOUSE_RECOVERY_KEY, JSON.stringify([...recovered]));
+          failedStorageKeys.delete(name);
         } catch {
+          failedStorageKeys.add(name);
           reportStorageError();
         }
       }
+      refreshStorageCloseGuard();
       reportStorageError();
     }
     try {
       const tx = warehouseStorage!.transaction('cache', 'readwrite');
-      tx.onabort = fallBackToLocalStorage;
+      storageTransactions++;
+      tx.onabort = () => {
+        storageTransactions--;
+        fallBackToLocalStorage();
+      };
       tx.oncomplete = () => {
+        storageTransactions--;
+        writes.forEach((raw, name) => {
+          if ((warehouseCache.get(name) ?? null) === raw) failedStorageKeys.delete(name);
+        });
+        refreshStorageCloseGuard();
         try {
           const recovered = JSON.parse(localStorage.getItem(WAREHOUSE_RECOVERY_KEY) || '[]');
           if (!Array.isArray(recovered) || !recovered.length) return;

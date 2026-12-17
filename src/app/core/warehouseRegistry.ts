@@ -1091,7 +1091,7 @@ function scheduleNextPoll() {
           revisionPollDelayMs = 10000;
           await pullSharedWarehouseState(hasRevisionChannel() ? 'revision' : false);
         } else {
-          revisionPollDelayMs = Math.min(30000, revisionPollDelayMs + 5000);
+          revisionPollDelayMs = Math.min(45000, revisionPollDelayMs + 5000);
         }
       }
     } finally {

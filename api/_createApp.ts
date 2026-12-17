@@ -19,6 +19,7 @@ import {
   hasPostgresConfig,
   pgCasWarehouseStateWithDelta,
   pgGetJson,
+  pgGetWarehouseDeltaRange,
   pgGetWarehouseMeta,
   pgSetJson,
   pgSetNxJson,
@@ -898,9 +899,11 @@ function sanitizeDeltaLogEntries(raw: unknown): DeltaLogEntry[] {
   return out.slice(-MAX_DELTA_LOG_ENTRIES);
 }
 
-async function readWarehouseDeltas(): Promise<DeltaLogEntry[]> {
+async function readWarehouseDeltas(since?: number, through?: number): Promise<DeltaLogEntry[]> {
   if (hasPostgresConfig()) {
-    const pgRes = await pgGetJson<unknown>('sgp:warehouse:deltas');
+    const pgRes = since !== undefined && through !== undefined
+      ? await pgGetWarehouseDeltaRange('sgp:warehouse:deltas', since, through)
+      : await pgGetJson<unknown>('sgp:warehouse:deltas');
     if (!pgRes.hit) {
       throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah saat membaca delta.');
     }
@@ -2930,6 +2933,44 @@ export function createApp(options?: CreateAppOptions) {
         }
       }
 
+      async function sendDelta(meta: Pick<SharedWarehouseState, 'revision' | 'updatedAt' | 'updatedBy'>) {
+        if (!Number.isSafeInteger(sinceRaw) || sinceRaw <= 0 || sinceRaw >= meta.revision ||
+            meta.revision - sinceRaw > MAX_DELTA_LOG_ENTRIES) return false;
+        const deltas = await readWarehouseDeltas(sinceRaw, meta.revision);
+        const sequence = collectContiguousDeltas(deltas, sinceRaw, meta.revision);
+        if (sequence && sequence.length > 0) {
+          let mergedDelta = mergeSnapshotDeltas(sequence);
+          if (effectiveRole === 'stockkeeper' && mergedDelta.warehouses) {
+            const cleanedWhs: Record<string, typeof mergedDelta.warehouses[string]> = {};
+            for (const [wid, wp] of Object.entries(mergedDelta.warehouses)) {
+              if (wp.collections && 'auditLogs' in wp.collections) {
+                const { auditLogs: _omitted, ...restCols } = wp.collections;
+                const nextWp = { ...wp, collections: restCols };
+                if (Object.keys(restCols).length === 0) delete nextWp.collections;
+                cleanedWhs[wid] = nextWp;
+              } else {
+                cleanedWhs[wid] = wp;
+              }
+            }
+            mergedDelta = { ...mergedDelta, warehouses: cleanedWhs };
+          }
+          res.json({
+            changed: true,
+            mode: 'delta',
+            revision: meta.revision,
+            updatedAt: meta.updatedAt,
+            updatedBy: meta.updatedBy,
+            serverTimeMs: nowMs,
+            delta: mergedDelta,
+            storageMode,
+          });
+          return true;
+        }
+        return false;
+      }
+
+      if (fastMeta && await sendDelta(fastMeta)) return;
+
       const state = await readSharedWarehouseState(Boolean(fastMeta));
       const etag = `W/"wh-rev-${state.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}-w${requestedWarehouseId || 'all'}-${roleScope}"`;
       res.setHeader('ETag', etag);
@@ -2951,39 +2992,7 @@ export function createApp(options?: CreateAppOptions) {
         return;
       }
 
-      if (Number.isFinite(sinceRaw) && sinceRaw > 0 && sinceRaw < state.revision) {
-        const deltas = await readWarehouseDeltas();
-        const sequence = collectContiguousDeltas(deltas, Math.floor(sinceRaw), state.revision);
-        if (sequence && sequence.length > 0) {
-          let mergedDelta = mergeSnapshotDeltas(sequence);
-          if (effectiveRole === 'stockkeeper' && mergedDelta.warehouses) {
-            const cleanedWhs: Record<string, typeof mergedDelta.warehouses[string]> = {};
-            for (const [wid, wp] of Object.entries(mergedDelta.warehouses)) {
-              if (wp.collections && 'auditLogs' in wp.collections) {
-                const { auditLogs: _omitted, ...restCols } = wp.collections;
-                const nextWp = { ...wp, collections: restCols };
-                if (Object.keys(restCols).length === 0) delete nextWp.collections;
-                cleanedWhs[wid] = nextWp;
-              } else {
-                cleanedWhs[wid] = wp;
-              }
-            }
-            mergedDelta = { ...mergedDelta, warehouses: cleanedWhs };
-          }
-          res.json({
-            changed: true,
-            mode: 'delta',
-            revision: state.revision,
-            updatedAt: state.updatedAt,
-            updatedBy: state.updatedBy,
-            serverTimeMs: nowMs,
-            delta: mergedDelta,
-            auditLogsMeta: buildAuditLogsMetaMap(state.warehouses),
-            storageMode,
-          });
-          return;
-        }
-      }
+      if (!fastMeta && await sendDelta(state)) return;
 
       if (compact) {
         const keepAudit = effectiveRole === 'stockkeeper' ? 0 : 80;
@@ -3653,24 +3662,6 @@ export function createApp(options?: CreateAppOptions) {
       }
 
       if (hasPostgresConfig()) {
-        const preState = await readSharedWarehouseState();
-        if (bodyData.mode === 'delta') {
-          const preAuth = authorizeWarehouseDelta(
-            effectiveRole,
-            preState,
-            bodyData.delta as WarehouseSnapshotDelta,
-            forceOverwrite
-          );
-          if ('error' in preAuth) {
-            res.status(preAuth.status).json({ error: preAuth.error });
-            return;
-          }
-        }
-        if (!forceOverwrite && preState.revision > 0 && baseRevision < preState.revision) {
-          const conflictBody = await buildConflictResponsePayload(preState, baseRevision, effectiveRole, storageMode);
-          res.status(409).json(conflictBody);
-          return;
-        }
         let prepError: { status: number; error: string } | null = null;
         const casOutcome = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
           'sgp:warehouse:state',
@@ -3714,7 +3705,7 @@ export function createApp(options?: CreateAppOptions) {
         }
 
         if (casOutcome.noop || !casOutcome.nextState) {
-          const unchanged = sanitizeWarehouseState(casOutcome.latestState || preState);
+          const unchanged = sanitizeWarehouseState(casOutcome.latestState);
           res.json({
             ok: true,
             noop: true,

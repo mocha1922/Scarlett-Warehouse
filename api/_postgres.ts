@@ -218,6 +218,34 @@ export async function pgGetJson<T>(key: string): Promise<{ hit: boolean; value: 
   }
 }
 
+export async function pgGetWarehouseDeltaRange(
+  key: string,
+  since: number,
+  through: number
+): Promise<{ hit: boolean; value: unknown[] | null }> {
+  const pool = getPool();
+  if (!pool) return { hit: false, value: null };
+  try {
+    await ensureStoreTable(pool);
+    const result = await pool.query<{ entry: unknown }>(
+      `SELECT delta.entry
+       FROM sgp_store AS store
+       CROSS JOIN LATERAL jsonb_array_elements(
+         CASE WHEN jsonb_typeof(store.value) = 'array' THEN store.value ELSE '[]'::jsonb END
+       ) AS delta(entry)
+       WHERE store.key = $1
+         AND jsonb_typeof(delta.entry->'revision') = 'number'
+         AND delta.entry->'revision' > to_jsonb($2::bigint)
+         AND delta.entry->'revision' <= to_jsonb($3::bigint)`,
+      [key, since, through]
+    );
+    return { hit: true, value: result.rows.map(row => row.entry) };
+  } catch (err) {
+    console.error('PostgreSQL delta read error:', redactPgErrorMessage(err));
+    return { hit: false, value: null };
+  }
+}
+
 export async function pgGetWarehouseMeta(key: string): Promise<{
   hit: boolean;
   exists: boolean;

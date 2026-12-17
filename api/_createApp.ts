@@ -27,6 +27,9 @@ import {
 import {
   getOrComputeWarehouseStockIndex,
   invalidateServerStockIndexCache,
+  normBarcode,
+  normLoc,
+  normSku,
   queryAllStockSkuPage,
   queryAllWarehousesMatrixPage,
   queryStockActivePage,
@@ -3496,6 +3499,90 @@ export function createApp(options?: CreateAppOptions) {
     };
   }
 
+  function checkDccBalances(
+    previous: SharedWarehouseState['warehouses'],
+    next: SharedWarehouseState['warehouses'],
+    delta: WarehouseSnapshotDelta
+  ): string | null {
+    for (const [warehouse, patch] of Object.entries(delta.warehouses || {})) {
+      const before = previous[warehouse] || {};
+      const after = next[warehouse] || {};
+      const adjustments: Array<{ row: Record<string, unknown>; step: number }> = [];
+      for (const collection of ['masuk', 'keluar']) {
+        const upserts = patch.collections?.[collection]?.upserts || [];
+        const candidates = upserts.filter(isPlainObject).filter(row => row.dccExpectedStock !== undefined);
+        if (!candidates.length) continue;
+        const oldRows = before[collection];
+        const oldIds = new Set((Array.isArray(oldRows) ? oldRows : []).filter(isPlainObject).map(row => row.id));
+        for (const row of candidates) {
+          if (oldIds.has(row.id) || row.deleted_at || !String(row.ket || '').startsWith('Adjustment DCC ')) continue;
+          if (typeof row.dccExpectedStock !== 'number' || !Number.isSafeInteger(row.dccExpectedStock) ||
+              typeof row.qty !== 'number' || !Number.isSafeInteger(row.qty) || row.qty <= 0 ||
+              typeof row.dccThroughDate !== 'string' || (row.dccThroughDate !== '' && row.dccThroughDate !== row.tgl)) {
+            return 'Data saldo pembanding Cycle Count tidak valid.';
+          }
+          adjustments.push({ row, step: (collection === 'masuk' ? 1 : -1) * Number(row.qty) });
+        }
+      }
+      if (!adjustments.length) continue;
+      const excluded = new Set(adjustments.map(({row}) => row.id));
+      const groups = new Map<string, typeof adjustments>();
+      const rowKey = (row: Record<string, unknown>, loc: unknown = row.lok) =>
+        JSON.stringify([normLoc(loc), normSku(row.sku || row.barcode), normBarcode(row.barcode)]);
+      for (const adjustment of adjustments) {
+        const key = JSON.stringify([rowKey(adjustment.row), adjustment.row.dccThroughDate]);
+        const group = groups.get(key) || [];
+        group.push(adjustment);
+        groups.set(key, group);
+      }
+      const balancesByDate = new Map<string, Map<string, number>>();
+      for (const {row} of adjustments) {
+        const date = String(row.dccThroughDate);
+        if (!balancesByDate.has(date)) balancesByDate.set(date, new Map());
+        balancesByDate.get(date)!.set(rowKey(row), 0);
+      }
+      const isAll = after.mode === 'all';
+      const cutoff = String(after.cutoff || '');
+      for (const [through, balances] of balancesByDate) {
+        function add(key: string, qty: number) {
+          if (balances.has(key)) balances.set(key, balances.get(key)! + qty);
+        }
+        for (const collection of [isAll ? 'allstock' : 'opening', 'masuk', 'keluar', 'pindah']) {
+          const rows = after[collection];
+          if (!Array.isArray(rows)) continue;
+          for (const row of rows) {
+            if (!isPlainObject(row) || row.deleted_at || excluded.has(row.id)) continue;
+            if (collection === 'pindah' || collection === 'masuk' || collection === 'keluar') {
+              const date = String(row.tgl || '');
+              if (!date || (cutoff && date < cutoff) || (through && date > through) || (isAll && row.n !== 1)) continue;
+            }
+            const qty = Number(row.qty || 0);
+            if (collection === 'pindah') {
+              add(rowKey(row,row.dari),-Math.abs(qty));
+              add(rowKey(row,row.ke),Math.abs(qty));
+            } else {
+              add(rowKey(row),collection === 'keluar' ? -Math.abs(qty) : qty);
+            }
+          }
+        }
+      }
+      for (const group of groups.values()) {
+        const sample = group[0].row;
+        let balance = balancesByDate.get(String(sample.dccThroughDate))!.get(rowKey(sample))!;
+        const remaining = group.slice();
+        while (remaining.length) {
+          const index = remaining.findIndex(({row}) => row.dccExpectedStock === balance);
+          if (index < 0) {
+            return 'Saldo Cycle Count berubah di ' + String(sample.lok) + ' untuk SKU ' + String(sample.sku) +
+              '. Periksa ulang hitungan. Data lokal masih tersimpan.';
+          }
+          balance += remaining.splice(index,1)[0].step;
+        }
+      }
+    }
+    return null;
+  }
+
   function prepareNextStateAndDelta(
     currentState: SharedWarehouseState,
     bodyData: z.infer<typeof saveWarehouseStateBodySchema>,
@@ -3529,6 +3616,8 @@ export function createApp(options?: CreateAppOptions) {
       if (!applied.warehousesMeta.length) {
         return { ok: false, status: 400, error: 'Daftar gudang tidak boleh kosong pada sinkronisasi delta.' };
       }
+      const dccError = checkDccBalances(currentState.warehouses || {}, applied.warehouses, incomingDelta);
+      if (dccError) return { ok: false, status: 422, error: dccError };
       const stampedWarehouses = stampServerWarehouseState(
         currentState.warehouses || {},
         applied.warehouses,
@@ -3580,6 +3669,8 @@ export function createApp(options?: CreateAppOptions) {
     if (!fullDiff) {
       return { ok: true, noop: true };
     }
+    const dccError = checkDccBalances(currentState.warehouses || {}, bodyData.warehouses, fullDiff);
+    if (dccError) return { ok: false, status: 422, error: dccError };
 
     const stampedWarehouses = stampServerWarehouseState(
       currentState.warehouses || {},

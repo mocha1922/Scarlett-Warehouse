@@ -669,8 +669,9 @@ export function renderKeluar(root, d, an) {
       keluarToolbarControls +
       '<button type="button" class="btn btn-sm" id="copy-keluar-btn">Salin ke Sheets</button>' +
       '</div>' +
+      '<div class="toolbar"><button type="button" class="btn btn-primary" id="kadmin-bulk-done" disabled>Bulk Done Transfer (0)</button></div>' +
       '<div class="table-wrap"><table><thead><tr>' +
-      '<th style="width:44px;text-align:center">Done</th>' +
+      '<th style="width:44px;text-align:center"><input type="checkbox" id="kadmin-select-all" aria-label="Pilih semua transaksi menunggu yang tampil"></th>' +
       '<th>Waktu &amp; Dibuat Oleh</th>' +
       '<th>Produk &amp; Expire</th>' +
       '<th>Lokasi Asal</th>' +
@@ -701,7 +702,7 @@ export function renderKeluar(root, d, an) {
           ? '<div class="muted mono" style="font-size:11px">Durasi: ' + esc(durOut) + '</div>'
           : '<div class="muted mono" style="font-size:11px" data-live-duration-start="' + esc(txStartOut) + '" data-live-duration-prefix="Durasi: ">Durasi: ' + esc(durOut) + '</div>';
         html += '<tr>' +
-          '<td style="text-align:center"><input type="checkbox" class="masuk-chk" data-kadmin-chk="' + esc(r.id) + '"' + (isDone ? ' checked' : '') + ' aria-label="Tandai done keluar di Ancantho" /></td>' +
+          '<td style="text-align:center"><input type="checkbox" class="masuk-chk" data-kadmin-chk="' + esc(r.id) + '"' + (isDone ? ' disabled' : '') + ' aria-label="Pilih Barang Keluar untuk Bulk Done Transfer" /></td>' +
           '<td><div><strong>' + esc(getRecordCreator(r)) + '</strong></div><div class="muted mono ts-cell">' + esc(txStartOut) + '</div><div class="muted mono" style="font-size:11px">Ubah: ' + esc(getRecordUpdatedTimestamp(r)) + '</div>' + durOutTag + '</td>' +
           '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div>' + (r.exp ? '<div class="num" style="font-size:11.5px;margin-top:2px">Exp: ' + esc(r.exp) + expBadge + '</div>' : '') + '<div style="margin-top:3px"><span class="badge badge-' + st.cls + '">' + esc(st.text) + '</span></div></td>' +
           '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
@@ -743,11 +744,40 @@ export function renderKeluar(root, d, an) {
       });
     });
 
-    root.querySelectorAll('[data-kadmin-chk]').forEach(function (chk) {
-      chk.addEventListener('change', function () {
-        saveKeluarAdminRow(chk.getAttribute('data-kadmin-chk'), chk.checked, false);
-      });
-    });
+    const bulkWarehouse = appState.W.cur;
+    const selectAll = root.querySelector('#kadmin-select-all') as HTMLInputElement;
+    const bulkDone = root.querySelector('#kadmin-bulk-done') as HTMLButtonElement;
+    const selectable = Array.from<HTMLInputElement>(root.querySelectorAll('[data-kadmin-chk]:not(:disabled)'));
+    const selectedRows = () => selectable.filter(check => check.checked);
+    function updateBulkDone() {
+      const count = selectedRows().length;
+      selectAll.disabled = selectable.length === 0;
+      selectAll.checked = count > 0 && count === selectable.length;
+      selectAll.indeterminate = count > 0 && count < selectable.length;
+      bulkDone.disabled = count === 0;
+      bulkDone.textContent = 'Bulk Done Transfer (' + count + ')';
+    }
+    selectAll.onchange = () => {
+      selectable.forEach(check => { check.checked = selectAll.checked; });
+      updateBulkDone();
+    };
+    selectable.forEach(check => { check.onchange = updateBulkDone; });
+    bulkDone.onclick = () => {
+      if (getEffectiveRole() === 'stockkeeper' || appState.W.cur !== bulkWarehouse) return;
+      const selected = selectedRows();
+      if (!selected.length || !window.confirm('Tandai ' + selected.length + ' transaksi Barang Keluar sebagai Done Transfer?')) return;
+      const dataNow = curData();
+      let changed = 0;
+      for (const check of selected) {
+        if (saveKeluarAdminRow(check.dataset.kadminChk, true, false, dataNow)) changed++;
+      }
+      if (!changed) return;
+      writeWarehouseData(bulkWarehouse, dataNow);
+      playBeep(true);
+      showToast(changed + ' transaksi ditandai Done Transfer.', 'ok');
+      renderApp();
+    };
+    updateBulkDone();
 
     root.querySelectorAll('[data-kadmin-submit]').forEach(function (b) {
       b.addEventListener('click', function () {
@@ -762,7 +792,7 @@ export function renderKeluar(root, d, an) {
     });
   }
 
-  function saveKeluarAdminRow(id, nextDone, onlyUpdateFields) {
+  function saveKeluarAdminRow(id, nextDone, onlyUpdateFields, batchData?: ReturnType<typeof curData>) {
     if (getEffectiveRole() === 'stockkeeper') return;
 
     var safeId = CSS.escape(String(id || ''));
@@ -781,7 +811,7 @@ export function renderKeluar(root, d, an) {
       return;
     }
 
-    var dNow = curData();
+    var dNow = batchData || curData();
     var target = (dNow.keluar || []).find(function (x) { return x.id === id && !isRecordDeleted(x); });
     if (!target || (nextDone && isMasukAncanthoDone(target))) return;
 
@@ -792,7 +822,7 @@ export function renderKeluar(root, d, an) {
     } else {
       target.ancanthoDone = nextDone;
       if (nextDone) {
-        appState.keluarAdminName = adminWho;
+        if (!batchData) appState.keluarAdminName = adminWho;
         target.ancanthoBy = adminWho;
         target.ancanthoAt = formatWibDateTime();
       } else {
@@ -813,6 +843,7 @@ export function renderKeluar(root, d, an) {
       after: target
     });
 
+    if (batchData) return true;
     writeWarehouseData(appState.W.cur, dNow);
     if (!onlyUpdateFields) {
       playBeep(true);

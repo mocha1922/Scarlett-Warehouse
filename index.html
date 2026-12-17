@@ -57,10 +57,8 @@
         <button type="button" id="role-switch-btn" class="role-btn" title="Pilih atau ganti role (Stockkeeper / Admin / Super Admin)">
           <span id="role-switch-label">Stockkeeper</span>
         </button>
-        <button type="button" id="cloud-sync-btn" class="icon-btn" style="display:none" title="Sinkronkan data terbaru lintas perangkat & pengguna" aria-label="Sinkronkan data">
-          <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-          <span class="hdr-btn-label">Sinkron</span>
-        </button>
+        <span id="cloud-sync-status" role="status" style="display:none">Menghubungkan…</span>
+        <button type="button" id="cloud-sync-retry" class="icon-btn" style="display:none">Coba Lagi</button>
         <button type="button" id="theme-toggle" class="icon-btn" title="Ganti tema terang atau gelap" aria-label="Ganti tema">
           <span id="theme-icon" aria-hidden="true"></span>
           <span id="theme-label" class="hdr-btn-label">Tema</span>

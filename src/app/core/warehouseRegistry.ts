@@ -135,16 +135,25 @@ export function loadSyncMeta() {
 }
 
 
-export function updateSyncButtonUI() {
-  var btn = document.getElementById('cloud-sync-btn');
-  if (!btn) return;
-  var span = btn.querySelector('span');
-  if (span) {
-    span.textContent = appState.sharedSyncState.pending ? 'Menunggu' : 'Sinkron';
-  }
-  btn.title = appState.sharedSyncState.pending
-    ? (appState.sharedSyncState.lastError || 'Perubahan lokal menunggu sinkronisasi. Klik untuk coba lagi.')
-    : 'Sinkronkan data terbaru lintas perangkat & pengguna';
+export function updateSyncStatusUI() {
+  const status = document.getElementById('cloud-sync-status');
+  const retry = document.getElementById('cloud-sync-retry');
+  if (!status || !retry) return;
+
+  const state = appState.sharedSyncState;
+  const authenticated = appState.appAuthStatusCache.authenticated;
+  const offline = navigator.onLine === false;
+  let label = 'Sinkron otomatis';
+  if (offline) label = 'Offline';
+  else if (conflictPaused) label = 'Perlu ditinjau';
+  else if (state.pending) label = 'Menunggu sinkron';
+  else if (state.lastError) label = 'Koneksi terganggu';
+  else if (!state.initialCloudLoaded) label = 'Menghubungkan…';
+
+  if (status.textContent !== label) status.textContent = label;
+  status.title = state.lastError || label;
+  status.style.display = authenticated ? '' : 'none';
+  retry.style.display = authenticated && !offline && state.pending && state.lastError ? '' : 'none';
 }
 
 export function saveSyncPersistence(saveBase?: boolean) {
@@ -156,7 +165,7 @@ export function saveSyncPersistence(saveBase?: boolean) {
   if (saveBase && appState.sharedSyncState.snapshot) {
     safeSet(SYNC_BASE_KEY, appState.sharedSyncState.snapshot);
   }
-  updateSyncButtonUI();
+  updateSyncStatusUI();
 }
 
 export function cloneJsonSafe(val) {
@@ -893,6 +902,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
     }
   } finally {
     appState.sharedSyncState.inFlight = false;
+    updateSyncStatusUI();
     drainRealtimeUpdate();
     if (appState.sharedSyncState.dirty && appState.appAuthStatusCache.authenticated && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       if (!appState.sharedSyncState.retryTimer) {
@@ -982,6 +992,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     }
     appState.sharedSyncState.initialCloudLoaded = true;
     if (!res) return;
+    state.lastError = '';
     if (isInitialBootPull) {
       refreshRealtimeSubscription();
       scheduleNextPoll();
@@ -1106,6 +1117,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     }
   } finally {
     appState.sharedSyncState.inFlight = false;
+    updateSyncStatusUI();
     drainRealtimeUpdate();
     if (appState.sharedSyncState.dirty && !appState.sharedSyncState.retryTimer) {
       scheduleSharedSyncPush();
@@ -1237,6 +1249,7 @@ function scheduleNextPoll(delay?: number) {
 
 export function refreshSharedSyncSchedule(event: 'visibility' | 'online' | 'offline') {
   if (!syncLoopActive || !appState.appAuthStatusCache.authenticated) return;
+  if (event !== 'visibility') updateSyncStatusUI();
   if (event === 'offline') {
     clearSyncPoll();
     const state = appState.sharedSyncState;
@@ -1263,7 +1276,7 @@ export function startSharedSyncLoop() {
   lastPollAt = 0;
   lastAuthenticatedReadAttemptAt = 0;
   adaptivePollDelayMs = POLL_BASE_MS;
-  updateSyncButtonUI();
+  updateSyncStatusUI();
   scheduleNextPoll();
   if (appState.sharedSyncState.pending && appState.sharedSyncState.initialCloudLoaded) {
     void pushSharedWarehouseState();
@@ -1304,7 +1317,7 @@ export function stopSharedSyncLoop(resetState?: boolean) {
     appState.sharedSyncState.auditLogsMeta = undefined;
     safeDel(SYNC_META_KEY);
     safeDel(SYNC_BASE_KEY);
-    updateSyncButtonUI();
+    updateSyncStatusUI();
   }
 }
 

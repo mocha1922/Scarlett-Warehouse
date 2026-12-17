@@ -479,6 +479,10 @@ export async function pgCasWarehouseStateWithDelta<
     }
 
     if(beforeCommit) await beforeCommit(client);
+    if (process.env.WAREHOUSE_LIVE !== 'off' &&
+        (process.env.DATABASE_URL_UNPOOLED || process.env.POSTGRES_URL_NON_POOLING)) {
+      await client.query("SELECT pg_notify('scarlett_revision', $1)", [String(nextState.revision)]);
+    }
     await client.query('COMMIT');
     inTx = false;
     return { ok: true, conflict: false, latestState: nextState, nextState };

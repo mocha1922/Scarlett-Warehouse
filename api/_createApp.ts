@@ -1,3 +1,4 @@
+import { directDatabaseUrl, streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
 import { createWarehouseLiveToken, publishWarehouseRevision } from './_warehouseLive.js';
 import { mountCombinedCycleCount } from './_combinedCycleCount.js';
@@ -2870,6 +2871,16 @@ export function createApp(options?: CreateAppOptions) {
   function revisionChannel(secret: Buffer, day: number) {
     return crypto.createHmac('sha256', secret).update('warehouse-revision/' + day).digest('hex');
   }
+  app.get('/api/warehouse/live/:channel', asyncHandler(async (req, res) => {
+    const secret = await getSessionSecretAsync();
+    const day = Math.floor(Date.now() / 86400000);
+    if (![day, day - 1].some(d => req.params.channel === revisionChannel(secret, d))) {
+      res.sendStatus(404);
+      return;
+    }
+    await streamRevisions(res, async () => (await readSharedWarehouseMeta())?.revision ?? 0);
+  }));
+
   app.get('/api/warehouse/revision/:channel', asyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const day = Math.floor(Date.now() / 86400000);
@@ -2903,6 +2914,9 @@ export function createApp(options?: CreateAppOptions) {
         res.setHeader('X-Warehouse-Channel', revisionChannel(secret, Math.floor(Date.now() / 86400000)));
         const liveToken = createWarehouseLiveToken();
         if (liveToken) res.setHeader('X-Warehouse-Live', liveToken);
+        else if (directDatabaseUrl() && process.env.WAREHOUSE_LIVE !== 'off') {
+          res.setHeader('X-Warehouse-Live', 'pg-' + revisionChannel(secret, Math.floor(Date.now() / 86400000)));
+        }
       }
 
       const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);

@@ -1,0 +1,82 @@
+import { Client } from 'pg';
+import type { Response } from 'express';
+
+export function directDatabaseUrl() {
+  return process.env.DATABASE_URL_UNPOOLED || process.env.POSTGRES_URL_NON_POOLING;
+}
+
+// Share a single direct LISTEN connection across concurrent requests on one worker.
+const subscribers = new Set<Response>();
+let listener: Client | undefined;
+let ready: Promise<void> | undefined;
+
+function disconnect(client: Client) {
+  if (client !== listener) return;
+  listener = undefined;
+  ready = undefined;
+  void client.end().catch(() => {});
+  for (const res of subscribers) res.end();
+  subscribers.clear();
+}
+
+function listen() {
+  if (ready) return ready;
+  const client = new Client({ connectionString: directDatabaseUrl(), connectionTimeoutMillis: 5000 });
+  listener = client;
+  client.on('error', () => disconnect(client));
+  client.on('end', () => disconnect(client));
+  client.on('notification', ({payload}) => {
+    if (listener !== client || !payload || !/^\d+$/.test(payload)) return;
+    for (const res of subscribers) {
+      if (!res.write('data: ' + payload + '\n\n')) res.end();
+    }
+  });
+  ready = client.connect().then(async () => {
+    await client.query('LISTEN scarlett_revision');
+  }).catch(err => {
+    disconnect(client);
+    throw err;
+  });
+  return ready;
+}
+
+export async function streamRevisions(res: Response, current: () => Promise<number>) {
+  if (res.destroyed) return;
+  if (!directDatabaseUrl() || subscribers.size >= 100) {
+    res.sendStatus(503);
+    return;
+  }
+  res.set({
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'private, no-store, no-transform',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 5000\n\n');
+  subscribers.add(res);
+  const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 20000);
+  const expiry = setTimeout(() => {
+    res.end('event: renew\ndata: 1\n\n');
+  }, 250000);
+  const closed = new Promise<void>(resolve => {
+    const cleanup = () => {
+      res.off('close', cleanup);
+      res.off('finish', cleanup);
+      clearTimeout(expiry);
+      clearInterval(heartbeat);
+      subscribers.delete(res);
+      if (!subscribers.size && listener) disconnect(listener);
+      resolve();
+    };
+    res.once('close', cleanup);
+    res.once('finish', cleanup);
+  });
+  try {
+    await listen();
+    // Catch commits between snapshot load and LISTEN, including reconnects.
+    const revision = await current();
+    if (subscribers.has(res)) res.write('data: ' + revision + '\n\n');
+  } catch {
+    res.end();
+  }
+  await closed;
+}

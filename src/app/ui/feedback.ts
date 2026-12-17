@@ -51,32 +51,30 @@ export function showToast(msg: string, type?: string) {
   }, 3000);
 }
 
-export function applyTheme(mode) {
-  var root = document.documentElement;
-  if (mode === 'light' || mode === 'dark') {
-    root.setAttribute('data-theme', mode);
-  } else {
-    root.removeAttribute('data-theme');
-    mode = 'auto';
-  }
-  safeSet(THEME_KEY, mode);
-  var lbl = byId('theme-label');
-  var ico = byId('theme-icon');
-  if (lbl) {
-    lbl.textContent = mode === 'dark' ? 'Gelap' : (mode === 'light' ? 'Terang' : 'Otomatis');
-  }
-  if (ico) {
-    ico.innerHTML = iconSvg(mode === 'dark' ? 'moon' : (mode === 'light' ? 'sun' : 'autoTheme'));
+export function applyTheme(mode: unknown) {
+  const theme = mode === 'light' || mode === 'dark'
+    ? mode
+    : (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  document.documentElement.setAttribute('data-theme', theme);
+  safeSet(THEME_KEY, theme);
+
+  const label = byId('theme-label');
+  const icon = byId('theme-icon');
+  const toggle = byId('theme-toggle');
+  if (label) label.textContent = theme === 'dark' ? 'Gelap' : 'Terang';
+  if (icon) icon.innerHTML = iconSvg(theme === 'dark' ? 'moon' : 'sun');
+  if (toggle) {
+    const action = theme === 'dark' ? 'Ganti ke tema terang' : 'Ganti ke tema gelap';
+    toggle.setAttribute('title', action);
+    toggle.setAttribute('aria-label', action);
   }
 }
 
 export function cycleTheme() {
-  var cur = safeGet(THEME_KEY, 'auto');
-  var next = cur === 'auto' ? 'light' : (cur === 'light' ? 'dark' : 'auto');
+  const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
   applyTheme(next);
-  showToast('Tema diubah ke: ' + (next === 'dark' ? 'Gelap' : (next === 'light' ? 'Terang' : 'Otomatis Sistem')));
+  showToast(next === 'dark' ? 'Tema Gelap aktif' : 'Tema Terang aktif');
 }
-
 
 export function confirmDialog(title: string, msgHtml: string, onConfirm?: (() => void) | null, isDanger?: boolean) {
   var modal = byId('confirm-modal');

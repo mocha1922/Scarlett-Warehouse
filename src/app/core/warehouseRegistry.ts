@@ -1,4 +1,4 @@
-import { onWarehouseLiveRevision } from '../../warehouseLive.ts';
+import { isWarehouseLiveConnected, onWarehouseLiveRevision } from '../../warehouseLive.ts';
 import { hasRevisionChannel, checkWarehouseRevision, setRevisionChannel } from '../../warehouseRevision.ts';
 import { FIELDS, REG_KEY, SYNC_BASE_KEY, SYNC_META_KEY, appState, renderApp, safeDel, safeGet, safeGetRaw, safeSet } from '../state/store.ts';
 import { syncAppAuthStatus } from '../ui/authGate.ts';
@@ -600,8 +600,8 @@ let adaptivePollDelayMs = POLL_BASE_MS;
 let lastBackgroundPullAt = 0;
 let lastAuthenticatedReadAttemptAt = 0;
 const AUTHENTICATED_READ_INTERVAL_MS = 10 * 60 * 1000;
-const REVISION_POLL_MIN_MS = 15000;
-const REVISION_POLL_MAX_MS = 27000;
+const REVISION_POLL_MIN_MS = 7000;
+const REVISION_POLL_MAX_MS = 10000;
 let revisionPollDelayMs = REVISION_POLL_MIN_MS;
 let pollRunning = false;
 let syncLoopActive = false;
@@ -1222,8 +1222,9 @@ function scheduleNextPoll(delay?: number) {
       navigator.onLine === false || (state.storageMode === 'firestore' && !state.pending)) return;
 
   const interval = document.hidden ? 90000
+    : isWarehouseLiveConnected() ? 27000
     : hasRevisionChannel() ? revisionPollDelayMs : adaptivePollDelayMs;
-  const jitter = document.hidden ? 15000 : 3000;
+  const jitter = document.hidden ? 15000 : 2000;
   state.pollTimer = setTimeout(async () => {
     state.pollTimer = null;
     if (!syncLoopActive || !appState.appAuthStatusCache.authenticated || navigator.onLine === false) return;
@@ -1241,7 +1242,7 @@ function scheduleNextPoll(delay?: number) {
           revisionPollDelayMs = REVISION_POLL_MIN_MS;
           await pullSharedWarehouseState('revision');
         } else {
-          revisionPollDelayMs = Math.min(REVISION_POLL_MAX_MS, revisionPollDelayMs + 5000);
+          revisionPollDelayMs = Math.min(REVISION_POLL_MAX_MS, revisionPollDelayMs + 1000);
         }
       }
     } finally {

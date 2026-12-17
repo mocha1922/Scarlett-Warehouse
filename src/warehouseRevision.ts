@@ -3,7 +3,7 @@ let pendingCheck: Promise<number | null> | null = null;
 let nextAllowedCheck = 0;
 let busyDelayMs = 0;
 const REVISION_CACHE_KEY = 'scarlett-revision-hint';
-const REVISION_CACHE_MS = 5000;
+const REVISION_CACHE_MS = 2000;
 
 export function setRevisionChannel(channel: string | null) {
   const next = channel && /^[a-f0-9]{64}$/.test(channel) ? channel : '';

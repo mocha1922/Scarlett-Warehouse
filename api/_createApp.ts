@@ -2883,7 +2883,7 @@ export function createApp(options?: CreateAppOptions) {
       res.sendStatus(503);
       return;
     }
-    res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=10');
+    res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=4');
     res.json({ revision: meta.revision });
   }));
 

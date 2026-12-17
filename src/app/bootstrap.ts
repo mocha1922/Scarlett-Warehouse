@@ -236,13 +236,10 @@ function bindGlobalControls(): void {
 
   document.getElementById('theme-toggle')?.addEventListener('click', cycleTheme);
 
-  const cloudSyncBtn = document.getElementById('cloud-sync-btn');
-  if (cloudSyncBtn) {
-    cloudSyncBtn.addEventListener('click', () => {
-      if (!appState.appAuthStatusCache.authenticated) return;
-      void pullSharedWarehouseState('manual');
-    });
-  }
+  document.getElementById('cloud-sync-retry')?.addEventListener('click', () => {
+    if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending) return;
+    void pullSharedWarehouseState('manual');
+  });
 
   document.getElementById('banner-backup-btn')?.addEventListener('click', () => {
     if (getEffectiveRole() === 'super_admin') {

@@ -5,7 +5,7 @@ import {
   saveRegistry,
   startSharedSyncLoop,
   stopSharedSyncLoop,
-  updateSyncButtonUI,
+  updateSyncStatusUI,
 } from '../core/warehouseRegistry.ts';
 import { ACTIVE_TAB_KEY, appState, renderApp, sessionSetRaw } from '../state/store.ts';
 import { confirmDialog, showToast } from './feedback.ts';
@@ -62,7 +62,6 @@ export function setAuthUnlockedState(unlocked: boolean, email?: string | null, r
     appState.sharedSyncState.storageMode = 'file';
   }
 
-  var syncBtn = byId('cloud-sync-btn');
   var logoutBtn = byId('app-logout-btn');
 
   if (unlocked) {
@@ -82,8 +81,7 @@ export function setAuthUnlockedState(unlocked: boolean, email?: string | null, r
     }
     document.body.classList.remove('auth-locked');
     if (logoutBtn) logoutBtn.style.display = '';
-    if (syncBtn) syncBtn.style.display = '';
-    updateSyncButtonUI();
+    updateSyncStatusUI();
     var allowed = getAllowedTabsForRole(getEffectiveRole());
     if ((options && options.freshLogin) || accountSwitched || allowed.indexOf(appState.currentTab) < 0) {
       appState.currentTab = defaultTabForRole(getEffectiveRole());
@@ -114,7 +112,7 @@ export function setAuthUnlockedState(unlocked: boolean, email?: string | null, r
     sessionSetRaw(ACTIVE_TAB_KEY, '');
     document.body.classList.add('auth-locked');
     if (logoutBtn) logoutBtn.style.display = 'none';
-    if (syncBtn) syncBtn.style.display = 'none';
+    updateSyncStatusUI();
     renderLoginScreen(options && options.errorText ? String(options.errorText) : '');
   }
 }
@@ -151,7 +149,7 @@ export async function connectGoogleCloudSync(): Promise<boolean> {
       // ignore optional profile sync issue
     }
     appState.sharedSyncState.storageMode = 'firestore';
-    updateSyncButtonUI();
+    updateSyncStatusUI();
     startSharedSyncLoop();
     renderApp();
     showToast('Sinkronisasi Firebase aktif (' + (user.email || user.displayName) + ')', 'ok');
@@ -172,7 +170,7 @@ export async function disconnectGoogleCloudSync(): Promise<void> {
     // ignore signout error
   }
   appState.sharedSyncState.storageMode = 'file';
-  updateSyncButtonUI();
+  updateSyncStatusUI();
   startSharedSyncLoop();
   renderApp();
   showToast('Sinkronisasi Firebase diputuskan. Aplikasi tetap berjalan dengan login email.', 'info');

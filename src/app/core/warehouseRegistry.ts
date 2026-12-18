@@ -656,6 +656,9 @@ const REVISION_POLL_MAX_MS = 10000;
 let revisionPollDelayMs = REVISION_POLL_MIN_MS;
 let pollRunning = false;
 let syncLoopActive = false;
+export function isSharedSyncLoopActive(): boolean {
+  return syncLoopActive;
+}
 let lastPollAt = 0;
 
 function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: Record<string, any> }) {

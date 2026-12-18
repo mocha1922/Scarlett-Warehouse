@@ -1,6 +1,7 @@
 import {
   flushSharedSyncPush,
   isUserEditingFormInView,
+  isSharedSyncLoopActive,
   refreshSharedSyncSchedule,
   saveRegistry,
   startSharedSyncLoop,
@@ -48,7 +49,6 @@ function formatFirebaseAuthError(err: unknown): string {
 
 // === GERBANG LOGIN EMAIL & PASSWORD + SYNC FIREBASE OPSIONAL ===
 export function setAuthUnlockedState(unlocked: boolean, email?: string | null, role?: any, options?: any) {
-  var wasUnlocked = appState.appAuthStatusCache.authenticated;
   var prevEmail = appState.appAuthEmail;
   var prevSyncMode = appState.sharedSyncState.storageMode;
   var hasFirebaseUser = Boolean(options && options.hasFirebaseUser);
@@ -95,7 +95,9 @@ export function setAuthUnlockedState(unlocked: boolean, email?: string | null, r
         'warn'
       );
     }
-    if (!wasUnlocked || accountSwitched || (hasFirebaseUser && prevSyncMode !== 'firestore')) {
+    // Login and session restore both populate the auth cache before this call.
+    // Only the actual scheduler can tell whether this tab started syncing.
+    if (!isSharedSyncLoopActive() || accountSwitched || prevSyncMode !== appState.sharedSyncState.storageMode) {
       if (!(options && options.skipRemoteCheck)) {
         void refreshPinStatus();
       }

@@ -1,3 +1,4 @@
+import { reviewPrefix, saveReviewDraft, showDraftButton } from './syncReview.ts';
 import { isWarehouseLiveConnected, onWarehouseLiveRevision } from '../../warehouseLive.ts';
 import { hasRevisionChannel, checkWarehouseRevision, setRevisionChannel } from '../../warehouseRevision.ts';
 import { FIELDS, REG_KEY, SYNC_BASE_KEY, SYNC_META_KEY, appState, renderApp, safeDel, safeGet, safeGetRaw, safeSet } from '../state/store.ts';
@@ -143,10 +144,11 @@ export function updateSyncStatusUI() {
 
   const state = appState.sharedSyncState;
   const authenticated = appState.appAuthStatusCache.authenticated;
+  showDraftButton(authenticated && appState.appAuthEmail ? reviewPrefix(appState.appAuthEmail, getEffectiveRole()) : null);
   const offline = navigator.onLine === false;
   let label = isWarehouseLiveConnected() ? 'Live' : 'Sinkron berkala';
   if (offline) label = 'Offline';
-  else if (conflictPaused) label = 'Perlu ditinjau';
+  else if (conflictPaused) label += ' · Kirim tertahan';
   else if (state.pending) label = 'Menunggu sinkron';
   else if (state.lastError) label = 'Koneksi terganggu';
   else if (!state.initialCloudLoaded) label = 'Menghubungkan…';
@@ -677,6 +679,47 @@ function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: R
   };
 }
 
+function isolateRejectedBatch(reason: string, remote: any, owner: string, role: string): boolean {
+  const state = appState.sharedSyncState;
+  const base = state.lastSyncedSnapshot;
+  if (!syncLoopActive || !appState.appAuthStatusCache.authenticated || !owner ||
+      appState.appAuthEmail !== owner || getEffectiveRole() !== role ||
+      state.storageMode !== 'postgres' || !base?.warehouses || !state.revision ||
+      !remote?.warehouses || !Array.isArray(remote.warehousesMeta) ||
+      !Number.isSafeInteger(remote.revision) || remote.revision < state.revision) return false;
+  const local = buildHydratedSnapshotFromLocal();
+  const delta = computeClientSnapshotDelta(base, local);
+  const meta = list => stableStringify((list || []).map(w => [w.id, w.nama, Boolean(w.legacy)]));
+  // Keep linked movements, approvals and their audit records together.
+  if (!delta?.warehouses || delta.removedWarehouses?.length || delta.warehousesMeta ||
+      meta(base.warehousesMeta) !== meta(remote.warehousesMeta) ||
+      Object.keys(local.warehouses).some(id => !remote.warehouses[id] || !base.warehouses[id])) return false;
+  try {
+    if (!saveReviewDraft(localStorage, reviewPrefix(owner, role), {
+      at: Date.now(), reason, revision: state.revision, serverRevision: remote.revision, delta,
+    })) return false;
+  } catch { return false; }
+
+  applySharedStateLocally({
+    warehousesMeta: remote.warehousesMeta, warehouses: remote.warehouses, revision: remote.revision,
+    partialWarehouses: Boolean(state.partialWarehouses), hydratedWarehouseIds: Object.keys(local.warehouses),
+    auditLogsMeta: remote.auditLogsMeta
+  });
+  state.lastSyncedSnapshot = state.snapshot;
+  state.initialCloudLoaded = true;
+  state.dirty = false;
+  state.pending = false;
+  state.lastError = '';
+  state.retryDelayMs = 2000;
+  conflictPaused = false;
+  reviewRevision = 0;
+  realtimePending = true;
+  saveSyncPersistence(true);
+  triggerRenderOrDefer();
+  showToast('Paket ditolak server dan disimpan di Tinjau draf. Stok mengikuti server.', 'warn');
+  return true;
+}
+
 function pauseWarehouseConflict(message: string) {
   conflictPaused = true;
   reviewRevision = 0;
@@ -716,6 +759,9 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
   }
   appState.sharedSyncState.inFlight = true;
   appState.sharedSyncState.dirty = false;
+  const ownerAtSend = appState.appAuthEmail;
+  const roleAtSend = getEffectiveRole();
+  const baseAtSend = appState.sharedSyncState.lastSyncedSnapshot;
   var hadPendingBefore = appState.sharedSyncState.pending;
   try {
     var localSnap = buildHydratedSnapshotFromLocal();
@@ -781,6 +827,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       : (appState.sharedSyncState.storageMode === 'postgres' ? 'Neon PostgreSQL' : 'server');
 
     if (res && res.ok) {
+      appState.sharedSyncState.initialCloudLoaded = true;
       appState.sharedSyncState.revision = Number(res.revision || 0);
       appState.sharedSyncState.snapshot = cloneJsonSafe(outboundSnap);
       appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
@@ -815,7 +862,11 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       err && (err.status === 409 || err.conflict) && err.latest && Array.isArray(err.latest.warehousesMeta)
     );
     if (err?.status === 422 && (msg.startsWith('Saldo Cycle Count berubah') || msg.startsWith('Surat Jalan berubah'))) {
-      pauseWarehouseConflict(msg);
+      if (appState.sharedSyncState.dirty) return;
+      if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
+          !isolateRejectedBatch(msg, {...baseAtSend, revision: baseRev}, ownerAtSend, roleAtSend)) {
+        pauseWarehouseConflict(msg);
+      }
     } else if (err && err.status === 401) {
       appState.sharedSyncState.pending = true;
       appState.sharedSyncState.dirty = false;
@@ -865,7 +916,12 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       }
       const conflict = conflictBaseSnap && findWarehouseSyncConflict(conflictBaseSnap, localSnapConflict, remoteLatest);
       if (conflict) {
-        pauseWarehouseConflict('Perubahan bersamaan di ' + conflict + '. Perubahan lokal masih tersimpan.');
+        if (appState.sharedSyncState.dirty) return;
+        const reason = 'Perubahan bersamaan di ' + conflict;
+        if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
+            !isolateRejectedBatch(reason, remoteLatest, ownerAtSend, roleAtSend)) {
+          pauseWarehouseConflict(reason + '. Perubahan lokal masih tersimpan.');
+        }
         return;
       }
       var mergedSnap = mergeSnapshots3Way(conflictBaseSnap, localSnapConflict, remoteLatest);
@@ -993,6 +1049,14 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
   const canResumePending = state.initialCloudLoaded ||
     (Number(state.revision) > 0 && Boolean(state.lastSyncedSnapshot?.warehouses));
   if (state.pending && canResumePending) {
+    // Restoring a partial cache must precede the first queued write, too.
+    if (!state.initialCloudLoaded && state.lastSyncedSnapshot?.warehouses && !state.hydratedWarehouseIds.length) {
+      const ids = Object.keys(state.lastSyncedSnapshot.warehouses);
+      if (ids.includes(appState.W.cur)) {
+        state.hydratedWarehouseIds = ids;
+        state.partialWarehouses = appState.W.list.some(w => !ids.includes(w.id));
+      }
+    }
     if (isInitialOrManual === 'manual' || isInitialOrManual === true) {
       if (appState.sharedSyncState.pushTimer) {
         clearTimeout(appState.sharedSyncState.pushTimer);
@@ -1367,6 +1431,7 @@ export function startSharedSyncLoop() {
 }
 
 export function stopSharedSyncLoop(resetState?: boolean) {
+  (document.getElementById('sync-review-dialog') as HTMLDialogElement | null)?.close();
   syncLoopActive = false;
   realtimePending = false;
   liveRevision = 0;

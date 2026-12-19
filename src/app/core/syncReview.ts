@@ -20,10 +20,10 @@ export function showDraftButton(prefix: string | null) {
   button.onclick = null;
   if (!prefix) return;
   try {
-    const keys = Object.keys(localStorage).filter(k => k.startsWith(prefix));
+    const keys = Object.keys(localStorage).filter(k => k.startsWith(prefix) || k.startsWith('rejected:'+prefix));
     if (!keys.length) return;
     const pending = keys.filter(k => !localStorage.getItem('checked:' + k)).length;
-    button.textContent = pending ? 'Perlu dicek (' + pending + ')' : 'Arsip lokal';
+    button.textContent = pending ? 'Riwayat penolakan (' + pending + ')' : 'Arsip lokal';
     button.style.display = '';
     button.hidden = false;
     button.onclick = () => {
@@ -35,8 +35,8 @@ export function showDraftButton(prefix: string | null) {
         parent.append(el);
         return el;
       };
-      add('h2','Transaksi perlu diperiksa');
-      add('p','Transaksi baru yang aman diproses otomatis. Cek riwayat sebelum mengulang input. Arsip hanya menyimpan catatan di perangkat.');
+      add('h2','Riwayat penolakan dan arsip lama');
+      add('p','Transaksi valid dikirim otomatis. Baris yang ditolak tidak mengubah stok. Perbaiki penyebabnya sebelum input ulang.');
       add('button','Tutup').onclick = () => dialog.close();
       for (const key of keys) {
         const raw = localStorage.getItem(key);

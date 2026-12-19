@@ -1,4 +1,4 @@
-import { reconcileCounts, reconcileMovements, recoverableRows } from './directSync.ts';
+import { partitionRejected, reconcileCounts, reconcileMovements, recoverableRows } from './directSync.ts';
 import { reviewPrefix, saveReviewDraft, showDraftButton } from './syncReview.ts';
 import { isWarehouseLiveConnected, onWarehouseLiveRevision } from '../../warehouseLive.ts';
 import { hasRevisionChannel, checkWarehouseRevision, setRevisionChannel } from '../../warehouseRevision.ts';
@@ -733,38 +733,34 @@ function isolateRejectedBatch(reason: string, remote: any, owner: string, role: 
   if (!delta?.warehouses || delta.removedWarehouses?.length || delta.warehousesMeta ||
       meta(base.warehousesMeta) !== meta(remote.warehousesMeta) ||
       Object.keys(local.warehouses).some(id => !remote.warehouses[id] || !base.warehouses[id])) return false;
-  const newRows:string[] = [];
-  for (const [wid, patch] of Object.entries(delta.warehouses)) {
-    for (const name of ['masuk','keluar','pindah']) {
-      for (const row of (patch.collections?.[name]?.upserts || []) as any[]) {
-        if (!(base.warehouses[wid][name] || []).some(r=>r.id===row.id))
-          newRows.push(JSON.stringify([wid,name,row.id]));
-      }
-    }
+  const {retry,queued,rejected}=partitionRejected(delta,base,remote,reason);
+  // Only rejected rows are kept as a receipt. Never feed them into the retry queue.
+  if (rejected) {
+    try {
+      if (!saveReviewDraft(localStorage, 'rejected:'+reviewPrefix(owner,role), {
+        at:Date.now(),reason,revision:state.revision,serverRevision:remote.revision,delta:rejected
+      })) return false;
+    } catch { return false; }
   }
-  try {
-    if (!saveReviewDraft(localStorage, reviewPrefix(owner, role), {
-      at: Date.now(), reason, newRows, revision: state.revision, serverRevision: remote.revision, delta,
-    })) return false;
-  } catch { return false; }
-
+  const next=retry ? applyClientSnapshotDelta(remote.warehousesMeta,remote.warehouses,retry) : remote;
+  const serverBase=retry ? cloneJsonSafe({warehousesMeta:remote.warehousesMeta,warehouses:remote.warehouses}) : undefined;
+  state.pending=state.dirty=Boolean(retry);
   applySharedStateLocally({
-    warehousesMeta: remote.warehousesMeta, warehouses: remote.warehouses, revision: remote.revision,
+    warehousesMeta: next.warehousesMeta, warehouses: next.warehouses, revision: remote.revision,
     partialWarehouses: Boolean(state.partialWarehouses), hydratedWarehouseIds: Object.keys(local.warehouses),
     auditLogsMeta: remote.auditLogsMeta
-  });
-  state.lastSyncedSnapshot = state.snapshot;
+  },serverBase);
+  state.lastSyncedSnapshot = serverBase || state.snapshot;
   state.initialCloudLoaded = true;
-  state.dirty = false;
-  state.pending = false;
   state.lastError = '';
   state.retryDelayMs = 2000;
   conflictPaused = false;
   reviewRevision = 0;
   realtimePending = true;
-  saveSyncPersistence(true);
+  saveSyncPersistence(!retry);
   triggerRenderOrDefer();
-  showToast(reason + '. Transaksi lain yang aman diproses otomatis.', 'warn');
+  if (rejected) showToast('Sebagian data ditolak. '+reason+(queued?' · '+queued+' transaksi lain sedang dikirim.':''),'warn');
+  else if (!queued) showToast('Transaksi sudah tercatat di server.','ok');
   return true;
 }
 

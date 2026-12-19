@@ -59,3 +59,21 @@ test('legacy bulk ID matches original WIB timestamp only',()=>{
  d.at+=86400000;
  assert.equal(recoverableRows(d,snap([])).ready.length,0);
 });
+import {partitionRejected} from '../src/app/core/directSync.ts';
+test('independent receipts skip review even when an older edit conflicts',()=>{
+ const edit={...row,id:'old'};
+ const d=draft([edit,row]).delta;
+ const remote=snap([{...edit,qty:30}]);
+ const result=partitionRejected(d,snap([edit]),remote,'Perubahan bersamaan di gp1');
+ assert.deepEqual(result.retry.warehouses.gp1.collections.masuk.upserts,[row]);
+ assert.deepEqual(result.rejected.warehouses.gp1.collections.masuk.upserts,[edit]);
+ assert.equal(partitionRejected(draft([row]).delta,snap([]),snap([row]),'Perubahan bersamaan di gp1').retry,null);
+});
+test('only insufficient issue is rejected, remaining movements go straight back to CAS',()=>{
+ const second={...row,id:'b'};
+ const delta={warehouses:{gp1:{collections:{keluar:{upserts:[row,second]}}}}};
+ const result=partitionRejected(delta,snap([]),snap([]),'Stok tidak cukup di A|123 (kurang 40 PCS).');
+ assert.deepEqual(result.retry.warehouses.gp1.collections.keluar.upserts,[row]);
+ assert.deepEqual(result.rejected.warehouses.gp1.collections.keluar.upserts,[second]);
+ assert.equal(partitionRejected(result.rejected,snap([]),snap([]),'Stok tidak cukup di A|123 (kurang 40 PCS).').retry,null);
+});

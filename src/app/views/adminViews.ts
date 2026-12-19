@@ -1709,6 +1709,7 @@ export function renderPengaturan(root, d) {
   var segHtml = '<div class="seg-group" role="tablist" aria-label="Menu Super Admin">' +
     '<button type="button" class="seg-btn' + (appState.settingsTab === 'role' ? ' active' : '') + '" data-cfg-tab="role">Akun &amp; PIN Role</button>' +
     '<button type="button" class="seg-btn' + (appState.settingsTab === 'master' ? ' active' : '') + '" data-cfg-tab="master">Master, Gudang &amp; Cadangan</button>' +
+    '<button type="button" class="seg-btn" id="monitor-devices">Perangkat &amp; Sinkronisasi</button>' +
     '<button type="button" class="seg-btn' + (appState.settingsTab === 'tools' ? ' active' : '') + '" data-cfg-tab="tools">Alat Lanjutan</button>' +
     '</div>';
 
@@ -1823,6 +1824,7 @@ export function renderPengaturan(root, d) {
       });
     }
 
+    bindDeviceReport();
     root.querySelectorAll('[data-cfg-tab]').forEach(function (b) {
       b.addEventListener('click', function () {
         appState.settingsTab = b.getAttribute('data-cfg-tab');
@@ -1992,6 +1994,7 @@ export function renderPengaturan(root, d) {
 
     root.innerHTML = html;
 
+    bindDeviceReport();
     root.querySelectorAll('[data-cfg-tab]').forEach(function (b) {
       b.addEventListener('click', function () {
         appState.settingsTab = b.getAttribute('data-cfg-tab');
@@ -2036,7 +2039,7 @@ export function renderPengaturan(root, d) {
     '<div style="display:flex;flex-direction:column;gap:10px">' +
     '<button type="button" class="btn btn-primary" id="btn-export-all-xlsx">' + iconSvg('download') + '<span>Download Semua Database Excel (.xlsx)</span></button>' +
     '<button type="button" class="btn" id="btn-copy-html">Salin HTML Mandiri (Siap Publikasi)</button>' +
-    '<button type="button" class="btn" id="btn-backup-json">Backup JSON Semua Gudang</button>' +
+    '<button type="button" class="btn" id="backup-server">Unduh cadangan server</button><button type="button" class="btn" id="btn-backup-json">Backup JSON Semua Gudang</button>' +
     '<button type="button" class="btn" id="btn-restore-json">Pulihkan Data (JSON Lama / Multi-Gudang)</button>' +
     (canSeedDev ? '<button type="button" class="btn" id="btn-load-sample">Muat Data Contoh (Dev Only)</button>' : '') +
     '<button type="button" class="btn btn-danger" id="btn-reset-wh">Reset Gudang Aktif</button>' +
@@ -2097,6 +2100,18 @@ export function renderPengaturan(root, d) {
     });
   });
 
+  bindDeviceReport();
+  byId('backup-server').onclick=async()=>{
+    try {
+      const data=await serverSnapshot('');
+      if (!data.warehousesMeta?.length || data.partialWarehouses || !data.warehousesMeta.every(w=>data.warehouses?.[w.id])) throw Error();
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(new Blob([JSON.stringify({format:'sgp1_multi_v1',exportedAt:new Date().toISOString(),W:{list:data.warehousesMeta,cur:data.warehousesMeta[0].id},warehouses:data.warehouses})],{type:'application/json'}));
+      a.download='Scarlett-r'+data.revision+'.json';
+      a.click();
+      setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+    } catch { showToast('Cadangan server belum tersedia.','err'); }
+  };
   byId('btn-backup-json').addEventListener('click', function () {
     var payload = {
       format: 'sgp1_multi_v1',
@@ -2216,4 +2231,33 @@ export function renderPengaturan(root, d) {
       true
     );
   });
+}
+
+async function serverSnapshot(query:string) {
+  const r=await fetch('/api/warehouse/state'+query,{cache:'no-store',signal:AbortSignal.timeout(25000),
+    headers:{'X-App-Auth':appState.appAuthToken||'','X-Pin-Token':appState.pinSessionToken||''}});
+  if(!r.ok) throw Error();
+  return r.json();
+}
+function bindDeviceReport(){
+  const btn=document.getElementById('monitor-devices');
+  if (!btn) return;
+  btn.onclick=async()=>{
+    btn.setAttribute('disabled','');
+    try {
+      const {devices}=await serverSnapshot('?devices=1');
+      if (!btn.isConnected || getEffectiveRole()!=='super_admin') return;
+      const dialog=document.createElement('dialog');
+      dialog.style.cssText='width:min(850px,94vw);border:0;border-radius:14px;padding:18px;background:Canvas;color:CanvasText';
+      dialog.innerHTML='<button class="btn">Tutup</button><h3>Perangkat &amp; Sinkronisasi</h3><p>128 browser terakhir dalam 24 jam. Laporan saat permintaan terakhir, maksimal sekali tiap 5 menit. Revisi sebelum sinkron. Laporan lama belum tentu offline.</p><div style="overflow:auto;max-height:55vh"><table><thead><tr><th>Akun</th><th>Role</th><th>Browser</th><th>Koneksi</th><th>Revisi</th><th>Terakhir</th></tr></thead><tbody></tbody></table></div>';
+      for(const d of devices){
+        const row=dialog.querySelector('tbody')!.insertRow();
+        for(const v of [d.user,d.role,d.type+' '+d.id.slice(0,6),d.channel,d.revision||'—',Math.max(0,Math.floor((Date.now()-d.at)/60000))+' menit lalu']) row.insertCell().textContent=v;
+      }
+      dialog.querySelector('button')!.onclick=()=>dialog.close();
+      dialog.onclose=()=>dialog.remove();
+      document.body.append(dialog);dialog.showModal();
+    } catch {showToast('Laporan perangkat belum tersedia.','warn');}
+    finally {btn.removeAttribute('disabled');}
+  };
 }

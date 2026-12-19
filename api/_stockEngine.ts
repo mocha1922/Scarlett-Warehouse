@@ -380,7 +380,7 @@ export function getOrComputeWarehouseStockIndex(
 ): CachedWarehouseStockIndex {
   const todayIso = todayWibISO();
   const cacheKey = `${revision}:${warehouseId}:${todayIso}`;
-  const hit = stockIndexCache.get(cacheKey);
+  const hit = revision >= 0 && stockIndexCache.get(cacheKey);
   if (hit) return hit;
 
   const wh = isPlainObj(rawWh) ? rawWh : {};
@@ -450,48 +450,7 @@ export function getOrComputeWarehouseStockIndex(
     }
   };
 
-  const activeAllstock = filterActiveRecords(wh.allstock);
-  const activeOpening = filterActiveRecords(wh.opening);
-  const activeMasuk = filterActiveRecords(wh.masuk);
-  const activeKeluar = filterActiveRecords(wh.keluar);
-  const activePindah = filterActiveRecords(wh.pindah);
-
-  if (mode === 'all') {
-    for (const r of activeAllstock) addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
-    for (const r of activeMasuk) {
-      if (r.n === 1 && r.tgl && (!cutoff || String(r.tgl) >= cutoff)) addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
-    }
-    for (const r of activeKeluar) {
-      if (r.n === 1 && r.tgl && (!cutoff || String(r.tgl) >= cutoff)) {
-        addQty(r.lok, r.barcode, r.sku, r.nama, -Math.abs(Number(r.qty || 0)), r);
-      }
-    }
-    for (const r of activePindah) {
-      if (r.n === 1 && r.tgl && (!cutoff || String(r.tgl) >= cutoff)) {
-        const q = Math.abs(Number(r.qty || 0));
-        addQty(r.dari, r.barcode, r.sku, r.nama, -q, r);
-        addQty(r.ke, r.barcode, r.sku, r.nama, q, r);
-      }
-    }
-  } else {
-    for (const r of activeOpening) addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
-    for (const r of activeMasuk) {
-      if (r.tgl && (!cutoff || String(r.tgl) >= cutoff)) addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
-    }
-    for (const r of activeKeluar) {
-      if (r.tgl && (!cutoff || String(r.tgl) >= cutoff)) {
-        addQty(r.lok, r.barcode, r.sku, r.nama, -Math.abs(Number(r.qty || 0)), r);
-      }
-    }
-    for (const r of activePindah) {
-      if (r.tgl && (!cutoff || String(r.tgl) >= cutoff)) {
-        const q = Math.abs(Number(r.qty || 0));
-        addQty(r.dari, r.barcode, r.sku, r.nama, -q, r);
-        addQty(r.ke, r.barcode, r.sku, r.nama, q, r);
-      }
-    }
-  }
-
+  visitLedger(wh, addQty);
   const activeMaster = filterActiveRecords(wh.master);
   const lookups = buildMasterLookups(activeMaster);
 
@@ -696,6 +655,7 @@ export function getOrComputeWarehouseStockIndex(
     },
   };
 
+  if (revision < 0) return result;
   if (stockIndexCache.size >= 24) {
     const oldest = stockIndexCache.keys().next().value;
     if (oldest !== undefined) stockIndexCache.delete(oldest);
@@ -954,3 +914,71 @@ export function computeWarehouseAvailableBalances(
   };
 }
 
+
+function visitLedger(wh: Record<string,unknown>, addQty: (...args: unknown[])=>void) {
+  const mode = wh.mode === 'all' ? 'all' : 'mut';
+  const cutoff = typeof wh.cutoff === 'string' ? wh.cutoff : '';
+  const activeAllstock = filterActiveRecords(wh.allstock);
+  const activeOpening = filterActiveRecords(wh.opening);
+  const activeMasuk = filterActiveRecords(wh.masuk);
+  const activeKeluar = filterActiveRecords(wh.keluar);
+  const activePindah = filterActiveRecords(wh.pindah);
+
+  if (mode === 'all') {
+    for (const r of activeAllstock) addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
+    for (const r of activeMasuk) {
+      if (r.n === 1 && r.tgl && (!cutoff || String(r.tgl) >= cutoff)) addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
+    }
+    for (const r of activeKeluar) {
+      if (r.n === 1 && r.tgl && (!cutoff || String(r.tgl) >= cutoff)) {
+        addQty(r.lok, r.barcode, r.sku, r.nama, -Math.abs(Number(r.qty || 0)), r);
+      }
+    }
+    for (const r of activePindah) {
+      if (r.n === 1 && r.tgl && (!cutoff || String(r.tgl) >= cutoff)) {
+        const q = Math.abs(Number(r.qty || 0));
+        addQty(r.dari, r.barcode, r.sku, r.nama, -q, r);
+        addQty(r.ke, r.barcode, r.sku, r.nama, q, r);
+      }
+    }
+  } else {
+    for (const r of activeOpening) addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
+    for (const r of activeMasuk) {
+      if (r.tgl && (!cutoff || String(r.tgl) >= cutoff)) addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
+    }
+    for (const r of activeKeluar) {
+      if (r.tgl && (!cutoff || String(r.tgl) >= cutoff)) {
+        addQty(r.lok, r.barcode, r.sku, r.nama, -Math.abs(Number(r.qty || 0)), r);
+      }
+    }
+    for (const r of activePindah) {
+      if (r.tgl && (!cutoff || String(r.tgl) >= cutoff)) {
+        const q = Math.abs(Number(r.qty || 0));
+        addQty(r.dari, r.barcode, r.sku, r.nama, -q, r);
+        addQty(r.ke, r.barcode, r.sku, r.nama, q, r);
+      }
+    }
+  }
+
+}
+
+// Called inside the revision transaction. Never use a cached projection here.
+export function ledgerError(before: Record<string,unknown>, after: Record<string,unknown>) {
+  const totals = (wh: Record<string,unknown>) => {
+    const sums = new Map<string,number>();
+    visitLedger(wh,(lok,bc,sku,_name,qty)=>{
+      if (!normLoc(lok) || !normSku(sku)) return;
+      const k = stockKey(String(lok),String(sku),String(bc ?? ''));
+      sums.set(k,(sums.get(k) ?? 0)+Number(qty || 0));
+    });
+    return sums;
+  };
+  let old: Map<string,number> | undefined;
+  for (const [key,qty] of totals(after)) {
+    if (qty >= 0) continue;
+    old ??= totals(before);
+    if (!Number.isFinite(qty) || qty < (old.get(key) ?? 0))
+      return 'Stok tidak cukup di '+key+' (kurang '+(-qty)+' PCS).';
+  }
+  return null;
+}

@@ -30,16 +30,38 @@ export function reconcileMovements(base, local, remote) {
   }
 }
 
+// v1 predates newRows. Verify an original creation, including transactions without a PO.
+function originalInsert(draft,patch,wid,name,row) {
+  if (Array.isArray(draft.newRows)) return draft.newRows.includes(JSON.stringify([wid,name,row.id]));
+  const moduleName={masuk:'BARANG_MASUK',keluar:'BARANG_KELUAR',pindah:'PINDAH_LOKASI'}[name];
+  const events=(patch.collections?.auditLogs?.upserts || []).filter(e=>
+    e?.entityId===row.id && e.warehouseId===wid && e.module===moduleName);
+  if (events.length) return events.every(e=>e.action==='CREATE' && !e.before);
+  // Bulk entry can have just one summary audit event. Check the client ID clock
+  // against the original creation in WIB, independently of the document number.
+  const match=/^tx_([a-z0-9]+)_[a-z0-9]+$/.exec(row.id);
+  if (match && Number.isFinite(draft.at)) {
+    const ms=parseInt(match[1],36);
+    if (!Number.isSafeInteger(ms) || ms>draft.at || draft.at-ms>86400000) return false;
+    const date=new Date(ms+7*3600000).toISOString();
+    return row.created_at===date.slice(0,10).split('-').reverse().join('/')+' '+date.slice(11,19);
+  }
+  return !!row.noDoc && draft.reason?.startsWith('Perubahan bersamaan di ');
+}
+
 // Recover only ordinary new transactions. Never resurrect deleted IDs, old edits or linked counts.
 export function recoverableRows(draft, snapshot) {
   const ready:any[] = [];
   let unresolved = false;
   for (const [wid,patch] of Object.entries<any>(draft.delta.warehouses || {})) {
     const wh = snapshot.warehouses[wid];
-    if (!wh || patch.metaMaps || patch.scalars) { unresolved=true; continue; }
+    if (!wh || patch.scalars) { unresolved=true; continue; }
+    if (patch.metaMaps) unresolved=true;
     const names = Object.keys(patch.collections || {}).filter(k=>k!=='auditLogs');
-    if (names.some(n=>!movements.includes(n))) { unresolved=true; continue; }
+    if (names.some(n=>!movements.includes(n))) unresolved=true;
+    if (names.some(n=>!movements.includes(n) && !['master','lokasi','suppliers'].includes(n))) continue;
     for (const name of names) {
+      if (!movements.includes(name)) continue;
       const edit=patch.collections[name];
       if (edit.removes?.length) unresolved=true;
       const rows=wh[name] || [];
@@ -50,11 +72,13 @@ export function recoverableRows(draft, snapshot) {
         if (current || possibleDuplicate || !independent(row) || !row.id || !row.sku || !row.tgl ||
             !Number.isSafeInteger(row.qty) || row.qty<=0 || !row.created_at ||
             row.created_at!==row.updated_at || row.created_at!==row.tx_at ||
-            (draft.newRows && !draft.newRows.includes(JSON.stringify([wid,name,row.id]))) ||
-            (!draft.newRows && (!draft.reason?.startsWith('Perubahan bersamaan di ') || !row.noDoc)) ||
+            !originalInsert(draft,patch,wid,name,row) ||
+            (wh.auditLogs || []).some(e=>e?.entityId===row.id && ['DELETE','SOFT_DELETE'].includes(e.action)) ||
             (wh.cutoff && row.tgl<wh.cutoff) || (wh.mode==='all' && row.n!==1)) {
           unresolved=true; continue;
         }
+        if (names.includes('master') && !(wh.master||[]).some(m=>!m.deleted_at && m.sku===row.sku && m.barcode===row.barcode)) { unresolved=true; continue; }
+        if ((patch.metaMaps || names.includes('lokasi')) && [row.lok,row.dari,row.ke].some(l=>l && !(wh.lokasi||[]).includes(l))) { unresolved=true; continue; }
         ready.push({wid,name,row});
       }
     }

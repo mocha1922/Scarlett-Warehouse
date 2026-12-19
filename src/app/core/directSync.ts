@@ -116,3 +116,68 @@ export function reconcileCounts(base,local,remote) {
     }
   }
 }
+
+// Split only independent new movements. The next CAS compares them with the
+// latest server revision. Keep corrections and linked workflows atomic.
+export function partitionRejected(delta, base, remote, reason:string) {
+  const retry:any={warehouses:{}};
+  const rejected=structuredClone(delta);
+  const shortage=/^Stok tidak cukup di (.+) \(kurang (\d+) PCS\)/.exec(reason);
+  const norm=v=>String(v??'').trim().toUpperCase();
+  let remaining=Number(shortage?.[2]||0);
+  let queued=0;
+  for (const [wid,patch] of Object.entries<any>(rejected.warehouses)) {
+    const wh=remote.warehouses[wid];
+    if (!wh || patch.scalars || patch.metaMaps) continue;
+    const collections=patch.collections||{};
+    const sent=new Set<string>();
+    const confirmed=new Set<string>();
+    for (const name of movements) {
+      const edit=collections[name];
+      if (!edit?.upserts?.length) continue;
+      const previous=new Set((base.warehouses[wid]?.[name]||[]).map(r=>r.id));
+      const current=new Map<string,any>((wh[name]||[]).map(r=>[r.id,r]));
+      const keep:any[]=[];
+      const send:any[]=[];
+      for(const row of [...edit.upserts].reverse()) {
+        const existing=current.get(row.id);
+        if(existing && stableStringify(business(row))===stableStringify(business(existing))) {
+          confirmed.add(row.id);continue;
+        }
+        if(existing || previous.has(row.id) || !independent(row) || !row.id || !row.sku || !row.tgl ||
+           !Number.isSafeInteger(row.qty) || row.qty<=0 || (name==='keluar' && !norm(row.lok)) ||
+           (name==='pindah' && (!norm(row.dari)||!norm(row.ke))) ||
+           (wh.cutoff && row.tgl<wh.cutoff) || (wh.mode==='all' && row.n!==1) ||
+           (collections.master && !(wh.master||[]).some(m=>!m.deleted_at && m.sku===row.sku && m.barcode===row.barcode)) ||
+           (collections.lokasi && [row.lok,row.dari,row.ke].some(l=>l && !(wh.lokasi||[]).includes(l)))) {
+          keep.push(row); continue;
+        }
+        const sku=norm(row.sku);
+        const key=norm(name==='pindah'?row.dari:row.lok)+'|'+sku+(sku==='5000054'?'|'+norm(row.barcode):'');
+        if(name!=='masuk' && remaining>0 && shortage?.[1]===key) {
+          remaining-=row.qty;keep.push(row);continue;
+        }
+        send.push(row);sent.add(row.id);queued++;
+      }
+      if(send.length) {
+        retry.warehouses[wid]??={collections:{}};
+        retry.warehouses[wid].collections[name]={upserts:send.reverse()};
+      }
+      if(keep.length) edit.upserts=keep.reverse(); else delete edit.upserts;
+      if(!edit.upserts && !edit.removes?.length) delete collections[name];
+    }
+    const logs=collections.auditLogs;
+    if(logs?.upserts){
+      const include=logs.upserts.filter(l=>sent.has(l.entityId));
+      if(include.length) retry.warehouses[wid].collections.auditLogs={upserts:include};
+      logs.upserts=logs.upserts.filter(l=>!sent.has(l.entityId)&&!confirmed.has(l.entityId));
+      if(!logs.upserts.length && !logs.removes?.length) delete collections.auditLogs;
+    }
+    if(!Object.keys(collections).length) delete rejected.warehouses[wid];
+  }
+  // Never replay an identical validation failure.
+  if (!reason.startsWith('Perubahan bersamaan di ') &&
+      (!Object.keys(rejected.warehouses).length || stableStringify(retry)===stableStringify(delta)))
+    return {retry:null,queued:0,rejected:delta};
+  return {retry:queued?retry:null,queued,rejected:Object.keys(rejected.warehouses).length?rejected:null};
+}

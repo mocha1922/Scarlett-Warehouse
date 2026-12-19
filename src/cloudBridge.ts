@@ -1,3 +1,14 @@
+import {isWarehouseLiveConnected as deviceLive} from './warehouseLive.ts';
+let nextReport=0;
+function deviceHeader(revision?:number|null):Record<string,string> {
+  if (document.hidden || Date.now()<nextReport) return {};
+  try {
+    const id=localStorage.getItem('sgp-browser-id') || crypto.randomUUID();
+    localStorage.setItem('sgp-browser-id',id);
+    nextReport=Date.now()+300000;
+    return {'X-Sync-Device':[id,innerWidth<800?'mobile':'desktop',deviceLive()?'live':'periodic',revision||0].join(':')};
+  } catch { return {}; }
+}
 import { setWarehouseLiveToken } from './warehouseLive.ts';
 import { setRevisionChannel } from './warehouseRevision.ts';
 import { syncServerClockOffset } from './app/core/auditTimestamp.ts';
@@ -850,7 +861,7 @@ export function initCloudBridge(): void {
             {
               method: 'GET',
               signal: AbortSignal.timeout(15000),
-              headers: buildAuthHeaders(authToken, options?.pinToken),
+              headers: {...buildAuthHeaders(authToken, options?.pinToken),...deviceHeader(since)},
             },
             { useEtag: true, dedupKey: 'warehouse_state' }
           );
@@ -1047,7 +1058,7 @@ export function initCloudBridge(): void {
             method: 'PUT',
             headers: {
               'Content-Type': 'application/json',
-              ...buildAuthHeaders(authToken, pinToken),
+              ...buildAuthHeaders(authToken, pinToken), ...deviceHeader(payload.baseRevision),
             },
             body: JSON.stringify(bodyObj),
           });

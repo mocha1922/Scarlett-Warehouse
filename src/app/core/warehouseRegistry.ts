@@ -1,3 +1,4 @@
+import { reconcileCounts, reconcileMovements, recoverableRows } from './directSync.ts';
 import { reviewPrefix, saveReviewDraft, showDraftButton } from './syncReview.ts';
 import { isWarehouseLiveConnected, onWarehouseLiveRevision } from '../../warehouseLive.ts';
 import { hasRevisionChannel, checkWarehouseRevision, setRevisionChannel } from '../../warehouseRevision.ts';
@@ -559,6 +560,10 @@ export function findWarehouseSyncConflict(base, local, remote): string | null {
     for (const collection of ['masuk','keluar']) {
       for (const row of (localCollections[collection]?.upserts || []) as any[]) {
         if (!/^Adjustment DCC |^CYCLE COUNT /.test(String(row.ket || ''))) continue;
+        // The server validates the exact location and count under its revision lock.
+        if (Number.isSafeInteger(row.dccExpectedStock) && row.dccThroughDate !== undefined &&
+            String(row.ket).startsWith('Adjustment DCC ') &&
+            !(base.warehouses[warehouse][collection] || []).some(r=>r.id===row.id)) continue;
         const sku = normSku(row.sku || row.barcode);
         if (stockCollections.some(name => {
           const patch = remoteCollections[name];
@@ -679,6 +684,39 @@ function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: R
   };
 }
 
+// Work from an acknowledged revision, then use the normal authenticated delta writer.
+function resumeTransactions() {
+  const state=appState.sharedSyncState;
+  if (!syncLoopActive || !appState.appAuthEmail || !appState.appAuthStatusCache.authenticated ||
+      state.storageMode!=='postgres' || !state.initialCloudLoaded || !state.lastSyncedSnapshot ||
+      state.pending || state.dirty || state.inFlight || conflictPaused || navigator.onLine===false) return;
+  try {
+    const prefix=reviewPrefix(appState.appAuthEmail,getEffectiveRole());
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(prefix) || localStorage.getItem('checked:'+key)) continue;
+      const draft=JSON.parse(localStorage.getItem(key) || 'null');
+      if (!draft?.delta?.warehouses || draft.serverRevision>state.revision) continue;
+      const {ready,unresolved}=recoverableRows(draft,state.lastSyncedSnapshot);
+      if (!ready.length && !unresolved) { localStorage.setItem('checked:'+key,'1'); continue; }
+      // A rejected batch may contain other independent inserts. Never retry a
+      // single invalid row, otherwise every rejection could create another retry.
+      if (!ready.length || (!draft.reason.startsWith('Perubahan bersamaan di ') &&
+          (!draft.newRows || draft.newRows.length < 2))) continue;
+      for (const {wid,name,row} of ready) {
+        const marker='sent:'+key+':'+JSON.stringify([wid,name,row.id]);
+        if (localStorage.getItem(marker)) continue;
+        const wh=readWarehouseData(wid);
+        if (!Array.isArray(wh[name]) || wh[name].some(r=>r.id===row.id)) continue;
+        wh[name].push(row);
+        writeWarehouseData(wid,wh);
+        localStorage.setItem(marker,'1');
+        triggerRenderOrDefer();
+        return;
+      }
+    }
+  } catch { /* Keep the original if storage is inaccessible. */ }
+}
+
 function isolateRejectedBatch(reason: string, remote: any, owner: string, role: string): boolean {
   const state = appState.sharedSyncState;
   const base = state.lastSyncedSnapshot;
@@ -694,9 +732,18 @@ function isolateRejectedBatch(reason: string, remote: any, owner: string, role: 
   if (!delta?.warehouses || delta.removedWarehouses?.length || delta.warehousesMeta ||
       meta(base.warehousesMeta) !== meta(remote.warehousesMeta) ||
       Object.keys(local.warehouses).some(id => !remote.warehouses[id] || !base.warehouses[id])) return false;
+  const newRows:string[] = [];
+  for (const [wid, patch] of Object.entries(delta.warehouses)) {
+    for (const name of ['masuk','keluar','pindah']) {
+      for (const row of (patch.collections?.[name]?.upserts || []) as any[]) {
+        if (!(base.warehouses[wid][name] || []).some(r=>r.id===row.id))
+          newRows.push(JSON.stringify([wid,name,row.id]));
+      }
+    }
+  }
   try {
     if (!saveReviewDraft(localStorage, reviewPrefix(owner, role), {
-      at: Date.now(), reason, revision: state.revision, serverRevision: remote.revision, delta,
+      at: Date.now(), reason, newRows, revision: state.revision, serverRevision: remote.revision, delta,
     })) return false;
   } catch { return false; }
 
@@ -716,7 +763,7 @@ function isolateRejectedBatch(reason: string, remote: any, owner: string, role: 
   realtimePending = true;
   saveSyncPersistence(true);
   triggerRenderOrDefer();
-  showToast('Paket ditolak server dan disimpan di Tinjau draf. Stok mengikuti server.', 'warn');
+  showToast(reason + '. Transaksi lain yang aman diproses otomatis.', 'warn');
   return true;
 }
 
@@ -861,7 +908,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
     var isFullConflict = Boolean(
       err && (err.status === 409 || err.conflict) && err.latest && Array.isArray(err.latest.warehousesMeta)
     );
-    if (err?.status === 422 && (msg.startsWith('Saldo Cycle Count berubah') || msg.startsWith('Surat Jalan berubah'))) {
+    if (err?.status === 422 && (msg.startsWith('Saldo Cycle Count berubah') || msg.startsWith('Surat Jalan berubah') || /^(Stok tidak cukup|Qty atau lokasi|Transaksi tidak valid)/.test(msg))) {
       if (appState.sharedSyncState.dirty) return;
       if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
           !isolateRejectedBatch(msg, {...baseAtSend, revision: baseRev}, ownerAtSend, roleAtSend)) {
@@ -913,6 +960,11 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
         remoteLatest = { ...remoteLatest, warehouses: Object.fromEntries(
           Object.entries(remoteLatest.warehouses || {}).filter(([id]) => hydratedSetConflict.includes(id))
         ) };
+      }
+      if (conflictBaseSnap) {
+        conflictBaseSnap = cloneJsonSafe(conflictBaseSnap);
+        reconcileMovements(conflictBaseSnap, localSnapConflict, remoteLatest);
+        reconcileCounts(conflictBaseSnap, localSnapConflict, remoteLatest);
       }
       const conflict = conflictBaseSnap && findWarehouseSyncConflict(conflictBaseSnap, localSnapConflict, remoteLatest);
       if (conflict) {
@@ -1023,6 +1075,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
     }
   } finally {
     appState.sharedSyncState.inFlight = false;
+    resumeTransactions();
     updateSyncStatusUI();
     drainRealtimeUpdate();
     if (appState.sharedSyncState.dirty && appState.appAuthStatusCache.authenticated && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
@@ -1250,6 +1303,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     }
   } finally {
     appState.sharedSyncState.inFlight = false;
+    resumeTransactions();
     updateSyncStatusUI();
     drainRealtimeUpdate();
     if (appState.sharedSyncState.dirty && !appState.sharedSyncState.retryTimer) {
@@ -1297,7 +1351,13 @@ export async function hydrateAllWarehousesIfNeeded(): Promise<boolean> {
   var cloud = await waitForCloudBridge(2000);
   if (!cloud || !cloud.warehouse || !cloud.warehouse.getState) return false;
   try {
+    const state = appState.sharedSyncState;
+    const base = state.lastSyncedSnapshot;
+    const authSeq=appState.authTransitionSeq, pinSeq=appState.pinTransitionSeq;
+    const busy = () => authSeq!==appState.authTransitionSeq || pinSeq!==appState.pinTransitionSeq || state.pending || state.inFlight || state.dirty || base !== state.lastSyncedSnapshot;
+    if (busy()) return false;
     var res = await cloud.warehouse.getState(null, appState.appAuthToken || null);
+    if (busy()) return false;
     if (res && Array.isArray(res.warehousesMeta)) {
       applySharedStateLocally(res);
       appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
@@ -1352,7 +1412,7 @@ function scheduleNextPoll(delay?: number) {
       navigator.onLine === false || (state.storageMode === 'firestore' && !state.pending)) return;
 
   const interval = document.hidden ? 90000
-    : isWarehouseLiveConnected() ? 27000
+    : isWarehouseLiveConnected() ? 55000
     : hasRevisionChannel() ? revisionPollDelayMs : adaptivePollDelayMs;
   const jitter = document.hidden ? 15000 : 2000;
   state.pollTimer = setTimeout(async () => {

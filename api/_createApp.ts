@@ -1,3 +1,4 @@
+import {recordDevice,deviceReport} from './_deviceHealth.js';
 import { directDatabaseUrl, streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
 import { createWarehouseLiveToken, publishWarehouseRevision } from './_warehouseLive.js';
@@ -27,7 +28,7 @@ import {
   pgSetNxJson,
 } from './_postgres.js';
 import {
-  getOrComputeWarehouseStockIndex,
+  ledgerError, getOrComputeWarehouseStockIndex,
   invalidateServerStockIndexCache,
   normBarcode,
   normLoc,
@@ -2925,6 +2926,14 @@ export function createApp(options?: CreateAppOptions) {
 
       const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
       const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      if (req.method === 'GET' && req.query.devices === '1') {
+        res.set('Cache-Control','private, no-store');
+        if (effectiveRole !== 'super_admin') { res.sendStatus(403); return; }
+        res.json({devices:await deviceReport()});
+        return;
+      }
+      if (req.get('X-Sync-Device') && getStorageMode()==='postgres')
+        await recordDevice(req.get('X-Sync-Device'),authState.session?.sub || 'operator',effectiveRole).catch(()=>{});
       const sinceRaw = typeof req.query.since === 'string' && req.query.since !== '' ? Number(req.query.since) : NaN;
       const compact = req.query.compact === '1' || req.query.compact === 'true';
       const requestedWarehouseId =
@@ -3520,6 +3529,33 @@ export function createApp(options?: CreateAppOptions) {
     };
   }
 
+  function checkLedger(previous: SharedWarehouseState['warehouses'], next: SharedWarehouseState['warehouses'], delta: WarehouseSnapshotDelta) {
+    for (const [id, patch] of Object.entries(delta.warehouses || {})) {
+      const before = previous[id] || {};
+      const after = next[id];
+      if (!after) continue;
+      let changed = false;
+      for (const name of ['masuk','keluar','pindah']) {
+        const edit = patch.collections?.[name];
+        if (!edit) continue;
+        changed = true;
+        const ids = new Set<string>();
+        for (const row of edit.upserts || []) {
+          if (!isPlainObject(row) || !row.id || ids.has(String(row.id))) return 'Transaksi tidak valid atau ID ganda.';
+          ids.add(String(row.id));
+          if (!row.deleted_at && (!Number.isSafeInteger(Number(row.qty)) || Number(row.qty)<=0 ||
+              (name==='keluar' && !String(row.lok || '').trim()) ||
+              (name==='pindah' && (!row.dari || !row.ke)))) return 'Qty atau lokasi transaksi tidak valid.';
+        }
+      }
+      if (changed) {
+        const error = ledgerError(before,after);
+        if (error) return error;
+      }
+    }
+    return null;
+  }
+
   function checkDccBalances(
     previous: SharedWarehouseState['warehouses'],
     next: SharedWarehouseState['warehouses'],
@@ -3677,7 +3713,7 @@ export function createApp(options?: CreateAppOptions) {
       if (!applied.warehousesMeta.length) {
         return { ok: false, status: 400, error: 'Daftar gudang tidak boleh kosong pada sinkronisasi delta.' };
       }
-      const dccError = checkDccBalances(currentState.warehouses || {}, applied.warehouses, incomingDelta);
+      const dccError = checkDccBalances(currentState.warehouses || {}, applied.warehouses, incomingDelta) || checkLedger(currentState.warehouses || {}, applied.warehouses, incomingDelta);
       if (dccError) return { ok: false, status: 422, error: dccError };
       const sjError = checkSuratJalanApprovals(currentState.warehouses || {}, applied.warehouses, incomingDelta);
       if (sjError) return { ok: false, status: 422, error: sjError };
@@ -3732,7 +3768,7 @@ export function createApp(options?: CreateAppOptions) {
     if (!fullDiff) {
       return { ok: true, noop: true };
     }
-    const dccError = checkDccBalances(currentState.warehouses || {}, bodyData.warehouses, fullDiff);
+    const dccError = checkDccBalances(currentState.warehouses || {}, bodyData.warehouses, fullDiff) || checkLedger(currentState.warehouses || {}, bodyData.warehouses, fullDiff);
     if (dccError) return { ok: false, status: 422, error: dccError };
     const sjError = checkSuratJalanApprovals(currentState.warehouses || {}, bodyData.warehouses, fullDiff);
     if (sjError) return { ok: false, status: 422, error: sjError };
@@ -3789,6 +3825,14 @@ export function createApp(options?: CreateAppOptions) {
 
       const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
       const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      if (req.method === 'GET' && req.query.devices === '1') {
+        res.set('Cache-Control','private, no-store');
+        if (effectiveRole !== 'super_admin') { res.sendStatus(403); return; }
+        res.json({devices:await deviceReport()});
+        return;
+      }
+      if (req.get('X-Sync-Device') && getStorageMode()==='postgres')
+        await recordDevice(req.get('X-Sync-Device'),authState.session?.sub || 'operator',effectiveRole).catch(()=>{});
 
       const parsed = saveWarehouseStateBodySchema.safeParse(req.body);
       if (!parsed.success) {

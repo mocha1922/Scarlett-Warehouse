@@ -1,0 +1,94 @@
+import {stableStringify} from './warehouseDelta.ts';
+
+const movements = ['masuk','keluar','pindah'];
+const metadata = new Set(['updated_at','updated_by','created_at','created_by']);
+const business = row => Object.fromEntries(Object.entries(row).filter(([k])=>!metadata.has(k)));
+const independent = row => row && !row.deleted_at && !row.sjApprovalDocument &&
+  row.dccExpectedStock == null && !/^(Adjustment DCC|CYCLE COUNT)/i.test(row.ket || '') &&
+  !row.ancanthoDone && !row.transferDone && !row.linkedId && !row.transferId;
+
+// Only a server timestamp difference or a disjoint descriptive edit is safe to merge.
+export function reconcileMovements(base, local, remote) {
+  for (const [wid,wh] of Object.entries<any>(local.warehouses || {})) {
+    const prev = base.warehouses?.[wid], latest = remote.warehouses?.[wid];
+    if (!prev || !latest) continue;
+    for (const name of movements) {
+      if (!Array.isArray(wh[name]) || !Array.isArray(latest[name])) continue;
+      const byId = rows => new Map<string,any>((rows || []).map(r=>[r.id,r]));
+      const old = byId(prev[name]), now = byId(latest[name]);
+      wh[name] = wh[name].map(row=>{
+        const was = old.get(row.id), current = now.get(row.id);
+        if (!row.id || !current || !independent(row) || !independent(current)) return row;
+        if (stableStringify(business(row)) === stableStringify(business(current))) return current;
+        if (was && independent(was) && stableStringify(business(was))===stableStringify(business(current))) {
+          Object.assign(was,current);
+          return {...row,created_at:current.created_at,created_by:current.created_by};
+        }
+        return row;
+      });
+    }
+  }
+}
+
+// Recover only ordinary new transactions. Never resurrect deleted IDs, old edits or linked counts.
+export function recoverableRows(draft, snapshot) {
+  const ready:any[] = [];
+  let unresolved = false;
+  for (const [wid,patch] of Object.entries<any>(draft.delta.warehouses || {})) {
+    const wh = snapshot.warehouses[wid];
+    if (!wh || patch.metaMaps || patch.scalars) { unresolved=true; continue; }
+    const names = Object.keys(patch.collections || {}).filter(k=>k!=='auditLogs');
+    if (names.some(n=>!movements.includes(n))) { unresolved=true; continue; }
+    for (const name of names) {
+      const edit=patch.collections[name];
+      if (edit.removes?.length) unresolved=true;
+      const rows=wh[name] || [];
+      for (const row of edit.upserts || []) {
+        const current=rows.find(r=>r.id===row.id);
+        if (current && stableStringify(business(current))===stableStringify(business(row))) continue;
+        const possibleDuplicate=rows.some(r=>['tgl','sku','barcode','lok','dari','ke','qty'].every(k=>String(r[k]??'')===String(row[k]??'')));
+        if (current || possibleDuplicate || !independent(row) || !row.id || !row.sku || !row.tgl ||
+            !Number.isSafeInteger(row.qty) || row.qty<=0 || !row.created_at ||
+            row.created_at!==row.updated_at || row.created_at!==row.tx_at ||
+            (draft.newRows && !draft.newRows.includes(JSON.stringify([wid,name,row.id]))) ||
+            (!draft.newRows && (!draft.reason?.startsWith('Perubahan bersamaan di ') || !row.noDoc)) ||
+            (wh.cutoff && row.tgl<wh.cutoff) || (wh.mode==='all' && row.n!==1)) {
+          unresolved=true; continue;
+        }
+        ready.push({wid,name,row});
+      }
+    }
+  }
+  return {ready,unresolved};
+}
+
+// A cycle session is one JSON record. Different counted lines can still be merged.
+export function reconcileCounts(base,local,remote) {
+  const header = ({items,...rest})=>stableStringify(business(rest));
+  const key = r=>JSON.stringify([r.lok,r.sku,r.barcode,r.exp].map(v=>String(v||'').trim().toUpperCase()));
+  const same=(a,b)=>stableStringify(a)===stableStringify(b);
+  for (const [wid,wh] of Object.entries<any>(local.warehouses || {})) {
+    for (const session of wh.cycleCounts || []) {
+      const was=base.warehouses[wid]?.cycleCounts?.find(s=>s.id===session.id);
+      const current=remote.warehouses[wid]?.cycleCounts?.find(s=>s.id===session.id);
+      if(!session.id || !was || !current || session.deleted_at || header(was)!==header(current) ||
+         header(was)!==header(session) || same(was,session) || same(was,current) ||
+         ![session,was,current].every(s=>Array.isArray(s.items)&&s.items.every(i=>i.id))) continue;
+      const before=new Map<string,any>(was.items.map(i=>[i.id,i]));
+      const result=new Map<string,any>(current.items.map(i=>[i.id,i]));
+      const mine=new Map<string,any>(session.items.map(i=>[i.id,i]));
+      if(before.size!==was.items.length || result.size!==current.items.length || mine.size!==session.items.length) continue;
+      let clash=false;
+      for(const [id,row] of mine) {
+        if(same(row,before.get(id)) || same(row,result.get(id))) continue;
+        if(!same(result.get(id),before.get(id))) { clash=true; break; }
+        result.set(id,row);
+      }
+      const rows=[...result.values()].filter(r=>!r.deleted_at);
+      if(clash || [...before.keys()].some(id=>!mine.has(id)||!result.has(id)) ||
+          new Set(rows.map(key)).size!==rows.length) continue;
+      Object.assign(was,current);
+      session.items=[...result.values()];
+    }
+  }
+}

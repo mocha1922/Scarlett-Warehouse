@@ -23,7 +23,7 @@ export function showDraftButton(prefix: string | null) {
     const keys = Object.keys(localStorage).filter(k => k.startsWith(prefix));
     if (!keys.length) return;
     const pending = keys.filter(k => !localStorage.getItem('checked:' + k)).length;
-    button.textContent = pending ? 'Tinjau draf (' + pending + ')' : 'Arsip draf';
+    button.textContent = pending ? 'Perlu dicek (' + pending + ')' : 'Arsip lokal';
     button.style.display = '';
     button.hidden = false;
     button.onclick = () => {
@@ -35,8 +35,8 @@ export function showDraftButton(prefix: string | null) {
         parent.append(el);
         return el;
       };
-      add('h2','Draf konflik perangkat ini');
-      add('p','Paket ini ditolak server. Periksa riwayat sebelum input ulang agar transaksi tidak ganda. Menandai selesai hanya mengarsipkan draf.');
+      add('h2','Transaksi perlu diperiksa');
+      add('p','Transaksi baru yang aman diproses otomatis. Cek riwayat sebelum mengulang input. Arsip hanya menyimpan catatan di perangkat.');
       add('button','Tutup').onclick = () => dialog.close();
       for (const key of keys) {
         const raw = localStorage.getItem(key);

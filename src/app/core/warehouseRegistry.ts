@@ -694,14 +694,15 @@ function resumeTransactions() {
     const prefix=reviewPrefix(appState.appAuthEmail,getEffectiveRole());
     for (const key of Object.keys(localStorage)) {
       if (!key.startsWith(prefix) || localStorage.getItem('checked:'+key)) continue;
-      const draft=JSON.parse(localStorage.getItem(key) || 'null');
+      let draft;
+      try { draft=JSON.parse(localStorage.getItem(key) || 'null'); } catch { continue; }
       if (!draft?.delta?.warehouses || draft.serverRevision>state.revision) continue;
       const {ready,unresolved}=recoverableRows(draft,state.lastSyncedSnapshot);
       if (!ready.length && !unresolved) { localStorage.setItem('checked:'+key,'1'); continue; }
       // A rejected batch may contain other independent inserts. Never retry a
       // single invalid row, otherwise every rejection could create another retry.
-      if (!ready.length || (!draft.reason.startsWith('Perubahan bersamaan di ') &&
-          (!draft.newRows || draft.newRows.length < 2))) continue;
+      if (!ready.length || (Array.isArray(draft.newRows) && draft.newRows.length < 2 &&
+          !draft.reason?.startsWith('Perubahan bersamaan di '))) continue;
       for (const {wid,name,row} of ready) {
         const marker='sent:'+key+':'+JSON.stringify([wid,name,row.id]);
         if (localStorage.getItem(marker)) continue;

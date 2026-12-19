@@ -36,3 +36,26 @@ test('different DCC lines merge while same line edits remain conflicts',()=>{
  reconcileCounts(base,a,b);assert.deepEqual(a,counts(1,2));assert.deepEqual(base,b);
  const prev=counts(0,0);reconcileCounts(prev,a,counts(2,0));assert.deepEqual(prev,counts(0,0));
 });
+test('legacy CREATE without document or newRows recovers using original ID',()=>{
+ for(const [name,module] of Object.entries({masuk:'BARANG_MASUK',keluar:'BARANG_KELUAR',pindah:'PINDAH_LOKASI'})){
+   const r={...row,noDoc:'',dari:'A',ke:'B'};
+   const event={entityId:r.id,warehouseId:'gp1',module,action:'CREATE'};
+   const d={reason:'Saldo Cycle Count berubah',delta:{warehouses:{gp1:{collections:{[name]:{upserts:[r]},auditLogs:{upserts:[event]}}}}}};
+   const server={warehouses:{gp1:{[name]:[]}}};
+   assert.equal(recoverableRows(d,server).ready[0].row.id,r.id);
+   event.action='DELETE';
+   assert.equal(recoverableRows(d,server).ready.length,0);
+   event.action='CREATE';
+   server.warehouses.gp1[name].push(r);
+   assert.deepEqual(recoverableRows(d,server),{ready:[],unresolved:false});
+ }
+});
+test('legacy bulk ID matches original WIB timestamp only',()=>{
+ const at=Date.parse('2026-12-01T01:20:30Z'),ts='01/12/2026 08:20:30';
+ const r={...row,id:'tx_'+at.toString(36)+'_abcde',noDoc:'',created_at:ts,updated_at:ts,tx_at:ts};
+ const d={...draft([r]),at:at+1000};
+ assert.equal(recoverableRows(d,snap([])).ready.length,1);
+ assert.equal(recoverableRows(d,{warehouses:{gp1:{masuk:[],auditLogs:[{entityId:r.id,action:'DELETE'}]}}}).ready.length,0);
+ d.at+=86400000;
+ assert.equal(recoverableRows(d,snap([])).ready.length,0);
+});

@@ -138,6 +138,35 @@ export function loadSyncMeta() {
 }
 
 
+function archiveAccess() {
+  const wid=appState.W?.cur, auth=appState.authTransitionSeq, pin=appState.pinTransitionSeq;
+  const guard=()=>{
+    const state=appState.sharedSyncState;
+    if (!wid || auth!==appState.authTransitionSeq || pin!==appState.pinTransitionSeq || wid!==appState.W.cur ||
+        !appState.appAuthStatusCache.authenticated) throw Error('Akun atau gudang berubah. Buka ulang arsip.');
+    if (!navigator.onLine || state.storageMode!=='postgres' || !state.initialCloudLoaded ||
+        state.pending || state.dirty || state.inFlight || conflictPaused) throw Error('Tunggu koneksi dan sinkronisasi aktif, lalu cek lagi.');
+  };
+  return {wid,label:appState.W?.list?.find(w=>w.id===wid)?.nama||wid,
+    async read(){
+      guard();
+      const res=await fetch('/api/warehouse/state?compact=1&warehouseId='+encodeURIComponent(wid),{
+        cache:'no-store',signal:AbortSignal.timeout(25000),
+        headers:{'X-App-Auth':appState.appAuthToken||'','X-Pin-Token':appState.pinSessionToken||''}});
+      if(!res.ok) throw Error('Gagal memeriksa server. Cek akun dan koneksi.');
+      const data=await res.json();
+      guard();
+      return data;
+    },
+    async save(payload){
+      guard();
+      const result=await window.__sgpCloud.warehouse.saveState(payload,appState.appAuthToken||null);
+      if(result?.ok && auth===appState.authTransitionSeq && pin===appState.pinTransitionSeq)
+        void pullSharedWarehouseState('revision');
+      return result;
+    }};
+}
+
 export function updateSyncStatusUI() {
   const status = document.getElementById('cloud-sync-status');
   const retry = document.getElementById('cloud-sync-retry');
@@ -145,7 +174,7 @@ export function updateSyncStatusUI() {
 
   const state = appState.sharedSyncState;
   const authenticated = appState.appAuthStatusCache.authenticated;
-  showDraftButton(authenticated && appState.appAuthEmail ? reviewPrefix(appState.appAuthEmail, getEffectiveRole()) : null);
+  showDraftButton(authenticated && appState.appAuthEmail ? reviewPrefix(appState.appAuthEmail, getEffectiveRole()) : null, archiveAccess());
   const offline = navigator.onLine === false;
   let label = isWarehouseLiveConnected() ? 'Live' : 'Sinkron berkala';
   if (offline) label = 'Offline';

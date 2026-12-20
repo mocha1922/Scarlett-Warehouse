@@ -1350,8 +1350,13 @@ export async function hydrateWarehouseIfNeeded(wid?: string): Promise<boolean> {
   if (!cloud || !cloud.warehouse || !cloud.warehouse.getState) return false;
   try {
     const state = appState.sharedSyncState;
+    const base=state.lastSyncedSnapshot;
+    const auth=appState.authTransitionSeq, pin=appState.pinTransitionSeq;
+    const busy=()=>state.inFlight || state.pending || state.dirty || state.pushTimer ||
+      base!==state.lastSyncedSnapshot || auth!==appState.authTransitionSeq || pin!==appState.pinTransitionSeq;
+    if (busy()) return false;
     const res = await cloud.warehouse.getState(null, appState.appAuthToken || null, { warehouseId: targetId });
-    if (state.inFlight || state.pending || state.dirty || state.pushTimer) return false;
+    if (busy() || Number(res?.revision)<state.revision) return false;
     if (res && Array.isArray(res.warehousesMeta) && res.warehouses?.[targetId]) {
       const currentRevision = Number(state.revision || 0);
       // A single warehouse response must not skip revisions for the other warehouses.
@@ -1383,7 +1388,7 @@ export async function hydrateAllWarehousesIfNeeded(): Promise<boolean> {
     const busy = () => authSeq!==appState.authTransitionSeq || pinSeq!==appState.pinTransitionSeq || state.pending || state.inFlight || state.dirty || base !== state.lastSyncedSnapshot;
     if (busy()) return false;
     var res = await cloud.warehouse.getState(null, appState.appAuthToken || null);
-    if (busy()) return false;
+    if (busy() || Number(res?.revision)<state.revision) return false;
     if (res && Array.isArray(res.warehousesMeta)) {
       applySharedStateLocally(res);
       appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;

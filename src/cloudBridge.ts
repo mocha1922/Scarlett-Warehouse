@@ -352,11 +352,24 @@ const shortGetTtlCache = new Map<string, { expiresAt: number; data: unknown }>()
 let pinTokenProvider: (() => string | null) | null = null;
 const uiCacheClearCallbacks = new Set<() => void>();
 
+// An expired search should neither retain its payload indefinitely nor be
+// reinserted by a request that started before the next stock mutation.
+let cacheGeneration = 0;
+function rememberResponse(key:string,entry:{expiresAt:number;data:unknown},generation:number) {
+  if (generation!==cacheGeneration) return;
+  const now=Date.now();
+  for (const [k,v] of shortGetTtlCache) if (v.expiresAt<=now) shortGetTtlCache.delete(k);
+  if (shortGetTtlCache.size>=40) shortGetTtlCache.delete(shortGetTtlCache.keys().next().value!);
+  shortGetTtlCache.set(key,entry);
+}
+
 export function registerUiCacheClearer(fn: () => void): void {
   uiCacheClearCallbacks.add(fn);
 }
 
 export function clearAllClientCaches(): void {
+  cacheGeneration++;
+  inflightGetMap.clear();
   etagResponseCache.clear();
   shortGetTtlCache.clear();
   for (const cb of uiCacheClearCallbacks) {
@@ -373,6 +386,8 @@ function clearBridgeCaches(prefix?: string): void {
     clearAllClientCaches();
     return;
   }
+  cacheGeneration++;
+  for (const k of inflightGetMap.keys()) if (k.includes(prefix)) inflightGetMap.delete(k);
   for (const k of etagResponseCache.keys()) {
     if (k.includes(prefix)) etagResponseCache.delete(k);
   }
@@ -395,6 +410,7 @@ async function requestJson<T>(url: string, init?: RequestInit, opts?: RequestJso
     }
   }
 
+  const generation=cacheGeneration;
   const runFetch = async (): Promise<T> => {
     const reqHeaders: Record<string, string> = {
       'X-Requested-With': 'XMLHttpRequest',
@@ -468,10 +484,10 @@ async function requestJson<T>(url: string, init?: RequestInit, opts?: RequestJso
       throw err;
     }
 
-    if (method === 'GET' && opts?.useEtag) {
+    if (generation===cacheGeneration && method === 'GET' && opts?.useEtag) {
       const etag = res.headers.get('ETag');
       if (etag) {
-        if (etagResponseCache.size > 40) {
+        if (etagResponseCache.size >= 40) {
           const oldest = etagResponseCache.keys().next().value;
           if (oldest !== undefined) etagResponseCache.delete(oldest);
         }
@@ -484,7 +500,7 @@ async function requestJson<T>(url: string, init?: RequestInit, opts?: RequestJso
 
   if (method === 'GET' && opts?.dedupKey) {
     const p = runFetch().finally(() => {
-      inflightGetMap.delete(cacheKey);
+      if (inflightGetMap.get(cacheKey)===p) inflightGetMap.delete(cacheKey);
     });
     inflightGetMap.set(cacheKey, p);
     return p;
@@ -566,6 +582,7 @@ export function initCloudBridge(): void {
           productionEnvReady?: boolean;
           missingEnvVars?: string[];
         };
+        const generation=cacheGeneration;
         const ttlKey = `auth_status|${tokenScopeKey(authToken, 'cookie')}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
@@ -579,7 +596,7 @@ export function initCloudBridge(): void {
           },
           { dedupKey: 'auth_status' }
         );
-        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 5000, data: res });
+        rememberResponse(ttlKey, { expiresAt: Date.now() + 5000, data: res },generation);
         return res;
       },
 
@@ -761,6 +778,7 @@ export function initCloudBridge(): void {
             sessionValid: boolean;
             sessionRole: 'admin' | 'super_admin' | null;
           };
+          const generation=cacheGeneration;
           const ttlKey = `pin_status|${tokenScopeKey(authToken, 'cookie')}|${tokenScopeKey(pinToken, '')}`;
           const hit = shortGetTtlCache.get(ttlKey);
           if (hit && Date.now() < hit.expiresAt) {
@@ -774,7 +792,7 @@ export function initCloudBridge(): void {
             },
             { dedupKey: 'pin_status' }
           );
-          shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 5000, data: res });
+          rememberResponse(ttlKey, { expiresAt: Date.now() + 5000, data: res },generation);
           return res;
         }
         const st = await getFirestorePinStatus();
@@ -900,7 +918,8 @@ export function initCloudBridge(): void {
         if (params.q) sp.set('q', params.q);
         if (params.fields && params.fields.length > 0) sp.set('fields', params.fields.join(','));
         const url = `/api/warehouse/stock-active?${sp.toString()}`;
-        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${url}`;
+        const generation=cacheGeneration;
+        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${tokenScopeKey(pinTokenProvider?.(), 'nopin')}|${url}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as StockActivePageResponse;
@@ -913,7 +932,7 @@ export function initCloudBridge(): void {
           },
           { useEtag: true, dedupKey: 'stock_active' }
         );
-        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 20000, data: res });
+        rememberResponse(ttlKey, { expiresAt: Date.now() + 20000, data: res },generation);
         return res;
       },
 
@@ -933,7 +952,8 @@ export function initCloudBridge(): void {
         sp.set('includeLocations', params.includeLocations ? '1' : '0');
         if (params.fields && params.fields.length > 0) sp.set('fields', params.fields.join(','));
         const url = `/api/warehouse/all-stock?${sp.toString()}`;
-        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${url}`;
+        const generation=cacheGeneration;
+        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${tokenScopeKey(pinTokenProvider?.(), 'nopin')}|${url}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as AllStockSkuPageResponse;
@@ -946,7 +966,7 @@ export function initCloudBridge(): void {
           },
           { useEtag: true, dedupKey: 'all_stock_sku' }
         );
-        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 20000, data: res });
+        rememberResponse(ttlKey, { expiresAt: Date.now() + 20000, data: res },generation);
         return res;
       },
 
@@ -960,7 +980,8 @@ export function initCloudBridge(): void {
         if (typeof params.limit === 'number') sp.set('limit', String(params.limit));
         if (params.q) sp.set('q', params.q);
         const url = `/api/warehouse/all-stock?${sp.toString()}`;
-        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${url}`;
+        const generation=cacheGeneration;
+        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${tokenScopeKey(pinTokenProvider?.(), 'nopin')}|${url}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as AllWarehousesMatrixPageResponse;
@@ -973,7 +994,7 @@ export function initCloudBridge(): void {
           },
           { useEtag: true, dedupKey: 'all_stock_matrix' }
         );
-        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 20000, data: res });
+        rememberResponse(ttlKey, { expiresAt: Date.now() + 20000, data: res },generation);
         return res;
       },
 
@@ -985,7 +1006,8 @@ export function initCloudBridge(): void {
         if (params.warehouseId) sp.set('warehouseId', params.warehouseId);
         if (params.include && params.include.length > 0) sp.set('include', params.include.join(','));
         const url = `/api/warehouse/master-meta?${sp.toString()}`;
-        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${url}`;
+        const generation=cacheGeneration;
+        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${tokenScopeKey(pinTokenProvider?.(), 'nopin')}|${url}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as MasterMetaResponse;
@@ -998,7 +1020,7 @@ export function initCloudBridge(): void {
           },
           { useEtag: true, dedupKey: 'master_meta' }
         );
-        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 60000, data: res });
+        rememberResponse(ttlKey, { expiresAt: Date.now() + 60000, data: res },generation);
         return res;
       },
 

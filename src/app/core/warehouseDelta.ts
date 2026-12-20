@@ -1,3 +1,4 @@
+import {sameSyncValue} from './syncEquality.ts';
 import { normBarcode, normLoc, normSku } from '../utils/format.ts';
 
 export interface WarehouseMetaLike {
@@ -88,23 +89,19 @@ function computeCollectionPatch(
   collectionKey: string,
   allowDeletes: boolean
 ): CollectionPatch | null {
-  const prevMap = new Map<string, string>();
+  if (prevArr === nextArr) return null;
+  const prevMap = new Map<string,unknown>();
   for (const item of Array.isArray(prevArr) ? prevArr : []) {
-    const k = clientDeltaRecordKey(collectionKey, item);
-    if (!k) continue;
-    prevMap.set(k, stableStringify(item));
+    const k = clientDeltaRecordKey(collectionKey,item);
+    if (k) prevMap.set(k,item);
   }
-
-  const nextKeys = new Set<string>();
+  const nextKeys = allowDeletes ? new Set<string>() : null;
   const upserts: unknown[] = [];
   for (const item of Array.isArray(nextArr) ? nextArr : []) {
-    const k = clientDeltaRecordKey(collectionKey, item);
+    const k = clientDeltaRecordKey(collectionKey,item);
     if (!k) continue;
-    const json = stableStringify(item);
-    nextKeys.add(k);
-    if (prevMap.get(k) !== json) {
-      upserts.push(item);
-    }
+    nextKeys?.add(k);
+    if (!sameSyncValue(prevMap.get(k),item)) upserts.push(item);
   }
 
   const removes: string[] = [];
@@ -219,6 +216,7 @@ export function computeClientSnapshotDelta(
 
   const warehousePatches: Record<string, WarehousePatch> = {};
   for (const [wid, rawNextWh] of Object.entries(nextWhs)) {
+    if (rawNextWh === prevWhs?.[wid]) continue;
     const nextWh = isPlainObject(rawNextWh) ? rawNextWh : {};
     const prevWh = isPlainObject(prevWhs[wid]) ? prevWhs[wid] : {};
     const whPatch: WarehousePatch = {};

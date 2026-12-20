@@ -455,13 +455,18 @@ export async function pgCasWarehouseStateWithDelta<
     }
 
     const nextState = decision.nextState;
-    await client.query(
-      `INSERT INTO sgp_store (key, value, updated_at)
-       VALUES ($1, $2::jsonb, NOW())
-       ON CONFLICT (key) DO UPDATE
-       SET value = EXCLUDED.value, updated_at = NOW()`,
+    // FOR UPDATE cannot lock a missing row. Only one first writer may insert.
+    const write = await client.query(
+      stateRes.rows.length
+        ? 'UPDATE sgp_store SET value = $2::jsonb, updated_at = NOW() WHERE key = $1'
+        : 'INSERT INTO sgp_store (key,value,updated_at) VALUES ($1,$2::jsonb,NOW()) ON CONFLICT (key) DO NOTHING',
       [stateKey, JSON.stringify(nextState)]
     );
+    if (write.rowCount !== 1) {
+      await client.query('ROLLBACK');
+      inTx = false;
+      return { ok: false, conflict: true, latestState: null };
+    }
 
     if (decision.deltaEntry) {
       const maxEntries = Math.max(1, decision.maxDeltaEntries || 180);

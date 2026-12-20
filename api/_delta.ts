@@ -1,3 +1,4 @@
+import {sameSyncValue} from '../src/app/core/syncEquality.ts';
 export interface WarehouseMetaLike {
   id: string;
   nama: string;
@@ -106,30 +107,25 @@ export function computeCollectionPatch(
   collectionKey: string,
   allowDeletes = true
 ): CollectionPatch | null {
-  const prevMap = new Map<string, { item: unknown; json: string }>();
+  if (prevArr === nextArr) return null;
+  const prevMap = new Map<string,unknown>();
   for (const item of Array.isArray(prevArr) ? prevArr : []) {
-    const k = deltaRecordKey(collectionKey, item);
-    if (!k) continue;
-    prevMap.set(k, { item, json: stableStringify(item) });
+    const k = deltaRecordKey(collectionKey,item);
+    if (k) prevMap.set(k,item);
   }
-
-  const nextMap = new Map<string, { item: unknown; json: string }>();
+  const nextKeys = allowDeletes ? new Set<string>() : null;
   const upserts: unknown[] = [];
   for (const item of Array.isArray(nextArr) ? nextArr : []) {
-    const k = deltaRecordKey(collectionKey, item);
+    const k = deltaRecordKey(collectionKey,item);
     if (!k) continue;
-    const json = stableStringify(item);
-    nextMap.set(k, { item, json });
-    const prev = prevMap.get(k);
-    if (!prev || prev.json !== json) {
-      upserts.push(item);
-    }
+    nextKeys?.add(k);
+    if (!sameSyncValue(prevMap.get(k),item)) upserts.push(item);
   }
 
   const removes: string[] = [];
   if (allowDeletes) {
     for (const k of prevMap.keys()) {
-      if (!nextMap.has(k)) {
+      if (!nextKeys.has(k)) {
         removes.push(k);
       }
     }
@@ -240,6 +236,7 @@ export function computeSnapshotDelta(
 
   const warehousePatches: Record<string, WarehousePatch> = {};
   for (const [wid, rawNextWh] of Object.entries(nextWarehouses || {})) {
+    if (rawNextWh === prevWarehouses?.[wid]) continue;
     const nextWh = isPlainObject(rawNextWh) ? rawNextWh : {};
     const prevWh = isPlainObject(prevWarehouses?.[wid]) ? prevWarehouses[wid] : {};
     const whPatch: WarehousePatch = {};

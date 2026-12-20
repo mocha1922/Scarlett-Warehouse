@@ -45,7 +45,7 @@ export function showDraftButton(prefix: string | null, access?: any) {
         add('strong','Barang Masuk · '+access.label,panel);
         const check=add('button','Cek Barang Masuk',panel) as HTMLButtonElement;
         check.className='btn';check.style.margin='8px';
-        const message=add('p','Termasuk arsip yang sudah ditandai selesai. Cek daftar sebelum upload.',panel);
+        const message=add('p','Barang Masuk yang valid diunggah otomatis. Cek server untuk melihat hasil atau mencoba ulang.',panel);
         message.setAttribute('role','status');
         const preview=add('div','',panel);
         check.onclick=async()=>{

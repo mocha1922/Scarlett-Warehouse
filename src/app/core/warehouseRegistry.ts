@@ -1,3 +1,4 @@
+import {inboundBatch,submitInbound} from './archiveInbound.ts';
 import { partitionRejected, reconcileCounts, reconcileMovements, recoverableRows } from './directSync.ts';
 import { reviewPrefix, saveReviewDraft, showDraftButton } from './syncReview.ts';
 import { isWarehouseLiveConnected, onWarehouseLiveRevision } from '../../warehouseLive.ts';
@@ -713,6 +714,70 @@ function stripAuditLogsFromSnapshot(snap: { warehousesMeta: any[]; warehouses: R
   };
 }
 
+let archiveBusy=false;
+let archiveScan='';
+let archiveFailures=0;
+let archiveNextTry=0;
+
+function uploadArchivedInbound(prefix:string,state:any):boolean {
+  if(archiveBusy) return true;
+  if(document.hidden || state.lastError || !state.revision || state.pushTimer || state.retryTimer ||
+     Date.now()<archiveNextTry || !window.__sgpCloud?.warehouse?.saveState) return false;
+  const snapshot=state.lastSyncedSnapshot;
+  const ids=Object.keys(snapshot.warehouses||{}).sort();
+  const keys=Object.keys(localStorage).filter(k=>k.startsWith(prefix)||k.startsWith('rejected:'+prefix));
+  if(!keys.length) return false;
+  const signature=JSON.stringify([prefix,ids,keys]);
+  if(signature===archiveScan) return false;
+  for(const wid of ids){
+    const wh=snapshot.warehouses[wid];
+    if(!Array.isArray(wh?.masuk)) continue;
+    const {ready,complete}=inboundBatch(localStorage,prefix,wid,wh,state.revision);
+    for(const key of complete){
+      localStorage.setItem('inbound-ok:'+key,'1');
+      localStorage.setItem('checked:'+key,'1');
+    }
+    if(!ready.length) continue;
+    const startedAtRevision=state.revision;
+    const auth=appState.authTransitionSeq,pin=appState.pinTransitionSeq;
+    const active=()=>syncLoopActive && auth===appState.authTransitionSeq && pin===appState.pinTransitionSeq &&
+      prefix===reviewPrefix(appState.appAuthEmail,getEffectiveRole());
+    archiveBusy=true;
+    let pull=false;
+    void submitInbound(ready,state.revision,wid,payload=>
+      window.__sgpCloud.warehouse.saveState(payload,appState.appAuthToken||null)
+    ).then(count=>{
+      if(!active()) return;
+      archiveFailures=archiveNextTry=0;
+      pull=true;
+      showToast(count+' transaksi Barang Masuk dari arsip tersimpan di server.','ok');
+    }).catch(err=>{
+      if(!active()) return;
+      archiveFailures++;
+      if(err?.status===409 && archiveFailures<=2) pull=true;
+      else if([400,403,422].includes(err?.status)){
+        archiveScan=signature;
+        showToast('Sebagian arsip perlu diperiksa. Buka Arsip Lokal untuk melihat detail.','warn');
+      } else {
+        archiveNextTry=Date.now()+Math.min(300000,5000*2**Math.min(archiveFailures,6));
+      }
+    }).finally(()=>{
+      archiveBusy=false;
+      if(!active()) return;
+      if(pull && state.revision>startedAtRevision) {
+        resumeTransactions();
+      } else if(pull) {
+        realtimePending=true;
+        drainRealtimeUpdate();
+      }
+    });
+    return true;
+  }
+  archiveNextTry=0;
+  archiveScan=signature;
+  return false;
+}
+
 // Work from an acknowledged revision, then use the normal authenticated delta writer.
 function resumeTransactions() {
   const state=appState.sharedSyncState;
@@ -721,11 +786,15 @@ function resumeTransactions() {
       state.pending || state.dirty || state.inFlight || conflictPaused || navigator.onLine===false) return;
   try {
     const prefix=reviewPrefix(appState.appAuthEmail,getEffectiveRole());
+    if(uploadArchivedInbound(prefix,state)) return;
     for (const key of Object.keys(localStorage)) {
       if (!key.startsWith(prefix) || localStorage.getItem('checked:'+key)) continue;
       let draft;
       try { draft=JSON.parse(localStorage.getItem(key) || 'null'); } catch { continue; }
       if (!draft?.delta?.warehouses || draft.serverRevision>state.revision) continue;
+      // Ordinary inbound records are handled by the batch planner, even for
+      // archived keys. Do not scan the full inbound history again per row.
+      if(!Object.values<any>(draft.delta.warehouses).some(p=>p.collections?.keluar || p.collections?.pindah)) continue;
       const {ready,unresolved}=recoverableRows(draft,state.lastSyncedSnapshot);
       if (!ready.length && !unresolved) { localStorage.setItem('checked:'+key,'1'); continue; }
       // A rejected batch may contain other independent inserts. Never retry a
@@ -733,6 +802,7 @@ function resumeTransactions() {
       if (!ready.length || (Array.isArray(draft.newRows) && draft.newRows.length < 2 &&
           !draft.reason?.startsWith('Perubahan bersamaan di '))) continue;
       for (const {wid,name,row} of ready) {
+        if(name==='masuk') continue; // handled across archives as a single revision-checked batch
         const marker='sent:'+key+':'+JSON.stringify([wid,name,row.id]);
         if (localStorage.getItem(marker)) continue;
         const wh=readWarehouseData(wid);
@@ -1364,6 +1434,7 @@ export async function hydrateWarehouseIfNeeded(wid?: string): Promise<boolean> {
         ? { ...res, revision: Math.min(currentRevision, Number(res.revision || 0)) }
         : res);
       state.lastSyncedSnapshot = state.snapshot;
+      resumeTransactions();
       triggerRenderOrDefer();
       if (res.partialWarehouses && Number(res.revision) > currentRevision) void pullSharedWarehouseState('revision');
       return true;
@@ -1392,6 +1463,7 @@ export async function hydrateAllWarehousesIfNeeded(): Promise<boolean> {
     if (res && Array.isArray(res.warehousesMeta)) {
       applySharedStateLocally(res);
       appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
+      resumeTransactions();
       triggerRenderOrDefer();
       return true;
     }
@@ -1468,6 +1540,7 @@ function scheduleNextPoll(delay?: number) {
           revisionPollDelayMs = REVISION_POLL_MIN_MS;
           await pullSharedWarehouseState('revision');
         } else {
+          if(archiveNextTry && Date.now()>=archiveNextTry) resumeTransactions();
           revisionPollDelayMs = Math.min(REVISION_POLL_MAX_MS, revisionPollDelayMs + 1000);
         }
       }
@@ -1490,11 +1563,14 @@ export function refreshSharedSyncSchedule(event: 'visibility' | 'online' | 'offl
   }
   if (navigator.onLine === false) return;
   if (event === 'online') {
+    archiveNextTry=0;
+    resumeTransactions();
     scheduleNextPoll(0);
   } else if (document.hidden) {
     flushSharedSyncPush();
     scheduleNextPoll();
   } else {
+    resumeTransactions();
     // Returning to a tab shortly after a check should not create a second request.
     drainRealtimeUpdate();
     scheduleNextPoll(Math.max(0, REVISION_POLL_MIN_MS - (Date.now() - Math.max(lastPollAt, lastAuthenticatedReadAttemptAt))));
@@ -1504,6 +1580,8 @@ export function refreshSharedSyncSchedule(event: 'visibility' | 'online' | 'offl
 export function startSharedSyncLoop() {
   stopSharedSyncLoop(false);
   syncLoopActive = true;
+  archiveScan='';
+  archiveFailures=archiveNextTry=0;
   onWarehouseLiveRevision(revision => {
     liveRevision = Math.max(liveRevision, revision);
     drainRealtimeUpdate();

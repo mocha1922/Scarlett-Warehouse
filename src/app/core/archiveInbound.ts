@@ -60,3 +60,46 @@ export async function submitInbound(plan:any[],revision:number,wid:string,save:F
   if(!response?.ok || !(response.revision>revision)) throw Error('Belum terkonfirmasi. Cek server lagi.');
   return upserts.length;
 }
+
+// Scope recovery to the authenticated operator and hydrated warehouse. 'checked'
+// is a UI acknowledgement, not evidence of persistence on the server.
+export function inboundBatch(storage:Storage,prefix:string,wid:string,wh:any,revision:number) {
+  const entries:any[]=[];
+  const blocked=new Set<string>();
+  const sources=new Map<string,string[]>();
+  const complete:string[]=[];
+  const known=new Map<string,any>();
+  for(const key of Object.keys(storage)){
+    if(!key.startsWith(prefix) && !key.startsWith('rejected:'+prefix)) continue;
+    if(storage.getItem('inbound-ok:'+key)) continue;
+    let draft:any;
+    try {draft=JSON.parse(storage.getItem(key)||'null');} catch {continue;}
+    const patch=draft?.delta?.warehouses?.[wid];
+    const c=patch?.collections;
+    const rows=c?.masuk?.upserts;
+    if(!Array.isArray(rows)||!rows.length || rows.some(r=>!r?.id) || draft.serverRevision>revision) continue;
+    const linked=patch.scalars || c.cycleCounts || c.batches || c.inboundRegister || c.masuk.removes?.length;
+    for(const r of rows){
+      if(linked || r.transferDone || (c.master && !wh.master?.some(m=>!m.deleted_at && m.sku===r.sku && m.barcode===r.barcode)) ||
+         ((patch.metaMaps || c.lokasi) && r.lok && !wh.lokasi?.includes(r.lok))) blocked.add(r.id);
+      const prev=known.get(r.id);
+      if(prev && !same(prev,r,[...details,'ket','batch','by'])) blocked.add(r.id);
+      known.set(r.id,r);
+      if(!sources.has(r.id)) sources.set(r.id,[]);
+      sources.get(r.id)!.push(key);
+    }
+    if(Object.keys(draft.delta.warehouses).length===1 && Object.keys(c).every(n=>n==='masuk'||n==='auditLogs') &&
+       !patch.metaMaps && !linked) complete.push(key);
+    entries.push(draft);
+  }
+  if(!entries.length) return {ready:[],complete:[]};
+  const plan=planInbound(entries,wid,wh);
+  const unfinished=new Set<string>();
+  const ready:any[]=[];
+  for(const item of plan){
+    if(item.status!=='Sudah masuk server' || blocked.has(item.row.id))
+      for(const key of sources.get(item.row.id)||[]) unfinished.add(key);
+    if(!item.status && !blocked.has(item.row.id) && ready.length<100) ready.push(item);
+  }
+  return {ready,complete:complete.filter(k=>!unfinished.has(k))};
+}

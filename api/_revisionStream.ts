@@ -10,8 +10,21 @@ const subscribers = new Set<Response>();
 let listener: Client | undefined;
 let ready: Promise<void> | undefined;
 
+// Coalesce simultaneous handshakes on the same LISTEN session only.
+// Remember notifications arriving during the read to cover late subscribers.
+let joining:Promise<number>|undefined;
+let observed=0;
+function initialRevision(current:()=>Promise<number>){
+  if(joining) return joining;
+  const pending=current().finally(()=>{ if(joining===pending) joining=undefined; });
+  joining=pending;
+  return pending;
+}
+
 function disconnect(client: Client) {
   if (client !== listener) return;
+  joining=undefined;
+  observed=0;
   listener = undefined;
   ready = undefined;
   void client.end().catch(() => {});
@@ -27,6 +40,9 @@ function listen() {
   client.on('end', () => disconnect(client));
   client.on('notification', ({payload}) => {
     if (listener !== client || !payload || !/^\d+$/.test(payload)) return;
+    const revision=Number(payload);
+    if(!Number.isSafeInteger(revision)) return;
+    observed=Math.max(observed,revision);
     for (const res of subscribers) {
       if (!res.write('data: ' + payload + '\n\n')) res.end();
     }
@@ -73,7 +89,8 @@ export async function streamRevisions(res: Response, current: () => Promise<numb
   try {
     await listen();
     // Catch commits between snapshot load and LISTEN, including reconnects.
-    const revision = await current();
+    if (!subscribers.has(res)) return;
+    const revision = Math.max(await initialRevision(current),observed);
     if (subscribers.has(res)) res.write('data: ' + revision + '\n\n');
   } catch {
     res.end();

@@ -1,3 +1,7 @@
+import {shareRevisionStream} from './liveTabs.ts';
+let shared:ReturnType<typeof shareRevisionStream>=null;
+let following=false;
+let streamRevision:number|null=null;
 const CHANNEL = 'scarlett:warehouse-revision';
 let liveToken = '';
 let source: EventSource | null = null;
@@ -9,7 +13,7 @@ let onStatus: (() => void) | undefined;
 let watchdog: ReturnType<typeof setTimeout> | undefined;
 
 export function isWarehouseLiveConnected(): boolean {
-  return confirmed && source?.readyState === 1;
+  return following || (confirmed && source?.readyState === 1);
 }
 
 function closeStream() {
@@ -18,6 +22,8 @@ function closeStream() {
   retry = undefined;
   source?.close();
   source = null;
+  streamRevision=null;
+  shared?.publish(null);
   if (confirmed) {
     confirmed = false;
     onStatus?.();
@@ -57,12 +63,18 @@ function connect() {
     }, 55000);
   }
   armWatchdog();
-  stream.addEventListener('heartbeat', armWatchdog);
+  stream.addEventListener('heartbeat', () => {
+    if(source!==stream) return;
+    armWatchdog();
+    shared?.publish(streamRevision);
+  });
   stream.onmessage = event => {
     if (source !== stream || !/^\d+$/.test(event.data)) return;
     const revision = Number(event.data);
     if (!Number.isSafeInteger(revision)) return;
     armWatchdog();
+    streamRevision=revision;
+    shared?.publish(revision);
     if (!confirmed) {
       confirmed = true;
       onStatus?.();
@@ -72,17 +84,35 @@ function connect() {
   };
 }
 
+function suspend(){
+  shared?.close();
+  shared=null;
+  closeStream();
+  if(following){ following=false; onStatus?.(); }
+}
+
 function resume() {
-  if (document.hidden || navigator.onLine === false) closeStream();
-  else connect();
+  if (document.hidden || navigator.onLine === false) { suspend(); return; }
+  if (!liveToken || !onRevision || shared || source || retry) return;
+  if (liveToken.startsWith('pg-') && typeof EventSource!=='undefined') {
+    try {
+      shared=shareRevisionStream(connect,revision=>{
+        const wasFollowing=following;
+        following=revision!==null;
+        if(wasFollowing!==following) onStatus?.();
+        if(revision!==null && revision>0) onRevision?.(revision);
+      });
+    } catch { shared=null; }
+  }
+  if(!shared) connect();
 }
 
 export function setWarehouseLiveToken(token: string | null) {
   const next = onRevision ? token || '' : '';
   if (next === liveToken) return;
-  closeStream();
+  suspend();
   liveToken = next;
-  connect();
+  resume();
 }
 
 export function onWarehouseLiveRevision(listener: ((revision: number) => void) | null, status?: () => void) {
@@ -94,12 +124,12 @@ export function onWarehouseLiveRevision(listener: ((revision: number) => void) |
   }
   if (listener) {
     document.addEventListener('visibilitychange', resume);
-    window.addEventListener('pagehide', closeStream);
+    window.addEventListener('pagehide', suspend);
     resume();
   } else {
     document.removeEventListener('visibilitychange', resume);
-    window.removeEventListener('pagehide', closeStream);
-    closeStream();
+    window.removeEventListener('pagehide', suspend);
+    suspend();
     liveToken = '';
     delay = 5000;
   }

@@ -35,12 +35,29 @@ export function bindOccupancy(root: HTMLElement, warehouse: string, master: stri
     const matches = locations.filter(l =>
       (view.filter === 'total' || l.filled === (view.filter === 'filled')) && l.search.includes(q));
     panel.querySelector('output').textContent = fmtNum(matches.length) + ' lokasi';
-    panel.querySelector('.capacity-results').innerHTML = matches.map(l =>
-      '<article><strong>' + esc(l.code) + '</strong> · ' + (l.filled ? 'Terisi' : 'Kosong') +
-      (l.minus ? '<div class="badge badge-warning">Perlu cek · stok minus</div>' : '') +
-      l.items.map(i => '<div class="capacity-product"><span>' + esc(i.sku) + ' · ' + esc(i.nama) +
-        '</span><b class="num">' + fmtNum(i.qty) + ' PCS</b></div>').join('') + '</article>'
-    ).join('') || '<p class="muted">Tidak ada lokasi yang cocok.</p>';
+    const results = panel.querySelector<HTMLElement>('.capacity-results');
+    results.scrollTop = 0;
+    if (!matches.length) {
+      results.innerHTML = '<p class="muted">Tidak ada lokasi yang cocok.</p>';
+      return;
+    }
+    const body = matches.map(l => {
+      const status = l.filled ? 'Terisi' : 'Kosong';
+      const items = l.items.length ? l.items : [null];
+      return items.map(item => `
+        <tr>
+          <td><strong>${esc(l.code)}</strong></td>
+          <td><span class="badge ${l.filled ? 'badge-ok' : 'badge-neutral'}">${status}</span></td>
+          <td>${esc(item?.sku || '—')}</td>
+          <td>${esc(item?.nama || '—')}</td>
+          <td class="right num">${item && item.qty < 0
+            ? '<span class="badge badge-err">Perlu cek · ' + fmtNum(item.qty) + '</span>'
+            : fmtNum(item?.qty ?? 0)}</td>
+        </tr>`).join('');
+    }).join('');
+    results.innerHTML = '<table aria-label="Stok per lokasi"><thead><tr>' +
+      '<th>Lokasi</th><th>Status</th><th>SKU</th><th>Nama barang</th><th class="right">Qty (PCS)</th>' +
+      '</tr></thead><tbody>' + body + '</tbody></table>';
   }
 
   function show(filter: Filter | null) {
@@ -56,7 +73,7 @@ export function bindOccupancy(root: HTMLElement, warehouse: string, master: stri
     panel.innerHTML = '<div class="card-header"><h2 class="card-title">' + title +
       '</h2><button type="button" class="btn btn-sm">Tutup</button></div>' +
       '<input class="input" id="capacity-query" type="search" aria-label="Cari lokasi atau produk" placeholder="Cari lokasi, SKU, barcode, atau nama barang">' +
-      '<output></output><div class="capacity-results"></div>';
+      '<output></output><div class="capacity-results table-wrap"></div>';
     panel.querySelector('button').onclick = () => {
       root.querySelector<HTMLButtonElement>('[data-capacity="' + filter + '"]')?.focus();
       show(null);

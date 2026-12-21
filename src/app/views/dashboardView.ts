@@ -1,3 +1,4 @@
+import { bindOccupancy } from './occupancy.ts';
 import './dashboardView.css';
 import {
   filterActiveRecords,
@@ -49,9 +50,9 @@ export function renderDashboard(root, d, an) {
       '<div class="card-header"><h2 class="card-title" id="dash-occupancy-title">Kapasitas Lokasi</h2>' +
       (total ? '<span class="badge badge-neutral">' + fmtNum(percent) + '% terisi</span>' : '') + '</div>' +
       '<div class="occupancy-counts">' +
-        '<div><span class="muted">Lokasi Terisi</span><strong class="num" id="dash-occupancy-filled">' + fmtNum(filled) + '</strong></div>' +
-        '<div><span class="muted">Lokasi Kosong</span><strong class="num" id="dash-occupancy-empty">' + fmtNum(empty) + '</strong></div>' +
-        '<div><span class="muted">Total Lokasi</span><strong class="num" id="dash-occupancy-total">' + fmtNum(total) + '</strong></div>' +
+        '<button type="button" data-capacity="filled" aria-expanded="false" aria-controls="capacity-list"><span class="muted">Lokasi Terisi</span><strong class="num" id="dash-occupancy-filled">' + fmtNum(filled) + '</strong></button>' +
+        '<button type="button" data-capacity="empty" aria-expanded="false" aria-controls="capacity-list"><span class="muted">Lokasi Kosong</span><strong class="num" id="dash-occupancy-empty">' + fmtNum(empty) + '</strong></button>' +
+        '<button type="button" data-capacity="total" aria-expanded="false" aria-controls="capacity-list"><span class="muted">Total Lokasi</span><strong class="num" id="dash-occupancy-total">' + fmtNum(total) + '</strong></button>' +
       '</div>' +
       (total ? '<progress class="occupancy-progress" aria-label="Proporsi lokasi terisi" value="' + filled + '" max="' + total + '"></progress>' :
         '<p class="muted" style="margin:10px 0 0">Master Lokasi belum diisi.</p>') +
@@ -121,6 +122,7 @@ export function renderDashboard(root, d, an) {
       '<span><strong>'+esc(item.label)+'</strong><small>'+esc(item.detail)+'</small></span>' +
       '<span class="dashboard-queue-count">'+fmtNum(item.count)+'</span></button>'
     ).join('')+'</div></section>'+occupancy+'</div>';
+  if (occupancy) html += '<section class="card" id="capacity-list" hidden aria-label="Daftar lokasi"></section>';
 
   html += '<nav class="dashboard-shortcuts" aria-label="Akses cepat gudang">' +
     '<button type="button" class="btn btn-primary" data-jump="masuk">' + iconSvg('masuk') + '<span>Catat Masuk</span></button>' +
@@ -460,6 +462,7 @@ export function renderDashboard(root, d, an) {
     '</section>';
 
   root.innerHTML = html + '</div>';
+  if (occupancy) bindOccupancy(root, appState.W.cur, d.lokasi, an.rows);
   root.querySelectorAll('[data-jump]').forEach(function (b) {
     b.addEventListener('click', function () {
       appState.currentTab = b.getAttribute('data-jump');

@@ -145,3 +145,39 @@
 @media (max-width: 400px) {
   .dashboard-queue { grid-template-columns: minmax(0, 1fr); }
 }
+
+.dashboard-occupancy .occupancy-counts { gap: 8px; }
+.occupancy-counts button {
+  flex: 1;
+  padding: 8px;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  cursor: pointer;
+}
+.occupancy-counts button:is(:hover, [aria-expanded="true"]) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.occupancy-counts strong::after { content: ' ›'; color: var(--accent-text); }
+#capacity-list[hidden] { display: none; }
+#capacity-list output { display: block; margin: 10px 0; color: var(--text-muted); }
+.capacity-results {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  align-items: start;
+  gap: 8px;
+  max-height: 50vh;
+  overflow: auto;
+}
+.capacity-results article {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.capacity-product { display: flex; justify-content: space-between; gap: 8px; margin-top: 8px; }
+.capacity-product b { white-space: nowrap; }

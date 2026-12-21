@@ -364,7 +364,8 @@ export function renderDocumentComparison(root, d, legacy) {
           String(v || '').trim() !== [header.data.tgl,header.data.supplier,header.data.vehicle_plate_number,header.data.driver_name][i]))) error = 'Header berbeda dari surat jalan yang tersimpan';
       seen.add(key);
       if (header.ok && !docHeaders.has(doc)) docHeaders.set(doc, signature);
-      return [{index:index+2,doc:noDoc,tgl,admin,sku,qty,header,product:products.get(sku),error}];
+      return [{index:index+2,doc:noDoc,tgl,admin,driver:header.ok ? header.data.driver_name : driver,
+        plate:header.ok ? header.data.vehicle_plate_number : plate,sku,qty,header,product:products.get(sku),error}];
     });
   }
   function paintUpload(data) {
@@ -372,8 +373,9 @@ export function renderDocumentComparison(root, d, legacy) {
     const errors = rows.filter(row => row.error).length;
     save.disabled = !rows.length || errors > 0;
     result.textContent = rows.length + ' baris · ' + errors + ' perlu diperbaiki';
-    preview.innerHTML = '<table><thead><tr><th>Baris</th><th>No. Dokumen</th><th>Tanggal SJ</th><th>Nama Admin</th><th>SKU</th><th>Qty</th><th>Validasi</th></tr></thead><tbody>' +
-      rows.map(row => '<tr><td>'+row.index+'</td><td>'+esc(row.doc)+'</td><td>'+esc(row.tgl)+'</td><td>'+esc(row.admin)+'</td><td>'+esc(row.sku)+'</td><td>'+esc(row.qty)+
+    preview.innerHTML = '<table><thead><tr><th>Baris</th><th>No. Dokumen</th><th>Tanggal SJ</th><th>Nama Pengemudi</th><th>No. Plat</th><th>Nama Admin</th><th>SKU</th><th>Qty</th><th>Validasi</th></tr></thead><tbody>' +
+      rows.map(row => '<tr><td>'+row.index+'</td><td>'+esc(row.doc)+'</td><td>'+esc(row.tgl)+'</td><td>'+
+        esc(row.driver || '—')+'</td><td>'+esc(row.plate || '—')+'</td><td>'+esc(row.admin)+'</td><td>'+esc(row.sku)+'</td><td>'+esc(row.qty)+
         '</td><td>'+esc(row.error || 'Siap')+'</td></tr>').join('')+'</tbody></table>';
     return rows;
   }

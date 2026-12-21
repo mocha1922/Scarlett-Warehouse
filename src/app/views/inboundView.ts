@@ -1,4 +1,5 @@
-import { renderDocumentComparison, documentNumber } from './suratJalanDocuments.ts';
+import { receiptKeyFor, datedKey } from '../core/documentDates.ts';
+import { renderDocumentComparison } from './suratJalanDocuments.ts';
 import { filterActiveRecords, formatElapsedHMS, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis } from '../core/stockEngine.ts';
@@ -44,8 +45,9 @@ import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 2A: SURAT JALAN & ANTREAN INBOUND (INPUT LANGSUNG PER BARIS ANTREAN) ===
 export function getAdminInboundMatches(rows, register) {
-  function productKey(row) {
-    return JSON.stringify([documentNumber(row), normSku(row.sku) || normBarcode(row.barcode)]);
+  const resolve = receiptKeyFor(filterActiveRecords(register));
+  function productKey(row, isSJ = false) {
+    return JSON.stringify([isSJ ? datedKey(row) : resolve(row), normSku(row.sku) || normBarcode(row.barcode)]);
   }
   var totals = new Map();
   var documents = new Map();
@@ -59,7 +61,7 @@ export function getAdminInboundMatches(rows, register) {
     var row = normalizeSuratJalanRecord(rawRow);
     var docRef = row.noDoc || row.po_delivery_number;
     if (!docRef || !row.sku || !(Number(row.qty) > 0)) return;
-    var key = productKey(row);
+    var key = productKey(row, true);
     if (!documents.has(key)) documents.set(key, new Map());
     var byDocument = documents.get(key);
     var docKey = JSON.stringify([row.supplier, docRef, row.po_delivery_number]);

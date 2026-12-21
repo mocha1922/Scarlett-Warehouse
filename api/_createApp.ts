@@ -1,3 +1,4 @@
+import { datedKey, receiptKeyFor, label as documentLabel } from '../src/app/core/documentDates.js';
 import {recordDevice,deviceReport} from './_deviceHealth.js';
 import { directDatabaseUrl, streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
@@ -3653,14 +3654,21 @@ export function createApp(options?: CreateAppOptions) {
       const after = next[warehouse] || {};
       const active = (value: unknown) => (Array.isArray(value) ? value : []).filter(isPlainObject).filter(row => !row.deleted_at);
       const oldById = new Map(active(before.masuk).map(row => [row.id, row]));
-      const document = (row: Record<string, unknown>) => String(row.noDoc || row.po_delivery_number || '').trim().toUpperCase();
-      const targetDocs = new Set(receipts.filter(row => oldById.get(row.id)?.ancanthoDone !== true).map(row => document(row)));
+      const resolve = receiptKeyFor(active(after.inboundRegister));
+      const targetDocs = new Set<string>();
+      for (const row of receipts) {
+        const prior = oldById.get(row.id);
+        if (prior?.ancanthoDone === true) continue;
+        const key = resolve({...row, sjApprovalDate: undefined});
+        if (key !== resolve(row)) return 'Tanggal penerimaan tidak cocok dengan Surat Jalan. Periksa kembali.';
+        targetDocs.add(key);
+      }
       if (!targetDocs.size) continue;
       const docs = new Map<string, { expected: Map<string, number>; actual: Map<string, number>; suppliers: Set<string> }>();
       for (const doc of targetDocs) docs.set(doc,{expected:new Map(),actual:new Map(),suppliers:new Set()});
       for (const [collection, side] of [['masuk','actual'],['inboundRegister','expected']] as const) {
         for (const row of active(after[collection])) {
-          const details = docs.get(document(row));
+          const details = docs.get(collection === 'masuk' ? resolve(row) : datedKey(row));
           if (!details) continue;
           const sku = normSku(row.sku || row.barcode);
           details[side].set(sku,(details[side].get(sku) || 0) + Number(row.qty || 0));
@@ -3673,7 +3681,7 @@ export function createApp(options?: CreateAppOptions) {
         if (!doc || !details.expected.size || details.actual.size !== details.expected.size ||
             details.suppliers.size > 1 ||
             [...details.expected].some(([sku, qty]) => qty <= 0 || details.actual.get(sku) !== qty)) {
-          return 'Surat Jalan berubah atau memiliki selisih supplier/qty: ' + (doc || '(tanpa nomor)') + '. Periksa kembali sebelum Submit Done.';
+          return 'Surat Jalan berubah atau memiliki selisih supplier/qty: ' + (doc ? documentLabel(doc) : '(tanpa nomor)') + '. Periksa kembali sebelum Submit Done.';
         }
       }
     }

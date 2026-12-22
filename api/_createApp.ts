@@ -29,7 +29,7 @@ import {
   pgSetNxJson,
 } from './_postgres.js';
 import {
-  ledgerError, getOrComputeWarehouseStockIndex,
+  ledgerError, removalError, getOrComputeWarehouseStockIndex,
   invalidateServerStockIndexCache,
   normBarcode,
   normLoc,
@@ -1490,6 +1490,15 @@ function authorizeWarehouseDelta(
 
     if (patch.collections) {
       for (const [colKey, colPatch] of Object.entries(patch.collections)) {
+        if (role !== 'super_admin' && (colKey === 'masuk' || colKey === 'keluar')) {
+          const changes = (colPatch.upserts || []).filter(isPlainObject);
+          const ids = new Set([...changes.map(r => String(r.id)), ...(colPatch.removes || [])]);
+          const old = prevWh[colKey];
+          if (changes.some(r => r.stockRemoval) || (Array.isArray(old) &&
+              old.some(r => r?.stockRemoval && ids.has(String(r.id))))) {
+            return {ok:false, status:403, error:'Hanya Super Admin dapat menghapus stok aktif.'};
+          }
+        }
         if (colKey === 'auditLogs') {
           if (role === 'stockkeeper') {
             if ((colPatch.upserts && colPatch.upserts.length > 0) || (colPatch.removes && colPatch.removes.length > 0)) {
@@ -3550,7 +3559,10 @@ export function createApp(options?: CreateAppOptions) {
         }
       }
       if (changed) {
-        const error = ledgerError(before,after);
+        const removals = ['masuk','keluar'].flatMap(name =>
+          (patch.collections?.[name]?.upserts || []).filter(isPlainObject)
+            .filter(r => r.stockRemoval === true && !r.deleted_at));
+        const error = (removals.length && removalError(before,after,removals)) || ledgerError(before,after);
         if (error) return error;
       }
     }

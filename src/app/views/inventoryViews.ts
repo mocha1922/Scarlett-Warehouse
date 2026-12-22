@@ -1,11 +1,11 @@
-import { filterActiveRecords } from '../core/auditTimestamp.ts';
+import { filterActiveRecords, getCurrentActorName, recordAuditEvent, stampCreateMetadata } from '../core/auditTimestamp.ts';
 import { computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
-import { isWarehouseHydrated, readWarehouseData } from '../core/warehouseRegistry.ts';
+import { isWarehouseHydrated, readWarehouseData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { iconSvg, openCopyTSV, openSkuDetailModal, openSkuLocationBreakdownModal, pageHeaderHtml } from '../ui/feedback.ts';
+import { showToast, iconSvg, openCopyTSV, openSkuDetailModal, openSkuLocationBreakdownModal, pageHeaderHtml } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
-import { addDaysISO, classifyExpiry, stockKey, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, todayISO } from '../utils/format.ts';
+import { addDaysISO, classifyExpiry, stockKey, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, uid, todayISO } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 import { registerUiCacheClearer } from '../../cloudBridge.ts';
 
@@ -388,6 +388,43 @@ function buildPaginationBarHtml(
 // === HALAMAN 7: STOK ===
 let showStockExpiry = false;
 let stockExpiryFilter = 'all';
+
+function removeActiveStock(warehouse: string, selected: any) {
+  if (!selected || getEffectiveRole() !== 'super_admin' || warehouse !== appState.W.cur) return;
+  const {lok, sku, barcode, qty} = selected;
+  const reason = window.prompt(
+    'Hapus stok aktif di ' + warehouse + ' / ' + lok + '?\n' +
+    sku + ' · ' + selected.nama + (barcode ? ' · ' + barcode : '') +
+    '\nSaldo ' + fmtNum(qty) + ' PCS → 0 PCS. Riwayat transaksi tetap tersimpan.\nAlasan penghapusan (wajib)'
+  );
+  if (reason === null) return;
+  if (!reason.trim() || reason.trim().length > 300) return showToast('Isi alasan 1–300 karakter.', 'warn');
+  if (!window.confirm('Konfirmasi hapus stok ' + sku + ' di ' + lok + ' (' + fmtNum(qty) + ' PCS → 0 PCS)?')) return;
+  if (warehouse !== appState.W.cur || getEffectiveRole() !== 'super_admin' ||
+      !isWarehouseHydrated(warehouse) || !navigator.onLine || appState.sharedSyncState.pending || appState.sharedSyncState.dirty) {
+    return showToast('Pastikan gudang aktif, online dan sudah tersinkron sebelum menghapus stok.', 'warn');
+  }
+  const data = readWarehouseData(warehouse);
+  const current = computeStockForMode(data)[stockKey(lok,sku,barcode)];
+  const tgl = todayISO();
+  if (!current || !Number.isSafeInteger(qty) || !qty || current.qty !== qty || (data.cutoff && tgl < data.cutoff)) {
+    return showToast('Saldo atau periode stok berubah. Cek ulang baris sebelum menghapus.', 'warn');
+  }
+  const actor = getCurrentActorName();
+  const collection = qty > 0 ? 'keluar' : 'masuk';
+  const tx = stampCreateMetadata({
+    id:uid(), tgl, lok, sku, barcode, nama:current.nama, qty:Math.abs(qty), by:actor,
+    n:1, ancanthoDone:true, stockRemoval:true, removalBalance:qty,
+    ket:'Hapus Stok Aktif · ' + reason.trim()
+  }, {actor});
+  (data[collection] ||= []).push(tx);
+  recordAuditEvent(data, {module:'STOK', action:'HAPUS_STOK_AKTIF', entityId:tx.id, entityLabel:sku,
+    actor, summary:tx.ket + ' · ' + lok + ' · ' + sku + ' · ' + qty + ' → 0',
+    before:{lok,sku,barcode,qty}, after:{lok,sku,barcode,qty:0,transactionId:tx.id}});
+  writeWarehouseData(warehouse,data);
+  renderApp();
+  showToast('Koreksi stok dikirim untuk sinkronisasi.', 'ok');
+}
 
 export function renderStok(root, d, an) {
   var canViewStockHistory = getEffectiveRole() !== 'stockkeeper';
@@ -811,13 +848,16 @@ export function renderStok(root, d, an) {
       });
     };
 
+    const stockWarehouse = appState.W.cur;
+    let displayedRows: any[] = [];
     var buildStokTbodyHtml = function (list: any[]) {
+      displayedRows = list;
       if (list.length === 0) {
         return '<tr><td colspan="' + (canViewStockHistory ? '9' : '8') + '" class="muted" style="text-align:center;padding:28px">' +
           ((an && an.rows && an.rows.length === 0) ? 'Belum ada data stok aktif di gudang ini.' : 'Tidak ada barang dengan kata kunci atau filter tersebut.') +
           '</td></tr>';
       }
-      return list.map(function (r) {
+      return list.map(function (r, rowIndex) {
         var minThresh = Number(d.min || 0);
         var statusMeta = getStokStatusMeta(r.qty, minThresh);
         var badge = '<span class="badge ' + statusMeta.badgeCls + '">' + esc(statusMeta.label) + '</span>';
@@ -839,7 +879,10 @@ export function renderStok(root, d, an) {
           '<td class="right num"><strong>' + fmtNum(r.qty) + '</strong></td>' +
           '<td>' + badge + '</td>' +
           '<td class="mono ts-cell"><div>' + esc(r.lastAtWib || '-') + '</div>' + (r.lastBy ? '<div class="muted" style="font-size:11px">' + esc(r.lastBy) + '</div>' : '') + '</td>' +
-          (canViewStockHistory ? '<td class="right"><button type="button" class="btn btn-sm" data-stok-detail-sku="' + esc(r.sku) + '" data-stok-detail-bc="' + esc(r.barcode || '') + '">Riwayat</button></td>' : '') +
+          (canViewStockHistory ? '<td class="right"><button type="button" class="btn btn-sm" data-stok-detail-sku="' + esc(r.sku) + '" data-stok-detail-bc="' + esc(r.barcode || '') + '">Riwayat</button>' +
+            (getEffectiveRole() === 'super_admin' && r.qty !== 0
+              ? ' <button type="button" class="btn btn-sm btn-danger" data-remove-stock="' + rowIndex + '">Hapus</button>' : '') +
+            '</td>' : '') +
           '</tr>';
       }).join('');
     };
@@ -1033,6 +1076,11 @@ export function renderStok(root, d, an) {
     var stokTableBody = byId('stok-table-body');
     if (stokTableBody) {
       stokTableBody.addEventListener('click', function (e) {
+        const remove = (e.target as Element | null)?.closest('[data-remove-stock]');
+        if (remove) {
+          removeActiveStock(stockWarehouse, displayedRows[Number(remove.getAttribute('data-remove-stock'))]);
+          return;
+        }
         var btn = (e.target as Element | null)?.closest('[data-stok-detail-sku]');
         if (!btn) return;
         openSkuDetailModal(btn.getAttribute('data-stok-detail-sku'), btn.getAttribute('data-stok-detail-bc'));

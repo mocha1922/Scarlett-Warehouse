@@ -345,7 +345,7 @@ export function independentChanges(base: SyncSnapshot, local: SyncSnapshot, delt
     // A count or approval depends on other records in the warehouse.
     const linked = ['masuk', 'keluar'].some(name =>
       edits?.collections?.[name]?.upserts?.some((row: any) =>
-        row?.sjApprovalDocument || /^Adjustment DCC |^CYCLE COUNT /.test(row?.ket || '')));
+        row?.stockRemoval || row?.sjApprovalDocument || /^Adjustment DCC |^CYCLE COUNT /.test(row?.ket || '')));
     if (linked || edits?.collections?.inboundRegister) continue;
     const collections: Record<string, CollectionPatch> = {};
     for (const [name, patch] of Object.entries(incoming.collections || {})) {

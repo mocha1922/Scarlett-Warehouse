@@ -26,6 +26,7 @@ export function computeStockForMode(d: any, forceMode?: string) {
   var cutoff = d.cutoff || '';
   var map = Object.create(null);
 
+  const removedKeys = new Set<string>();
   function addQty(lok, barcode, sku, nama, delta, sourceRec?: any) {
     var l = normLoc(lok);
     var s = normSku(sku);
@@ -48,6 +49,7 @@ export function computeStockForMode(d: any, forceMode?: string) {
       if (!map[k].barcode && b) map[k].barcode = b;
       if (!map[k].nama && nama) map[k].nama = String(nama).trim();
     }
+    if (sourceRec?.stockRemoval === true) removedKeys.add(k);
     map[k].qty += Number(delta || 0);
     if (sourceRec && typeof sourceRec === 'object') {
       var candMs = parseWibDateTimeToMs(sourceRec.updated_at || sourceRec.tx_at || sourceRec.created_at || sourceRec.tgl || '');
@@ -112,6 +114,7 @@ export function computeStockForMode(d: any, forceMode?: string) {
       }
     });
   }
+  for (const key of removedKeys) if (map[key]?.qty === 0) delete map[key];
   return map;
 }
 

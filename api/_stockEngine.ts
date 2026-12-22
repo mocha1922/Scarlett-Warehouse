@@ -404,6 +404,7 @@ export function getOrComputeWarehouseStockIndex(
     }
   > = Object.create(null);
 
+  const removedKeys = new Set<string>();
   const addQty = (
     lok: unknown,
     barcode: unknown,
@@ -433,6 +434,7 @@ export function getOrComputeWarehouseStockIndex(
       if (!map[k].barcode && b) map[k].barcode = b;
       if (!map[k].nama && nama) map[k].nama = String(nama).trim();
     }
+    if (sourceRec?.stockRemoval === true) removedKeys.add(k);
     map[k].qty += Number(delta || 0);
     if (sourceRec) {
       const candMs = parseWibDateTimeToMs(
@@ -451,6 +453,7 @@ export function getOrComputeWarehouseStockIndex(
   };
 
   visitLedger(wh, addQty);
+  for (const key of removedKeys) if (map[key]?.qty === 0) delete map[key];
   const activeMaster = filterActiveRecords(wh.master);
   const lookups = buildMasterLookups(activeMaster);
 
@@ -979,6 +982,33 @@ export function ledgerError(before: Record<string,unknown>, after: Record<string
     old ??= totals(before);
     if (!Number.isFinite(qty) || qty < (old.get(key) ?? 0))
       return 'Stok tidak cukup di '+key+' (kurang '+(-qty)+' PCS).';
+  }
+  return null;
+}
+
+// Validate against the revision being committed, including other movements in the patch.
+export function removalError(before: Record<string,unknown>, after: Record<string,unknown>, changes: Record<string,unknown>[]) {
+  const existing = new Set(['masuk','keluar'].flatMap(name => filterActiveRecords(before[name]).map(r => r.id)));
+  const fresh = changes.filter(row => !existing.has(row.id));
+  if (!fresh.length) return null;
+  const key = (row: Record<string,unknown>) => stockKey(String(row.lok), String(row.sku), String(row.barcode || ''));
+  const keys = new Set(fresh.map(key));
+  const balances = (wh: Record<string,unknown>) => {
+    const result = new Map<string,number>();
+    visitLedger(wh,(lok,bc,sku,_name,delta) => {
+      const k = stockKey(String(lok),String(sku),String(bc ?? ''));
+      if (keys.has(k)) result.set(k,(result.get(k) || 0) + Number(delta));
+    });
+    return result;
+  };
+  const old = balances(before);
+  const next = balances(after);
+  for (const row of fresh) {
+    const balance = old.get(key(row));
+    if (!balance || balance !== row.removalBalance || row.qty !== Math.abs(balance) ||
+        row.n !== 1 || next.get(key(row)) !== 0 || !String(row.ket || '').startsWith('Hapus Stok Aktif · ')) {
+      return 'Koreksi stok ditolak. Periksa saldo terbaru di ' + row.lok + ' untuk SKU ' + row.sku + '.';
+    }
   }
   return null;
 }

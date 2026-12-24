@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { createWarehouseLiveToken, publishWarehouseRevision } from './_warehouseLive.js';
 import { mountCombinedCycleCount } from './_combinedCycleCount.js';
 import { mountOvertimeModule } from './_overtimeService.js';
+import { mountWorkforceModule } from './_workforceService.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -4130,6 +4131,26 @@ export function createApp(options?: CreateAppOptions) {
   });
 
   mountOvertimeModule(app, {
+    authorize: async (req) => {
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
+      if (!authState.satisfied) {
+        return { authenticated: false, appSub: '', pinRole: 'stockkeeper' };
+      }
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      return {
+        authenticated: true,
+        appSub: authState.session?.sub || '',
+        pinRole: effectiveRole,
+      };
+    },
+    getSessionSecret: getSessionSecretAsync,
+  });
+
+  mountWorkforceModule(app, {
     authorize: async (req) => {
       const [authState, secret] = await Promise.all([
         getAppAuthSessionIfAllowed(req),

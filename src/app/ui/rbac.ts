@@ -83,12 +83,35 @@ export function defaultTabForRole(role) {
   return normalizeAppRole(role) === 'stockkeeper' ? 'masuk' : 'dashboard';
 }
 
-// Layer 1 (Frontend): Lemburan Inventory is strictly Super Admin ONLY.
+// Layer 1 (Frontend): Workforce Management & Lemburan Inventory are strictly Super Admin ONLY.
 export function getAllowedTabsForRole(role) {
   var r = normalizeAppRole(role);
   if (r === 'stockkeeper') return ['masuk', 'keluar', 'pindah', 'stok', 'cyclecount'];
   if (r === 'admin') return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'combinedcyclecount', 'audit'];
-  return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'combinedcyclecount', 'opname', 'semua', 'analitik', 'cek', 'audit', 'gudang', 'master', 'lemburan'];
+  return [
+    'dashboard',
+    'masuk',
+    'inbound',
+    'keluar',
+    'pindah',
+    'stok',
+    'pengaturan',
+    'defect',
+    'expire',
+    'combinedcyclecount',
+    'opname',
+    'semua',
+    'analitik',
+    'cek',
+    'audit',
+    'gudang',
+    'master',
+    'wf_dashboard',
+    'wf_absensi',
+    'lemburan',
+    'wf_sp',
+    'wf_laporan',
+  ];
 }
 
 function isDisallowedTransferUrl(): boolean {
@@ -129,11 +152,23 @@ function isOvertimeUrl(): boolean {
       path === '/lemburan' ||
       path === '/lemburan-inventory' ||
       path.startsWith('/lemburan/') ||
+      path === '/workforce' ||
+      path.startsWith('/workforce/') ||
+      path === '/absensi' ||
+      path === '/kedisiplinan' ||
+      path === '/sp' ||
       hash === '#lemburan' ||
       hash === '#/lemburan' ||
       hash.startsWith('#lemburan/') ||
+      hash.startsWith('#wf_') ||
+      hash.startsWith('#/workforce') ||
       qTab === 'lemburan' ||
-      qTab === 'lemburan-inventory'
+      qTab === 'lemburan-inventory' ||
+      qTab.startsWith('wf_') ||
+      qTab === 'workforce' ||
+      qTab === 'absensi' ||
+      qTab === 'kedisiplinan' ||
+      qTab === 'sp'
     );
   } catch {
     return false;
@@ -168,7 +203,7 @@ export function enforceRoleRouteGuard() {
       cleanOtUrl.searchParams.delete('menu');
       cleanOtUrl.searchParams.delete('page');
       cleanOtUrl.hash = '';
-      if (/^\/(lemburan|lemburan-inventory)(\/|$)/i.test(cleanOtUrl.pathname)) {
+      if (/^\/(lemburan|lemburan-inventory|workforce|absensi|kedisiplinan|sp)(\/|$)/i.test(cleanOtUrl.pathname)) {
         cleanOtUrl.pathname = '/';
       }
       window.history.replaceState(null, '', cleanOtUrl.pathname + cleanOtUrl.search);
@@ -220,12 +255,19 @@ export function getNavGroupsForRole(role) {
       }
     ];
   }
+  // Super Admin sidebar structure ONLY (Admin & Stockkeeper sidebars remain unchanged).
   return [
+    {
+      title: 'Dashboard',
+      collapsible: false,
+      items: [
+        { id: 'dashboard', label: 'Dashboard Utama' }
+      ]
+    },
     {
       title: 'Operasional Gudang',
       collapsible: false,
       items: [
-        { id: 'dashboard', label: 'Dashboard' },
         { id: 'masuk', label: 'Barang Masuk' },
         { id: 'inbound', label: 'Surat Jalan' },
         { id: 'keluar', label: 'Barang Keluar' },
@@ -235,10 +277,20 @@ export function getNavGroupsForRole(role) {
       ]
     },
     {
+      title: 'Workforce Management',
+      collapsible: false,
+      items: [
+        { id: 'wf_dashboard', label: 'Dashboard Workforce' },
+        { id: 'wf_absensi', label: 'Absensi Karyawan' },
+        { id: 'lemburan', label: 'Lemburan Inventory' },
+        { id: 'wf_sp', label: 'Kedisiplinan & SP' },
+        { id: 'wf_laporan', label: 'Rekap & Laporan' }
+      ]
+    },
+    {
       title: 'Administrasi Sistem',
       collapsible: false,
       items: [
-        { id: 'lemburan', label: 'Lemburan Inventory' },
         { id: 'audit', label: 'Riwayat Aktivitas' },
         { id: 'pengaturan', label: 'Pengaturan & Master' }
       ]

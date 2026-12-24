@@ -172,6 +172,30 @@ async function runOvertimeSchemaInit(pool: Pool): Promise<void> {
   }
 }
 
+export async function ensureOvertimePoolReady(): Promise<Pool> {
+  return ensureOvertimePool();
+}
+
+async function assertOvertimePeriodUnlocked(client: PoolClient, isoDate: string): Promise<void> {
+  const ym = String(isoDate || '').slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(ym)) return;
+  try {
+    const res = await client.query<{ is_locked: boolean }>(
+      `SELECT is_locked FROM workforce_period_locks WHERE period_month = $1 LIMIT 1`,
+      [ym]
+    );
+    if (res.rows[0]?.is_locked) {
+      throw new AppHttpError(
+        409,
+        `Periode ${ym} sudah dikunci (Monthly Closing). Buka kunci dengan alasan di Rekap & Laporan -> Pengaturan terlebih dahulu.`
+      );
+    }
+  } catch (err) {
+    if ((err as { code?: string })?.code === '42P01') return; // table not initialized yet
+    throw err;
+  }
+}
+
 async function ensureOvertimePool(): Promise<Pool> {
   if (!hasPostgresConfig()) {
     throw new AppHttpError(503, 'Modul Lemburan Inventory memerlukan koneksi Neon PostgreSQL.');
@@ -991,6 +1015,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
             throw new AppHttpError(400, `Deskripsi pekerjaan untuk ${emp.fullName} wajib diisi.`);
           }
           const itemDate = it.overtimeDate || data.overtimeDate;
+          await assertOvertimePeriodUnlocked(client, itemDate);
           const itemNotes = String(it.notes ?? data.notes ?? '').trim();
           const totalAmount = calculateOvertimeTotal(hours, rate);
           const idempKey =
@@ -1082,8 +1107,10 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         );
         if (!exRes.rows.length) throw new AppHttpError(404, 'Data lembur tidak ditemukan.');
         const before = mapEntryRow(exRes.rows[0]);
+        await assertOvertimePeriodUnlocked(client, before.overtimeDate);
 
         const nextDate = data.overtimeDate || before.overtimeDate;
+        if (nextDate !== before.overtimeDate) await assertOvertimePeriodUnlocked(client, nextDate);
         const nextHours = data.hours !== undefined ? roundHours(data.hours) : before.hours;
         if (!Number.isFinite(nextHours) || nextHours <= 0 || nextHours > 24) {
           throw new AppHttpError(400, 'Jumlah jam lembur harus di antara 0,1 sampai 24 jam.');
@@ -1141,6 +1168,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         );
         if (!exRes.rows.length) throw new AppHttpError(404, 'Data lembur tidak ditemukan.');
         const before = mapEntryRow(exRes.rows[0]);
+        await assertOvertimePeriodUnlocked(client, before.overtimeDate);
 
         await client.query(
           `UPDATE overtime_entries

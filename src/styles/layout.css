@@ -144,6 +144,71 @@ textarea:focus-visible {
   top: var(--header-h);
   height: calc(100vh - var(--header-h));
   overflow-y: auto;
+  transition: width 160ms ease, padding 160ms ease;
+}
+
+/* Super Admin collapsible sidebar (does not affect Admin / Stockkeeper) */
+.sa-sidebar-toggle-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 12px;
+}
+
+.sa-sidebar-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.sa-sidebar-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.sidebar.is-collapsed {
+  width: 66px;
+  padding: 14px 8px 24px;
+}
+
+.sidebar.is-collapsed .sa-sidebar-toggle {
+  justify-content: center;
+  padding: 7px 0;
+}
+
+.sidebar.is-collapsed .nav-group {
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.sidebar.is-collapsed .nav-group:last-child {
+  border-bottom: 0;
+}
+
+.sidebar.is-collapsed .nav-group-title,
+.sidebar.is-collapsed .nav-item-label,
+.sidebar.is-collapsed .nav-badge {
+  display: none;
+}
+
+.sidebar.is-collapsed .nav-item {
+  justify-content: center;
+  padding: 9px 0;
+}
+
+.sidebar.is-collapsed .nav-item-main {
+  gap: 0;
 }
 
 .nav-group {

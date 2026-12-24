@@ -4,6 +4,8 @@ import { directDatabaseUrl, streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
 import { createWarehouseLiveToken, publishWarehouseRevision } from './_warehouseLive.js';
 import { mountCombinedCycleCount } from './_combinedCycleCount.js';
+import { mountOvertimeModule } from './_overtimeService.js';
+import { mountWorkforceModule } from './_workforceService.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -4128,10 +4130,65 @@ export function createApp(options?: CreateAppOptions) {
     },
   });
 
+  mountOvertimeModule(app, {
+    authorize: async (req) => {
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
+      if (!authState.satisfied) {
+        return { authenticated: false, appSub: '', pinRole: 'stockkeeper' };
+      }
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      return {
+        authenticated: true,
+        appSub: authState.session?.sub || '',
+        pinRole: effectiveRole,
+      };
+    },
+    getSessionSecret: getSessionSecretAsync,
+  });
+
+  mountWorkforceModule(app, {
+    authorize: async (req) => {
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
+      if (!authState.satisfied) {
+        return { authenticated: false, appSub: '', pinRole: 'stockkeeper' };
+      }
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      return {
+        authenticated: true,
+        appSub: authState.session?.sub || '',
+        pinRole: effectiveRole,
+      };
+    },
+    getSessionSecret: getSessionSecretAsync,
+  });
+
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return;
     if (err instanceof AppHttpError) {
       res.status(err.status).json({ error: err.message });
+      return;
+    }
+    const maybeHttpErr = err as { name?: string; status?: number; message?: string; code?: string } | null;
+    if (
+      maybeHttpErr &&
+      maybeHttpErr.name === 'AppHttpError' &&
+      typeof maybeHttpErr.status === 'number' &&
+      maybeHttpErr.status >= 400 &&
+      maybeHttpErr.status < 600 &&
+      typeof maybeHttpErr.message === 'string'
+    ) {
+      res.status(maybeHttpErr.status).json({
+        error: maybeHttpErr.message,
+        ...(typeof maybeHttpErr.code === 'string' ? { code: maybeHttpErr.code } : {}),
+      });
       return;
     }
     const maybeParseErr = err as { type?: string; status?: number } | null;

@@ -83,11 +83,35 @@ export function defaultTabForRole(role) {
   return normalizeAppRole(role) === 'stockkeeper' ? 'masuk' : 'dashboard';
 }
 
+// Layer 1 (Frontend): Workforce Management & Lemburan Inventory are strictly Super Admin ONLY.
 export function getAllowedTabsForRole(role) {
   var r = normalizeAppRole(role);
   if (r === 'stockkeeper') return ['masuk', 'keluar', 'pindah', 'stok', 'cyclecount'];
   if (r === 'admin') return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'combinedcyclecount', 'audit'];
-  return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'combinedcyclecount', 'opname', 'semua', 'analitik', 'cek', 'audit', 'gudang', 'master'];
+  return [
+    'dashboard',
+    'masuk',
+    'inbound',
+    'keluar',
+    'pindah',
+    'stok',
+    'pengaturan',
+    'defect',
+    'expire',
+    'combinedcyclecount',
+    'opname',
+    'semua',
+    'analitik',
+    'cek',
+    'audit',
+    'gudang',
+    'master',
+    'wf_dashboard',
+    'wf_absensi',
+    'lemburan',
+    'wf_sp',
+    'wf_laporan',
+  ];
 }
 
 function isDisallowedTransferUrl(): boolean {
@@ -117,6 +141,40 @@ function isDisallowedTransferUrl(): boolean {
   return false;
 }
 
+function isOvertimeUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    var path = String(window.location.pathname || '').toLowerCase();
+    var hash = String(window.location.hash || '').toLowerCase();
+    var params = new URLSearchParams(window.location.search || '');
+    var qTab = String(params.get('tab') || params.get('menu') || params.get('page') || '').toLowerCase();
+    return (
+      path === '/lemburan' ||
+      path === '/lemburan-inventory' ||
+      path.startsWith('/lemburan/') ||
+      path === '/workforce' ||
+      path.startsWith('/workforce/') ||
+      path === '/absensi' ||
+      path === '/kedisiplinan' ||
+      path === '/sp' ||
+      hash === '#lemburan' ||
+      hash === '#/lemburan' ||
+      hash.startsWith('#lemburan/') ||
+      hash.startsWith('#wf_') ||
+      hash.startsWith('#/workforce') ||
+      qTab === 'lemburan' ||
+      qTab === 'lemburan-inventory' ||
+      qTab.startsWith('wf_') ||
+      qTab === 'workforce' ||
+      qTab === 'absensi' ||
+      qTab === 'kedisiplinan' ||
+      qTab === 'sp'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function enforceRoleRouteGuard() {
   var role = getEffectiveRole();
   var allowed = getAllowedTabsForRole(role);
@@ -132,6 +190,23 @@ export function enforceRoleRouteGuard() {
         cleanUrl.pathname = '/';
       }
       window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search);
+    } catch {
+      // ignore history errors
+    }
+  }
+  // Block direct URL navigation to Lemburan Inventory for any non-Super Admin role.
+  if (isOvertimeUrl() && role !== 'super_admin') {
+    appState.currentTab = defaultTabForRole(role);
+    try {
+      var cleanOtUrl = new URL(window.location.href);
+      cleanOtUrl.searchParams.delete('tab');
+      cleanOtUrl.searchParams.delete('menu');
+      cleanOtUrl.searchParams.delete('page');
+      cleanOtUrl.hash = '';
+      if (/^\/(lemburan|lemburan-inventory|workforce|absensi|kedisiplinan|sp)(\/|$)/i.test(cleanOtUrl.pathname)) {
+        cleanOtUrl.pathname = '/';
+      }
+      window.history.replaceState(null, '', cleanOtUrl.pathname + cleanOtUrl.search);
     } catch {
       // ignore history errors
     }
@@ -180,18 +255,36 @@ export function getNavGroupsForRole(role) {
       }
     ];
   }
+  // Super Admin sidebar structure ONLY (Admin & Stockkeeper sidebars remain unchanged).
   return [
+    {
+      title: 'Dashboard',
+      collapsible: false,
+      items: [
+        { id: 'dashboard', label: 'Dashboard Utama' }
+      ]
+    },
     {
       title: 'Operasional Gudang',
       collapsible: false,
       items: [
-        { id: 'dashboard', label: 'Dashboard' },
         { id: 'masuk', label: 'Barang Masuk' },
         { id: 'inbound', label: 'Surat Jalan' },
         { id: 'keluar', label: 'Barang Keluar' },
         { id: 'pindah', label: 'Perpindahan Barang' },
         { id: 'stok', label: 'Stok Aktif' },
         { id: 'combinedcyclecount', label: 'Cycle Count' }
+      ]
+    },
+    {
+      title: 'Workforce Management',
+      collapsible: false,
+      items: [
+        { id: 'wf_dashboard', label: 'Dashboard Workforce' },
+        { id: 'wf_absensi', label: 'Absensi Karyawan' },
+        { id: 'lemburan', label: 'Lemburan Inventory' },
+        { id: 'wf_sp', label: 'Kedisiplinan & SP' },
+        { id: 'wf_laporan', label: 'Rekap & Laporan' }
       ]
     },
     {
@@ -276,7 +369,7 @@ export async function openRoleModal(preselectTarget?: string) {
       {
         id: 'super_admin',
         title: 'Super Admin',
-        desc: 'Akses penuh + Pengaturan & Master: kelola PIN akses, master SKU, gudang, dan alat lanjutan.'
+        desc: 'Akses penuh + Lemburan Inventory + Pengaturan & Master: kelola PIN, master SKU, gudang, dan alat lanjutan.'
       }
     ];
 

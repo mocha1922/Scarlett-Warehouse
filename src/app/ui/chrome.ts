@@ -50,8 +50,25 @@ export function renderChrome(analysis?: any) {
     return '';
   }
 
+  var isSuperAdmin = activeRole === 'super_admin';
+  var sideEl = document.getElementById('sidebar-nav');
+  var isCollapsed = false;
+  if (isSuperAdmin) {
+    try { isCollapsed = localStorage.getItem('sgp1_sa_sidebar_collapsed') === '1'; } catch { isCollapsed = false; }
+  }
+  if (sideEl) {
+    sideEl.classList.toggle('is-collapsed', Boolean(isSuperAdmin && isCollapsed));
+  }
+
   var roleGroups = getNavGroupsForRole(activeRole);
   var sideHtml = '';
+  if (isSuperAdmin) {
+    sideHtml += '<div class="sa-sidebar-toggle-row">' +
+      '<button type="button" class="sa-sidebar-toggle" id="sa-sidebar-collapse-btn" title="' + (isCollapsed ? 'Perluas sidebar' : 'Ciutkan sidebar') + '" aria-label="' + (isCollapsed ? 'Perluas sidebar' : 'Ciutkan sidebar') + '">' +
+      iconSvg('sidebarCollapse') +
+      '<span class="nav-item-label">' + (isCollapsed ? '' : 'Ciutkan Menu') + '</span>' +
+      '</button></div>';
+  }
   var drawerHtml = '';
   roleGroups.forEach(function (grp) {
     var itemsHtmlSide = '';
@@ -62,7 +79,7 @@ export function renderChrome(analysis?: any) {
       var isPengaturanChild = item.id === 'pengaturan' && SECONDARY_TABS.has(appState.currentTab);
       var active = (appState.currentTab === item.id || isPengaturanChild) ? ' active' : '';
       var ico = iconSvg(item.id);
-      itemsHtmlSide += '<button type="button" class="nav-item' + active + '" data-tab="' + item.id + '">' +
+      itemsHtmlSide += '<button type="button" class="nav-item' + active + '" data-tab="' + item.id + '" title="' + esc(item.label) + '">' +
         '<span class="nav-item-main">' + ico + '<span class="nav-item-label">' + esc(item.label) + '</span></span>' + badge + '</button>';
       itemsHtmlDrawer += '<button type="button" class="drawer-item' + active + '" data-tab="' + item.id + '">' +
         '<span class="drawer-item-left">' + ico + '<span class="nav-item-label">' + esc(item.label) + '</span></span>' + badge + '</button>';
@@ -71,7 +88,7 @@ export function renderChrome(analysis?: any) {
     sideHtml += '<div class="nav-group"><div class="nav-group-title">' + esc(grp.title) + '</div>' + itemsHtmlSide + '</div>';
     drawerHtml += '<div class="nav-group-title" style="padding:0 2px 8px">' + esc(grp.title) + '</div><div class="drawer-grid">' + itemsHtmlDrawer + '</div>';
   });
-  document.getElementById('sidebar-nav').innerHTML = sideHtml;
+  if (sideEl) sideEl.innerHTML = sideHtml;
   if (activeRole === 'stockkeeper') {
     drawerHtml += '<div style="margin-top:12px"><button type="button" class="drawer-item" id="drawer-role-btn">' +
       '<span class="drawer-item-left">' + iconSvg('shield') + '<span class="nav-item-label">Ganti Role / PIN</span></span></button></div>';
@@ -114,6 +131,17 @@ export function renderChrome(analysis?: any) {
       '</button>';
   }
   document.getElementById('mobile-dock').innerHTML = dockHtml;
+
+  var saCollapseBtn = document.getElementById('sa-sidebar-collapse-btn');
+  if (saCollapseBtn) {
+    saCollapseBtn.addEventListener('click', function () {
+      var s = document.getElementById('sidebar-nav');
+      if (!s) return;
+      var next = !s.classList.contains('is-collapsed');
+      try { localStorage.setItem('sgp1_sa_sidebar_collapsed', next ? '1' : '0'); } catch { /* ignore */ }
+      renderChrome(analysis);
+    });
+  }
 
   document.querySelectorAll('[data-tab]').forEach(function (btn) {
     btn.addEventListener('click', function () {

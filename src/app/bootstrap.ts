@@ -89,6 +89,26 @@ const LAZY_VIEW_LOADERS: Record<string, () => Promise<ViewRenderer>> = {
     const m = await import('./views/auditView.ts');
     return (root, d, an) => m.renderAuditTrail(root, d, an);
   },
+  lemburan: async () => {
+    const m = await import('./views/overtimeView.ts');
+    return (root) => m.renderOvertimeView(root);
+  },
+  wf_dashboard: async () => {
+    const m = await import('./views/workforceView.ts');
+    return (root) => m.renderWorkforceSection(root, 'dashboard');
+  },
+  wf_absensi: async () => {
+    const m = await import('./views/workforceView.ts');
+    return (root) => m.renderWorkforceSection(root, 'absensi');
+  },
+  wf_sp: async () => {
+    const m = await import('./views/workforceView.ts');
+    return (root) => m.renderWorkforceSection(root, 'sp');
+  },
+  wf_laporan: async () => {
+    const m = await import('./views/workforceView.ts');
+    return (root) => m.renderWorkforceSection(root, 'laporan');
+  },
   gudang: async () => {
     const m = await import('./views/adminViews.ts');
     return (root) => m.renderKelolaGudang(root);

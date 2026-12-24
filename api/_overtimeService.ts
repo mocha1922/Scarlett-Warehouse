@@ -14,6 +14,7 @@ import {
   isValidIsoDate,
   isValidYearMonth,
   normalizeEmployeeCode,
+  normalizeIsoDateInput,
   normalizeOvertimeTeam,
   roundHours,
   roundMoney,
@@ -48,95 +49,99 @@ declare global {
   var _sgpOvertimeSchemaV2Promise: Promise<void> | undefined;
 }
 
-const OVERTIME_DDL = `
-CREATE TABLE IF NOT EXISTS employees (
-  id VARCHAR(64) PRIMARY KEY,
-  employee_id VARCHAR(64) NOT NULL UNIQUE,
-  full_name VARCHAR(160) NOT NULL,
-  position VARCHAR(120) NOT NULL DEFAULT '',
-  site VARCHAR(120) NOT NULL DEFAULT '',
-  team VARCHAR(1) NOT NULL CHECK (team IN ('A', 'B', 'C')),
-  user_id VARCHAR(64) NULL REFERENCES users(id) ON DELETE SET NULL,
-  status VARCHAR(16) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
-  created_by VARCHAR(120) NOT NULL DEFAULT 'system',
-  updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_employees_team_status ON employees(team, status);
-CREATE INDEX IF NOT EXISTS idx_employees_site ON employees(site);
-CREATE INDEX IF NOT EXISTS idx_employees_full_name ON employees(full_name);
-
-CREATE TABLE IF NOT EXISTS overtime_settings (
-  id SMALLINT PRIMARY KEY CHECK (id = 1),
-  hourly_rate NUMERIC(12,2) NOT NULL DEFAULT 15000 CHECK (hourly_rate > 0),
-  admin_access_enabled BOOLEAN NOT NULL DEFAULT FALSE,
-  admin_allowed_teams JSONB NOT NULL DEFAULT '[]'::jsonb,
-  revision BIGINT NOT NULL DEFAULT 1,
-  updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS overtime_entries (
-  id VARCHAR(64) PRIMARY KEY,
-  idempotency_key VARCHAR(120) NULL UNIQUE,
-  employee_pk VARCHAR(64) NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
-  employee_id_snapshot VARCHAR(64) NOT NULL,
-  employee_name_snapshot VARCHAR(160) NOT NULL,
-  position_snapshot VARCHAR(120) NOT NULL DEFAULT '',
-  site_snapshot VARCHAR(120) NOT NULL DEFAULT '',
-  team_snapshot VARCHAR(1) NOT NULL CHECK (team_snapshot IN ('A', 'B', 'C')),
-  overtime_date DATE NOT NULL,
-  hours NUMERIC(5,2) NOT NULL CHECK (hours > 0 AND hours <= 24),
-  rate_per_hour NUMERIC(12,2) NOT NULL CHECK (rate_per_hour > 0),
-  total_amount NUMERIC(14,2) NOT NULL CHECK (total_amount >= 0),
-  activity TEXT NOT NULL,
-  notes TEXT NOT NULL DEFAULT '',
-  status VARCHAR(20) NOT NULL DEFAULT 'APPROVED' CHECK (status IN ('DRAFT', 'SUBMITTED', 'APPROVED', 'REJECTED', 'LOCKED')),
-  rejection_reason TEXT NOT NULL DEFAULT '',
-  submitted_at TIMESTAMPTZ NULL,
-  submitted_by VARCHAR(120) NOT NULL DEFAULT '',
-  approved_at TIMESTAMPTZ NULL,
-  approved_by VARCHAR(120) NOT NULL DEFAULT '',
-  locked_at TIMESTAMPTZ NULL,
-  locked_by VARCHAR(120) NOT NULL DEFAULT '',
-  created_by VARCHAR(120) NOT NULL DEFAULT 'system',
-  updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  deleted_at TIMESTAMPTZ NULL,
-  deleted_by VARCHAR(120) NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_ot_entries_date_team ON overtime_entries(overtime_date DESC, team_snapshot) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_ot_entries_emp_date ON overtime_entries(employee_pk, overtime_date DESC) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_ot_entries_status_date ON overtime_entries(status, overtime_date DESC) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_ot_entries_site_date ON overtime_entries(site_snapshot, overtime_date DESC) WHERE deleted_at IS NULL;
-
--- Database-layer Super Admin write guard:
--- Every app mutation must explicitly set transaction-local app.overtime_actor_role = 'super_admin'.
-CREATE OR REPLACE FUNCTION sgp_guard_overtime_super_admin()
-RETURNS TRIGGER AS $$
-BEGIN
-  IF current_setting('app.overtime_actor_role', true) IS DISTINCT FROM 'super_admin' THEN
-    RAISE EXCEPTION 'Operasi tabel lemburan hanya diizinkan melalui otorisasi Super Admin.'
-      USING ERRCODE = '42501';
-  END IF;
-  RETURN COALESCE(NEW, OLD);
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS trg_guard_ot_entries_super_admin ON overtime_entries;
-CREATE TRIGGER trg_guard_ot_entries_super_admin
-  BEFORE INSERT OR UPDATE OR DELETE ON overtime_entries
-  FOR EACH ROW EXECUTE FUNCTION sgp_guard_overtime_super_admin();
-
-DROP TRIGGER IF EXISTS trg_guard_ot_settings_super_admin ON overtime_settings;
-CREATE TRIGGER trg_guard_ot_settings_super_admin
-  BEFORE INSERT OR UPDATE OR DELETE ON overtime_settings
-  FOR EACH ROW EXECUTE FUNCTION sgp_guard_overtime_super_admin();
-`;
+const OVERTIME_DDL_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS employees (
+    id VARCHAR(64) PRIMARY KEY,
+    employee_id VARCHAR(64) NOT NULL UNIQUE,
+    full_name VARCHAR(160) NOT NULL,
+    position VARCHAR(120) NOT NULL DEFAULT '',
+    site VARCHAR(120) NOT NULL DEFAULT '',
+    team VARCHAR(1) NOT NULL CHECK (team IN ('A', 'B', 'C')),
+    user_id VARCHAR(64) NULL REFERENCES users(id) ON DELETE SET NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+    created_by VARCHAR(120) NOT NULL DEFAULT 'system',
+    updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS position VARCHAR(120) NOT NULL DEFAULT ''`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS site VARCHAR(120) NOT NULL DEFAULT ''`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'active'`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS user_id VARCHAR(64) NULL`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS created_by VARCHAR(120) NOT NULL DEFAULT 'system'`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS updated_by VARCHAR(120) NOT NULL DEFAULT 'system'`,
+  `CREATE INDEX IF NOT EXISTS idx_employees_team_status ON employees(team, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_employees_site ON employees(site)`,
+  `CREATE INDEX IF NOT EXISTS idx_employees_full_name ON employees(full_name)`,
+  `CREATE TABLE IF NOT EXISTS overtime_settings (
+    id SMALLINT PRIMARY KEY CHECK (id = 1),
+    hourly_rate NUMERIC(12,2) NOT NULL DEFAULT 15000 CHECK (hourly_rate > 0),
+    admin_access_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    admin_allowed_teams JSONB NOT NULL DEFAULT '[]'::jsonb,
+    revision BIGINT NOT NULL DEFAULT 1,
+    updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS admin_access_enabled BOOLEAN NOT NULL DEFAULT FALSE`,
+  `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS admin_allowed_teams JSONB NOT NULL DEFAULT '[]'::jsonb`,
+  `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1`,
+  `CREATE TABLE IF NOT EXISTS overtime_entries (
+    id VARCHAR(64) PRIMARY KEY,
+    idempotency_key VARCHAR(120) NULL UNIQUE,
+    employee_pk VARCHAR(64) NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
+    employee_id_snapshot VARCHAR(64) NOT NULL,
+    employee_name_snapshot VARCHAR(160) NOT NULL,
+    position_snapshot VARCHAR(120) NOT NULL DEFAULT '',
+    site_snapshot VARCHAR(120) NOT NULL DEFAULT '',
+    team_snapshot VARCHAR(1) NOT NULL CHECK (team_snapshot IN ('A', 'B', 'C')),
+    overtime_date DATE NOT NULL,
+    hours NUMERIC(5,2) NOT NULL CHECK (hours > 0 AND hours <= 24),
+    rate_per_hour NUMERIC(12,2) NOT NULL CHECK (rate_per_hour > 0),
+    total_amount NUMERIC(14,2) NOT NULL CHECK (total_amount >= 0),
+    activity TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    status VARCHAR(20) NOT NULL DEFAULT 'APPROVED' CHECK (status IN ('DRAFT', 'SUBMITTED', 'APPROVED', 'REJECTED', 'LOCKED')),
+    rejection_reason TEXT NOT NULL DEFAULT '',
+    submitted_at TIMESTAMPTZ NULL,
+    submitted_by VARCHAR(120) NOT NULL DEFAULT '',
+    approved_at TIMESTAMPTZ NULL,
+    approved_by VARCHAR(120) NOT NULL DEFAULT '',
+    locked_at TIMESTAMPTZ NULL,
+    locked_by VARCHAR(120) NOT NULL DEFAULT '',
+    created_by VARCHAR(120) NOT NULL DEFAULT 'system',
+    updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at TIMESTAMPTZ NULL,
+    deleted_by VARCHAR(120) NULL
+  )`,
+  `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(120) NULL`,
+  `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL`,
+  `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(120) NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_ot_entries_date_team ON overtime_entries(overtime_date DESC, team_snapshot) WHERE deleted_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_ot_entries_emp_date ON overtime_entries(employee_pk, overtime_date DESC) WHERE deleted_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_ot_entries_status_date ON overtime_entries(status, overtime_date DESC) WHERE deleted_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_ot_entries_site_date ON overtime_entries(site_snapshot, overtime_date DESC) WHERE deleted_at IS NULL`,
+  `CREATE OR REPLACE FUNCTION sgp_guard_overtime_super_admin()
+   RETURNS TRIGGER AS $$
+   BEGIN
+     IF current_setting('app.overtime_actor_role', true) IS DISTINCT FROM 'super_admin' THEN
+       RAISE EXCEPTION 'Operasi tabel lemburan hanya diizinkan melalui otorisasi Super Admin.'
+         USING ERRCODE = '42501';
+     END IF;
+     RETURN COALESCE(NEW, OLD);
+   END;
+   $$ LANGUAGE plpgsql`,
+  `DROP TRIGGER IF EXISTS trg_guard_ot_entries_super_admin ON overtime_entries`,
+  `CREATE TRIGGER trg_guard_ot_entries_super_admin
+     BEFORE INSERT OR UPDATE OR DELETE ON overtime_entries
+     FOR EACH ROW EXECUTE FUNCTION sgp_guard_overtime_super_admin()`,
+  `DROP TRIGGER IF EXISTS trg_guard_ot_settings_super_admin ON overtime_settings`,
+  `CREATE TRIGGER trg_guard_ot_settings_super_admin
+     BEFORE INSERT OR UPDATE OR DELETE ON overtime_settings
+     FOR EACH ROW EXECUTE FUNCTION sgp_guard_overtime_super_admin()`,
+];
 
 async function runOvertimeSchemaInit(pool: Pool): Promise<void> {
   await ensureRelationalSchema();
@@ -144,7 +149,9 @@ async function runOvertimeSchemaInit(pool: Pool): Promise<void> {
   try {
     await client.query('BEGIN');
     await client.query(`SELECT set_config('app.overtime_actor_role', 'super_admin', true)`);
-    await client.query(OVERTIME_DDL);
+    for (const stmt of OVERTIME_DDL_STATEMENTS) {
+      await client.query(stmt);
+    }
     // Force legacy admin_access_enabled off for strict Super Admin isolation.
     await client.query(
       `INSERT INTO overtime_settings (id, hourly_rate, admin_access_enabled, admin_allowed_teams, revision, updated_by)
@@ -158,6 +165,7 @@ async function runOvertimeSchemaInit(pool: Pool): Promise<void> {
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
+    console.error('[overtime] schema init failed:', redactPgErrorMessage(err));
     throw err;
   } finally {
     client.release();
@@ -467,11 +475,25 @@ function parseOptionalTeam(raw: unknown): OvertimeTeam | null {
   return normalizeOvertimeTeam(s);
 }
 
-// === Validation Schemas ===
-const teamSchema = z.enum(['A', 'B', 'C']);
+// === Validation Schemas (accepts flexible safe inputs: numeric Employee ID, DD-MM-YYYY or YYYY-MM-DD, comma/dot decimals) ===
+const teamSchema = z
+  .union([z.string(), z.null(), z.undefined()])
+  .transform((v) => normalizeOvertimeTeam(v))
+  .refine((v): v is OvertimeTeam => v === 'A' || v === 'B' || v === 'C', 'Tim harus dipilih antara A, B, atau C.');
+
+const employeeIdSchema = z
+  .union([z.string(), z.number()])
+  .transform((v) => normalizeEmployeeCode(v))
+  .refine((v) => v.length >= 1 && v.length <= 64, 'Employee ID wajib diisi (maks. 64 karakter).');
+
+const isoDateFieldSchema = z
+  .string()
+  .trim()
+  .transform((v) => normalizeIsoDateInput(v))
+  .refine((v) => Boolean(v), 'Tanggal lembur tidak valid (gunakan YYYY-MM-DD atau DD-MM-YYYY).');
 
 const employeeSchema = z.object({
-  employeeId: z.string().trim().min(1, 'Employee ID wajib diisi.').max(64),
+  employeeId: employeeIdSchema,
   fullName: z.string().trim().min(1, 'Nama karyawan wajib diisi.').max(160),
   position: z.string().trim().max(120).optional().default(''),
   site: z.string().trim().max(120).optional().default(''),
@@ -481,7 +503,7 @@ const employeeSchema = z.object({
 });
 
 const batchEntriesSchema = z.object({
-  overtimeDate: z.string().trim().refine(isValidIsoDate, 'Tanggal lembur tidak valid (YYYY-MM-DD).'),
+  overtimeDate: isoDateFieldSchema,
   team: teamSchema.optional(),
   activity: z.string().trim().max(500).optional().default(''),
   notes: z.string().trim().max(1000).optional().default(''),
@@ -493,7 +515,7 @@ const batchEntriesSchema = z.object({
         hours: z.union([z.number(), z.string()]),
         activity: z.string().trim().max(500).optional(),
         notes: z.string().trim().max(1000).optional(),
-        overtimeDate: z.string().trim().refine(isValidIsoDate, 'Tanggal baris tidak valid.').optional(),
+        overtimeDate: isoDateFieldSchema.optional(),
         idempotencyKey: z.string().trim().max(120).optional(),
       })
     )
@@ -502,7 +524,7 @@ const batchEntriesSchema = z.object({
 });
 
 const updateEntrySchema = z.object({
-  overtimeDate: z.string().trim().refine(isValidIsoDate, 'Tanggal tidak valid.').optional(),
+  overtimeDate: isoDateFieldSchema.optional(),
   hours: z.union([z.number(), z.string()]).optional(),
   activity: z.string().trim().min(2, 'Deskripsi pekerjaan wajib diisi.').max(500).optional(),
   notes: z.string().trim().max(1000).optional(),
@@ -510,14 +532,14 @@ const updateEntrySchema = z.object({
 });
 
 const settingsSchema = z.object({
-  hourlyRate: z.number().positive('Tarif lembur harus lebih dari Rp0.').max(10_000_000),
+  hourlyRate: z.union([z.number(), z.string()]).transform((v) => Number(String(v).replace(/[^\d.,-]/g, '').replace(',', '.'))).refine((n) => Number.isFinite(n) && n > 0 && n <= 10_000_000, 'Tarif lembur harus di antara Rp1 sampai Rp10.000.000.'),
 });
 
 const importEmployeesSchema = z.object({
   rows: z
     .array(
       z.object({
-        employeeId: z.string().trim().min(1).max(64),
+        employeeId: z.union([z.string(), z.number()]).transform((v) => String(v ?? '').trim()).refine((v) => v.length >= 1 && v.length <= 64),
         fullName: z.string().trim().min(1).max(160),
         position: z.string().trim().max(120).optional().default(''),
         site: z.string().trim().max(120).optional().default(''),
@@ -528,9 +550,72 @@ const importEmployeesSchema = z.object({
     .max(1000),
 });
 
+function mapOvertimeError(err: unknown, req: Request): { status: number; error: string; code?: string } {
+  if (err instanceof AppHttpError || ((err as { name?: string })?.name === 'AppHttpError' && typeof (err as { status?: number })?.status === 'number')) {
+    const e = err as { status: number; message: string; code?: string };
+    return { status: e.status, error: e.message, ...(e.code ? { code: e.code } : {}) };
+  }
+  const pg = err as { code?: string; constraint?: string; table?: string; message?: string } | null;
+  const code = typeof pg?.code === 'string' ? pg.code : '';
+  const safeMsg = redactPgErrorMessage(err);
+  console.error(
+    `[overtime] ${req.method} ${req.path} failed`,
+    JSON.stringify({ code, constraint: pg?.constraint || '', table: pg?.table || '', message: safeMsg })
+  );
+
+  if (code === '23505') {
+    if (String(pg?.constraint || '').includes('employee_id')) {
+      return { status: 409, error: 'Employee ID sudah terdaftar di Master Employee.', code: 'DUPLICATE_EMPLOYEE_ID' };
+    }
+    if (String(pg?.constraint || '').includes('idempotency')) {
+      return { status: 409, error: 'Transaksi ini sudah pernah disimpan (duplikat dicegah).', code: 'DUPLICATE_ENTRY' };
+    }
+    return { status: 409, error: 'Data duplikat atau sudah terdaftar.', code: 'CONFLICT' };
+  }
+  if (code === '23503') {
+    return { status: 400, error: 'Referensi data karyawan tidak ditemukan di Master Employee.', code: 'INVALID_REFERENCE' };
+  }
+  if (code === '23514') {
+    return { status: 400, error: 'Data tidak memenuhi aturan validasi (cek Tim A/B/C, jam 0,1–24, atau tarif > 0).', code: 'CHECK_VIOLATION' };
+  }
+  if (code === '22P02') {
+    return { status: 400, error: 'Format tanggal atau angka tidak valid.', code: 'INVALID_FORMAT' };
+  }
+  if (code === '22001') {
+    return { status: 400, error: 'Panjang teks melebihi batas maksimal kolom database.', code: 'VALUE_TOO_LONG' };
+  }
+  if (code === '42501') {
+    return { status: 403, error: 'Operasi database ditolak oleh proteksi Super Admin.', code: 'DB_FORBIDDEN' };
+  }
+  if (code === '42P01' || code === '42703') {
+    // Reset cached schema init promise so the next request safely re-runs idempotent migrations.
+    globalThis._sgpOvertimeSchemaV2Promise = undefined;
+    return { status: 500, error: 'Struktur tabel lemburan sedang disinkronkan. Silakan coba simpan ulang.', code: 'SCHEMA_MISMATCH' };
+  }
+  if (
+    code === '08001' ||
+    code === '08006' ||
+    code === '57P01' ||
+    code === '53300' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ENOTFOUND'
+  ) {
+    return { status: 503, error: 'Koneksi ke database Neon PostgreSQL sedang bermasalah. Coba beberapa saat lagi.', code: 'DB_UNAVAILABLE' };
+  }
+  return { status: 500, error: 'Terjadi kesalahan internal server saat memproses data lemburan.', code: 'INTERNAL_ERROR' };
+}
+
 function wrap(fn: (req: Request, res: Response, next: NextFunction) => Promise<void>): RequestHandler {
   return (req, res, next) => {
-    void fn(req, res, next).catch(next);
+    void fn(req, res, next).catch((err) => {
+      if (res.headersSent) return;
+      const mapped = mapOvertimeError(err, req);
+      res.status(mapped.status).json({
+        error: mapped.error,
+        ...(mapped.code ? { code: mapped.code } : {}),
+      });
+    });
   };
 }
 
@@ -554,7 +639,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       auth,
       pool,
       secret,
-      actor: auth.appSub ? `${SUPER_ADMIN_ACTOR} (${auth.appSub})` : SUPER_ADMIN_ACTOR,
+      actor: (auth.appSub ? `${SUPER_ADMIN_ACTOR} (${auth.appSub})` : SUPER_ADMIN_ACTOR).slice(0, 120),
     };
   }
 
@@ -1311,6 +1396,17 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       const pk = `emp_${crypto.createHash('sha1').update(empCode).digest('hex').slice(0, 14)}`;
 
       const outcome = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
+        const existing = await client.query<{ full_name: string; team: string; status: string }>(
+          `SELECT full_name, team, status FROM employees WHERE employee_id = $1 LIMIT 1`,
+          [empCode]
+        );
+        if (existing.rows.length) {
+          const ex = existing.rows[0];
+          throw new AppHttpError(
+            409,
+            `Employee ID ${empCode} sudah terdaftar atas nama ${ex.full_name} (Tim ${ex.team}, status ${ex.status}).`
+          );
+        }
         const ins = await client.query<Record<string, unknown>>(
           `INSERT INTO employees (id, employee_id, full_name, position, site, team, user_id, status, created_by, updated_by)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)

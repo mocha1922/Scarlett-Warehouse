@@ -1039,7 +1039,7 @@ function bindInputPage(root: HTMLElement): void {
       const btn = document.getElementById('ot-s-submit') as HTMLButtonElement | null;
       if (btn) btn.disabled = true;
       try {
-        await createOvertimeBatch({
+        const res = await createOvertimeBatch({
           overtimeDate: state.inputDate,
           team: state.inputTeam,
           activity: state.inputSingleActivity.trim(),
@@ -1052,7 +1052,11 @@ function bindInputPage(root: HTMLElement): void {
         state.inputSingleHours = '2';
         state.inputSingleActivity = '';
         state.inputSingleNotes = '';
-        showToast('Transaksi lembur berhasil disimpan.', 'ok');
+        if (res.createdCount === 0 && res.duplicatesSkipped > 0) {
+          showToast('Transaksi sudah pernah tersimpan (duplikat dicegah).', 'warn');
+        } else {
+          showToast('Transaksi lembur berhasil disimpan.', 'ok');
+        }
       } catch (err: any) {
         showToast(err?.message || 'Gagal menyimpan transaksi lembur.', 'err');
       } finally {
@@ -1175,7 +1179,13 @@ function bindInputPage(root: HTMLElement): void {
         { employeePk: '', hours: '2', activity: '' },
       ];
       state.bulkDefaultActivity = '';
-      showToast(`${res.createdCount} transaksi lembur berhasil disimpan.`, 'ok');
+      const extra = res.duplicatesSkipped ? ` (${res.duplicatesSkipped} duplikat dicegah)` : '';
+      showToast(
+        res.createdCount === 0 && res.duplicatesSkipped > 0
+          ? 'Seluruh baris sudah pernah tersimpan sebelumnya (duplikat dicegah).'
+          : `${res.createdCount} transaksi lembur berhasil disimpan${extra}.`,
+        res.createdCount > 0 ? 'ok' : 'warn'
+      );
     } catch (err: any) {
       showToast(err?.message || 'Gagal menyimpan bulk input.', 'err');
     } finally {

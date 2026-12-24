@@ -64,7 +64,19 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     body = null;
   }
   if (!res.ok) {
-    const msg = (body && typeof body.error === 'string' && body.error) || `Permintaan gagal (${res.status}).`;
+    const statusFallback: Record<number, string> = {
+      400: 'Data input tidak valid. Periksa kembali kolom yang diisi.',
+      401: 'Sesi login belum aktif atau sudah berakhir. Silakan login ulang.',
+      403: 'Akses ditolak. Fitur ini hanya dapat digunakan oleh Super Admin.',
+      404: 'Data karyawan atau transaksi tidak ditemukan.',
+      409: 'Data duplikat atau terjadi konflik dengan data yang sudah ada.',
+      503: 'Koneksi ke database sedang bermasalah. Coba beberapa saat lagi.',
+      500: 'Terjadi kesalahan internal server saat memproses permintaan.',
+    };
+    const msg =
+      (body && typeof body.error === 'string' && body.error.trim()) ||
+      statusFallback[res.status] ||
+      `Permintaan gagal (HTTP ${res.status}).`;
     throw new OvertimeApiError(msg, res.status);
   }
   return body as T;

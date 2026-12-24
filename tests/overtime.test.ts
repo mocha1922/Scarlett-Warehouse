@@ -11,6 +11,7 @@ import {
   formatRupiah,
   formatRupiahCompact,
   formatShortDateId,
+  normalizeIsoDateInput,
   normalizeOvertimeTeam,
   roundHours,
   sanitizeTeamsList,
@@ -150,4 +151,38 @@ test('formatting helpers, team normalization, date presets, and csv safety', () 
 
   assert.equal(csvSafeCell('=SUM(A1:A2)'), "'=SUM(A1:A2)");
   assert.equal(csvSafeCell('Bongkar, muatan'), '"Bongkar, muatan"');
+});
+
+test('dummy payload 80000637 AGUNG ANGGORO normalizes date and comma decimal hours accurately', () => {
+  const isoDate = normalizeIsoDateInput('24-12-2026');
+  assert.equal(isoDate, '2026-12-24');
+  assert.equal(normalizeIsoDateInput('2026-12-24'), '2026-12-24');
+  assert.equal(normalizeIsoDateInput('31-02-2026'), '');
+
+  const hours = roundHours('2,5');
+  assert.equal(hours, 2.5);
+  const total = calculateOvertimeTotal(hours, 15000);
+  assert.equal(total, 37500);
+  assert.equal(formatRupiah(total), 'Rp37.500');
+
+  const pivot = buildMonthlyPivot(
+    [
+      {
+        employeePk: 'emp_80000637',
+        employeeId: '80000637',
+        employeeName: 'AGUNG ANGGORO',
+        team: 'A',
+        position: 'Stockkeeper',
+        site: 'GP1',
+        overtimeDate: isoDate,
+        hours,
+        totalAmount: total,
+      },
+    ],
+    '2026-12'
+  );
+  assert.equal(pivot.grandTotalEmployees, 1);
+  assert.equal(pivot.grandTotalHours, 2.5);
+  assert.equal(pivot.grandTotalAmount, 37500);
+  assert.equal(pivot.rows[0].dailyHours[24], 2.5);
 });

@@ -4155,6 +4155,21 @@ export function createApp(options?: CreateAppOptions) {
       res.status(err.status).json({ error: err.message });
       return;
     }
+    const maybeHttpErr = err as { name?: string; status?: number; message?: string; code?: string } | null;
+    if (
+      maybeHttpErr &&
+      maybeHttpErr.name === 'AppHttpError' &&
+      typeof maybeHttpErr.status === 'number' &&
+      maybeHttpErr.status >= 400 &&
+      maybeHttpErr.status < 600 &&
+      typeof maybeHttpErr.message === 'string'
+    ) {
+      res.status(maybeHttpErr.status).json({
+        error: maybeHttpErr.message,
+        ...(typeof maybeHttpErr.code === 'string' ? { code: maybeHttpErr.code } : {}),
+      });
+      return;
+    }
     const maybeParseErr = err as { type?: string; status?: number } | null;
     if (maybeParseErr && maybeParseErr.type === 'entity.parse.failed') {
       res.status(400).json({ error: 'Format JSON permintaan tidak valid.' });

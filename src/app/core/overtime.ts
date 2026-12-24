@@ -281,6 +281,17 @@ export function isValidIsoDate(value: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
+export function normalizeIsoDateInput(value: unknown): string {
+  const s = String(value ?? '').trim();
+  if (isValidIsoDate(s)) return s;
+  const dmy = /^(\d{2})[-/](\d{2})[-/](\d{4})$/.exec(s);
+  if (dmy) {
+    const iso = `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+    if (isValidIsoDate(iso)) return iso;
+  }
+  return '';
+}
+
 export function isValidYearMonth(value: string): boolean {
   if (!/^\d{4}-\d{2}$/.test(value)) return false;
   const [y, m] = value.split('-').map(Number);

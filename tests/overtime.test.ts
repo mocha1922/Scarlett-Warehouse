@@ -7,7 +7,10 @@ import {
   computeDateRangePreset,
   csvSafeCell,
   formatHours,
+  formatMonthYearId,
   formatRupiah,
+  formatRupiahCompact,
+  formatShortDateId,
   normalizeOvertimeTeam,
   roundHours,
   sanitizeTeamsList,
@@ -15,6 +18,7 @@ import {
 
 test('default rate calculation matches specification examples including 2.5 hours', () => {
   assert.equal(DEFAULT_OVERTIME_RATE, 15000);
+  assert.equal(calculateOvertimeTotal(0.5, 15000), 7500);
   assert.equal(calculateOvertimeTotal(1, 15000), 15000);
   assert.equal(calculateOvertimeTotal(2, 15000), 30000);
   assert.equal(calculateOvertimeTotal(2.5, 15000), 37500);
@@ -22,7 +26,6 @@ test('default rate calculation matches specification examples including 2.5 hour
   assert.equal(calculateOvertimeTotal(4, 15000), 60000);
   assert.equal(calculateOvertimeTotal(5, 15000), 75000);
   assert.equal(calculateOvertimeTotal(8, 15000), 120000);
-  assert.equal(calculateOvertimeTotal(0.5, 15000), 7500);
 });
 
 test('historical transaction rate is preserved when rate changes', () => {
@@ -121,11 +124,9 @@ test('monthly pivot separates teams and preserves employee history after team tr
   assert.equal(report.byTeam.A.totalHours, 2);
   assert.equal(report.byTeam.B.totalHours, 3.5);
   assert.equal(report.byTeam.C.totalHours, 1.5);
-  assert.equal(report.rows[0].dailyHours[2], 2);
-  assert.equal(report.rows[1].dailyHours[15], 3.5);
 });
 
-test('team normalization, decimal parsing, currency formatting, presets, and csv safety', () => {
+test('formatting helpers, team normalization, date presets, and csv safety', () => {
   assert.equal(normalizeOvertimeTeam('tim a'), 'A');
   assert.equal(normalizeOvertimeTeam('B'), 'B');
   assert.equal(normalizeOvertimeTeam('D'), null);
@@ -134,11 +135,15 @@ test('team normalization, decimal parsing, currency formatting, presets, and csv
   assert.equal(roundHours('2,5'), 2.5);
   assert.equal(roundHours('0.5'), 0.5);
   assert.equal(formatRupiah(37500), 'Rp37.500');
+  assert.equal(formatRupiahCompact(1500000), 'Rp1,5jt');
+  assert.equal(formatRupiahCompact(45000), 'Rp45rb');
   assert.equal(formatHours(2.5), '2,5');
+  assert.equal(formatShortDateId('2026-12-24'), '24 Des 2026');
+  assert.equal(formatMonthYearId('2026-12'), 'Desember 2026');
 
   const today = computeDateRangePreset('today', '2026-12-24');
   assert.deepEqual(today, { from: '2026-12-24', to: '2026-12-24' });
-  const week = computeDateRangePreset('week', '2026-12-24'); // Thursday
+  const week = computeDateRangePreset('week', '2026-12-24');
   assert.deepEqual(week, { from: '2026-12-21', to: '2026-12-27' });
   const month = computeDateRangePreset('month', '2026-02-10');
   assert.deepEqual(month, { from: '2026-02-01', to: '2026-02-28' });

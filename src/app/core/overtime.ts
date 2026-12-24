@@ -30,28 +30,28 @@ export const OVERTIME_STATUS_META: Record<
 > = {
   DRAFT: {
     label: 'Draft',
-    badgeClass: 'badge-neutral',
-    desc: 'Belum disubmit ke Super Admin',
+    badgeClass: 'ot-status-neutral',
+    desc: 'Tersimpan sebagai draft',
   },
   SUBMITTED: {
     label: 'Submitted',
-    badgeClass: 'badge-info',
-    desc: 'Menunggu pemeriksaan Super Admin',
+    badgeClass: 'ot-status-info',
+    desc: 'Menunggu persetujuan',
   },
   APPROVED: {
     label: 'Approved',
-    badgeClass: 'badge-ok',
+    badgeClass: 'ot-status-ok',
     desc: 'Disetujui Super Admin',
   },
   REJECTED: {
     label: 'Rejected',
-    badgeClass: 'badge-err',
-    desc: 'Ditolak — dapat diperbaiki Admin',
+    badgeClass: 'ot-status-err',
+    desc: 'Ditolak — dapat diperbaiki',
   },
   LOCKED: {
     label: 'Locked',
-    badgeClass: 'badge-warn',
-    desc: 'Terkunci permanen dari edit Admin',
+    badgeClass: 'ot-status-warn',
+    desc: 'Terkunci dari perubahan',
   },
 };
 
@@ -100,26 +100,36 @@ export interface OvertimeEntryDTO {
 }
 
 export interface OvertimeAccessDTO {
-  allowed: boolean;
-  mode: 'super_admin' | 'admin_pin' | 'grant' | 'none';
-  label: string;
-  role: 'super_admin' | 'admin' | 'stockkeeper';
-  allowedTeams: OvertimeTeam[];
+  allowed: true;
+  role: 'super_admin';
   hourlyRate: number;
-  canManageSettings: boolean;
-  canManageEmployees: boolean;
-  canApprove: boolean;
-  canLock: boolean;
-  canDeleteLocked: boolean;
   revision: number;
-  liveChannel?: string | null;
-  liveEnabled?: boolean;
+  liveChannel: string | null;
+  liveEnabled: boolean;
 }
 
 export interface OvertimeTeamSummary {
   team: OvertimeTeam;
   employeesCount: number;
   transactionsCount: number;
+  totalHours: number;
+  totalAmount: number;
+}
+
+export interface OvertimeDailyTrendPoint {
+  date: string; // YYYY-MM-DD
+  totalHours: number;
+  totalAmount: number;
+  transactionsCount: number;
+}
+
+export interface OvertimeTopEmployee {
+  employeePk: string;
+  employeeId: string;
+  employeeName: string;
+  team: OvertimeTeam;
+  site: string;
+  totalDays: number;
   totalHours: number;
   totalAmount: number;
 }
@@ -133,16 +143,35 @@ export interface OvertimeDashboardDTO {
   totalHours: number;
   totalAmount: number;
   totalTransactions: number;
-  pendingApprovalCount: number;
   byTeam: Record<OvertimeTeam, OvertimeTeamSummary>;
+  dailyTrend: OvertimeDailyTrendPoint[];
+  topEmployees: OvertimeTopEmployee[];
+  recentEntries: OvertimeEntryDTO[];
   sites: string[];
-  employeeOptions: Array<{
-    employeePk: string;
-    employeeId: string;
-    fullName: string;
-    team: OvertimeTeam;
-    site: string;
-  }>;
+}
+
+export interface OvertimeEmployeeRecapDTO {
+  employeePk: string;
+  employeeId: string;
+  employeeName: string;
+  position: string;
+  site: string;
+  team: OvertimeTeam;
+  totalDays: number;
+  totalTransactions: number;
+  totalHours: number;
+  totalAmount: number;
+}
+
+export interface OvertimeTeamRecapDTO {
+  team: OvertimeTeam;
+  employeesCount: number;
+  transactionsCount: number;
+  activeDaysCount: number;
+  totalHours: number;
+  totalAmount: number;
+  avgHoursPerEmployee: number;
+  costSharePct: number;
 }
 
 export interface MonthlyPivotEmployeeRow {
@@ -223,6 +252,18 @@ export function formatRupiah(amount: unknown): string {
   return `${rounded < 0 ? '-' : ''}Rp${formatted}`;
 }
 
+export function formatRupiahCompact(amount: unknown): string {
+  const n = Number(amount || 0);
+  if (!Number.isFinite(n)) return 'Rp0';
+  if (Math.abs(n) >= 1_000_000) {
+    return `Rp${(n / 1_000_000).toLocaleString('id-ID', { maximumFractionDigits: 1 })}jt`;
+  }
+  if (Math.abs(n) >= 1_000) {
+    return `Rp${(n / 1_000).toLocaleString('id-ID', { maximumFractionDigits: 0 })}rb`;
+  }
+  return formatRupiah(n);
+}
+
 export function formatHours(hours: unknown): string {
   const n = Number(hours || 0);
   if (!Number.isFinite(n)) return '0';
@@ -263,6 +304,23 @@ export function getCurrentWibYearMonth(nowMs = Date.now()): string {
   return getCurrentWibIsoDate(nowMs).slice(0, 7);
 }
 
+export function formatShortDateId(iso: string): string {
+  if (!isValidIsoDate(iso)) return iso;
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+  const [y, m, d] = iso.split('-').map(Number);
+  return `${d} ${months[m - 1]} ${y}`;
+}
+
+export function formatMonthYearId(ym: string): string {
+  if (!isValidYearMonth(ym)) return ym;
+  const months = [
+    'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+    'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+  ];
+  const [y, m] = ym.split('-').map(Number);
+  return `${months[m - 1]} ${y}`;
+}
+
 export function computeDateRangePreset(
   preset: 'today' | 'week' | 'month',
   baseIso = getCurrentWibIsoDate()
@@ -273,7 +331,7 @@ export function computeDateRangePreset(
   }
   if (preset === 'week') {
     const dt = new Date(Date.UTC(y, m - 1, d));
-    const dayOfWeek = dt.getUTCDay(); // 0=Sun..6=Sat
+    const dayOfWeek = dt.getUTCDay();
     const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
     const mon = new Date(Date.UTC(y, m - 1, d + diffToMon));
     const sun = new Date(Date.UTC(y, m - 1, d + diffToMon + 6));

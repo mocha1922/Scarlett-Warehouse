@@ -4147,10 +4147,6 @@ export function createApp(options?: CreateAppOptions) {
       };
     },
     getSessionSecret: getSessionSecretAsync,
-    getClientKey,
-    isRateLimited,
-    recordFailure,
-    clearFailures,
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

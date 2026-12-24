@@ -17,18 +17,17 @@ import {
   normalizeOvertimeTeam,
   roundHours,
   roundMoney,
-  sanitizeTeamsList,
   type EmployeeDTO,
-  type OvertimeAccessDTO,
   type OvertimeDashboardDTO,
+  type OvertimeEmployeeRecapDTO,
   type OvertimeEntryDTO,
   type OvertimeStatus,
   type OvertimeTeam,
+  type OvertimeTeamRecapDTO,
 } from '../src/app/core/overtime.ts';
 import { ensureRelationalSchema } from './_dbSchema.js';
 import { directDatabaseUrl, getPool, hasPostgresConfig, redactPgErrorMessage } from './_postgres.js';
 import { AppHttpError, formatServerWibDateTime } from './_storageCore.js';
-import { hashPasswordBcrypt, verifyPasswordAny } from './_userService.js';
 
 export interface OvertimeAuthContext {
   authenticated: boolean;
@@ -39,32 +38,14 @@ export interface OvertimeAuthContext {
 export interface MountOvertimeOptions {
   authorize: (req: Request) => Promise<OvertimeAuthContext>;
   getSessionSecret: () => Promise<Buffer>;
-  getClientKey: (req: Request) => string;
-  isRateLimited: (key: string) => boolean;
-  recordFailure: (key: string) => void;
-  clearFailures: (key: string) => void;
-}
-
-interface OvertimeGrantTokenPayload {
-  sub: string;
-  grantId: string;
-  tv: number;
-  label: string;
-  iat: number;
-  exp: number;
-}
-
-interface ResolvedOvertimeAccess extends OvertimeAccessDTO {
-  actorLabel: string;
-  grantId: string | null;
 }
 
 const OVERTIME_MODULE = 'Lemburan Inventory';
 const OVERTIME_PG_CHANNEL = 'scarlett_overtime_revision';
-const OVERTIME_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+const SUPER_ADMIN_ACTOR = 'Super Admin';
 
 declare global {
-  var _sgpOvertimeSchemaPromise: Promise<void> | undefined;
+  var _sgpOvertimeSchemaV2Promise: Promise<void> | undefined;
 }
 
 const OVERTIME_DDL = `
@@ -97,19 +78,6 @@ CREATE TABLE IF NOT EXISTS overtime_settings (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS overtime_access_grants (
-  id VARCHAR(64) PRIMARY KEY,
-  label VARCHAR(120) NOT NULL,
-  pin_hash TEXT NOT NULL,
-  allowed_teams JSONB NOT NULL DEFAULT '[]'::jsonb,
-  is_active BOOLEAN NOT NULL DEFAULT TRUE,
-  token_version INTEGER NOT NULL DEFAULT 1,
-  created_by VARCHAR(120) NOT NULL DEFAULT 'system',
-  updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
 CREATE TABLE IF NOT EXISTS overtime_entries (
   id VARCHAR(64) PRIMARY KEY,
   idempotency_key VARCHAR(120) NULL UNIQUE,
@@ -125,7 +93,7 @@ CREATE TABLE IF NOT EXISTS overtime_entries (
   total_amount NUMERIC(14,2) NOT NULL CHECK (total_amount >= 0),
   activity TEXT NOT NULL,
   notes TEXT NOT NULL DEFAULT '',
-  status VARCHAR(20) NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'SUBMITTED', 'APPROVED', 'REJECTED', 'LOCKED')),
+  status VARCHAR(20) NOT NULL DEFAULT 'APPROVED' CHECK (status IN ('DRAFT', 'SUBMITTED', 'APPROVED', 'REJECTED', 'LOCKED')),
   rejection_reason TEXT NOT NULL DEFAULT '',
   submitted_at TIMESTAMPTZ NULL,
   submitted_by VARCHAR(120) NOT NULL DEFAULT '',
@@ -145,6 +113,29 @@ CREATE INDEX IF NOT EXISTS idx_ot_entries_date_team ON overtime_entries(overtime
 CREATE INDEX IF NOT EXISTS idx_ot_entries_emp_date ON overtime_entries(employee_pk, overtime_date DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_ot_entries_status_date ON overtime_entries(status, overtime_date DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_ot_entries_site_date ON overtime_entries(site_snapshot, overtime_date DESC) WHERE deleted_at IS NULL;
+
+-- Database-layer Super Admin write guard:
+-- Every app mutation must explicitly set transaction-local app.overtime_actor_role = 'super_admin'.
+CREATE OR REPLACE FUNCTION sgp_guard_overtime_super_admin()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF current_setting('app.overtime_actor_role', true) IS DISTINCT FROM 'super_admin' THEN
+    RAISE EXCEPTION 'Operasi tabel lemburan hanya diizinkan melalui otorisasi Super Admin.'
+      USING ERRCODE = '42501';
+  END IF;
+  RETURN COALESCE(NEW, OLD);
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_guard_ot_entries_super_admin ON overtime_entries;
+CREATE TRIGGER trg_guard_ot_entries_super_admin
+  BEFORE INSERT OR UPDATE OR DELETE ON overtime_entries
+  FOR EACH ROW EXECUTE FUNCTION sgp_guard_overtime_super_admin();
+
+DROP TRIGGER IF EXISTS trg_guard_ot_settings_super_admin ON overtime_settings;
+CREATE TRIGGER trg_guard_ot_settings_super_admin
+  BEFORE INSERT OR UPDATE OR DELETE ON overtime_settings
+  FOR EACH ROW EXECUTE FUNCTION sgp_guard_overtime_super_admin();
 `;
 
 async function runOvertimeSchemaInit(pool: Pool): Promise<void> {
@@ -152,11 +143,16 @@ async function runOvertimeSchemaInit(pool: Pool): Promise<void> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await client.query(`SELECT set_config('app.overtime_actor_role', 'super_admin', true)`);
     await client.query(OVERTIME_DDL);
+    // Force legacy admin_access_enabled off for strict Super Admin isolation.
     await client.query(
       `INSERT INTO overtime_settings (id, hourly_rate, admin_access_enabled, admin_allowed_teams, revision, updated_by)
        VALUES (1, $1, FALSE, '[]'::jsonb, 1, 'system')
-       ON CONFLICT (id) DO NOTHING`,
+       ON CONFLICT (id) DO UPDATE
+         SET admin_access_enabled = FALSE,
+             admin_allowed_teams = '[]'::jsonb
+       WHERE overtime_settings.admin_access_enabled = TRUE`,
       [DEFAULT_OVERTIME_RATE]
     );
     await client.query('COMMIT');
@@ -176,15 +172,39 @@ async function ensureOvertimePool(): Promise<Pool> {
   if (!pool) {
     throw new AppHttpError(503, 'Koneksi database PostgreSQL belum tersedia.');
   }
-  if (!globalThis._sgpOvertimeSchemaPromise) {
-    globalThis._sgpOvertimeSchemaPromise = runOvertimeSchemaInit(pool).catch((err) => {
-      globalThis._sgpOvertimeSchemaPromise = undefined;
+  if (!globalThis._sgpOvertimeSchemaV2Promise) {
+    globalThis._sgpOvertimeSchemaV2Promise = runOvertimeSchemaInit(pool).catch((err) => {
+      globalThis._sgpOvertimeSchemaV2Promise = undefined;
       console.error('Overtime schema init error:', redactPgErrorMessage(err));
       throw err;
     });
   }
-  await globalThis._sgpOvertimeSchemaPromise;
+  await globalThis._sgpOvertimeSchemaV2Promise;
   return pool;
+}
+
+// === Super Admin Database Transaction Guard (Layer 3) ===
+async function withSuperAdminTx<T>(
+  pool: Pool,
+  actorRole: OvertimeAuthContext['pinRole'],
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  if (actorRole !== 'super_admin') {
+    throw new AppHttpError(403, 'Akses ditolak: hanya Super Admin yang diizinkan mengubah data lemburan.');
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SELECT set_config('app.overtime_actor_role', 'super_admin', true)`);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // === Dedicated lightweight LISTEN/NOTIFY stream for Lemburan Inventory ===
@@ -283,81 +303,23 @@ async function streamOvertimeRevisions(res: Response, current: () => Promise<num
 }
 
 function overtimeRevisionChannel(secret: Buffer, day: number): string {
-  return crypto.createHmac('sha256', secret).update(`overtime-revision/${day}`).digest('hex');
-}
-
-// === Token helpers (PIN-based, NOT bound to email list) ===
-function issueOvertimeGrantToken(
-  payload: Omit<OvertimeGrantTokenPayload, 'iat' | 'exp'>,
-  secret: Buffer
-): { token: string; expiresAt: number } {
-  const now = Date.now();
-  const full: OvertimeGrantTokenPayload = {
-    ...payload,
-    iat: now,
-    exp: now + OVERTIME_TOKEN_TTL_MS,
-  };
-  const body = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', secret).update(`ot:${body}`).digest('base64url');
-  return { token: `${body}.${sig}`, expiresAt: full.exp };
-}
-
-function verifyOvertimeGrantToken(
-  rawToken: string | null | undefined,
-  secret: Buffer,
-  expectedSub: string
-): OvertimeGrantTokenPayload | null {
-  if (!rawToken || typeof rawToken !== 'string') return null;
-  const parts = rawToken.trim().split('.');
-  if (parts.length !== 2) return null;
-  const [body, sig] = parts;
-  if (!body || !sig) return null;
-  const expectedSig = crypto.createHmac('sha256', secret).update(`ot:${body}`).digest('base64url');
-  const a = Buffer.from(sig, 'utf8');
-  const b = Buffer.from(expectedSig, 'utf8');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as OvertimeGrantTokenPayload;
-    if (
-      !parsed ||
-      typeof parsed.grantId !== 'string' ||
-      !parsed.grantId ||
-      typeof parsed.tv !== 'number' ||
-      typeof parsed.exp !== 'number' ||
-      Date.now() > parsed.exp
-    ) {
-      return null;
-    }
-    if (parsed.sub && expectedSub && parsed.sub !== expectedSub) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function extractOvertimeToken(req: Request): string | null {
-  const hdr = req.headers['x-overtime-token'];
-  return typeof hdr === 'string' && hdr.trim() ? hdr.trim() : null;
+  return crypto.createHmac('sha256', secret).update(`overtime-revision-sa/${day}`).digest('hex');
 }
 
 // === DB helpers & row mappers ===
 async function readSettingsRow(client: Pool | PoolClient): Promise<{
   hourlyRate: number;
-  adminAccessEnabled: boolean;
-  adminAllowedTeams: OvertimeTeam[];
   revision: number;
   updatedBy: string;
   updatedAt: string;
 }> {
   const res = await client.query<Record<string, unknown>>(
-    `SELECT hourly_rate, admin_access_enabled, admin_allowed_teams, revision, updated_by, updated_at
+    `SELECT hourly_rate, revision, updated_by, updated_at
      FROM overtime_settings WHERE id = 1 LIMIT 1`
   );
   if (!res.rows.length) {
     return {
       hourlyRate: DEFAULT_OVERTIME_RATE,
-      adminAccessEnabled: false,
-      adminAllowedTeams: [],
       revision: 1,
       updatedBy: 'system',
       updatedAt: new Date().toISOString(),
@@ -366,8 +328,6 @@ async function readSettingsRow(client: Pool | PoolClient): Promise<{
   const r = res.rows[0];
   return {
     hourlyRate: Number(r.hourly_rate || DEFAULT_OVERTIME_RATE),
-    adminAccessEnabled: Boolean(r.admin_access_enabled),
-    adminAllowedTeams: sanitizeTeamsList(r.admin_allowed_teams),
     revision: Number(r.revision || 1),
     updatedBy: String(r.updated_by || 'system'),
     updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : new Date().toISOString(),
@@ -398,7 +358,6 @@ async function insertAuditLogInTx(
     entityLabel: string;
     summary: string;
     actorName: string;
-    actorRole: string;
     statusLabel?: string;
     qtyDelta?: number | null;
     before?: unknown;
@@ -421,7 +380,7 @@ async function insertAuditLogInTx(
       null,
       '',
       params.actorName,
-      params.actorRole,
+      'super_admin',
       OVERTIME_MODULE,
       params.action,
       params.entityId,
@@ -487,7 +446,7 @@ function mapEntryRow(r: Record<string, unknown>): OvertimeEntryDTO {
     totalAmount: roundMoney(Number(r.total_amount || 0)),
     activity: String(r.activity || ''),
     notes: String(r.notes || ''),
-    status: (String(r.status || 'DRAFT').toUpperCase() as OvertimeStatus) || 'DRAFT',
+    status: (String(r.status || 'APPROVED').toUpperCase() as OvertimeStatus) || 'APPROVED',
     rejectionReason: String(r.rejection_reason || ''),
     submittedAt: r.submitted_at ? new Date(String(r.submitted_at)).toISOString() : null,
     submittedBy: String(r.submitted_by || ''),
@@ -502,125 +461,10 @@ function mapEntryRow(r: Record<string, unknown>): OvertimeEntryDTO {
   };
 }
 
-function parseTeamFilter(raw: unknown, allowedTeams: OvertimeTeam[]): OvertimeTeam[] {
+function parseOptionalTeam(raw: unknown): OvertimeTeam | null {
   const s = String(raw ?? '').trim().toUpperCase();
-  if (!s || s === 'ALL') return allowedTeams;
-  const t = normalizeOvertimeTeam(s);
-  if (!t) return allowedTeams;
-  if (!allowedTeams.includes(t)) {
-    throw new AppHttpError(403, `Anda tidak memiliki izin akses untuk Tim ${t}.`);
-  }
-  return [t];
-}
-
-// === Access resolver ===
-async function resolveOvertimeAccess(
-  req: Request,
-  pool: Pool,
-  auth: OvertimeAuthContext,
-  secret: Buffer
-): Promise<ResolvedOvertimeAccess> {
-  const settings = await readSettingsRow(pool);
-  const channel = overtimeRevisionChannel(secret, Math.floor(Date.now() / 86400000));
-  const liveEnabled = Boolean(directDatabaseUrl() && process.env.WAREHOUSE_LIVE !== 'off');
-
-  if (auth.pinRole === 'super_admin') {
-    return {
-      allowed: true,
-      mode: 'super_admin',
-      label: 'Super Admin',
-      actorLabel: 'Super Admin',
-      grantId: null,
-      role: 'super_admin',
-      allowedTeams: [...OVERTIME_TEAMS],
-      hourlyRate: settings.hourlyRate,
-      canManageSettings: true,
-      canManageEmployees: true,
-      canApprove: true,
-      canLock: true,
-      canDeleteLocked: true,
-      revision: settings.revision,
-      liveChannel: channel,
-      liveEnabled,
-    };
-  }
-
-  // Check dedicated PIN grant token first
-  const otToken = verifyOvertimeGrantToken(extractOvertimeToken(req), secret, auth.appSub);
-  if (otToken) {
-    const gRes = await pool.query<Record<string, unknown>>(
-      `SELECT id, label, allowed_teams, is_active, token_version
-       FROM overtime_access_grants
-       WHERE id = $1 LIMIT 1`,
-      [otToken.grantId]
-    );
-    if (gRes.rows.length) {
-      const g = gRes.rows[0];
-      const allowedTeams = sanitizeTeamsList(g.allowed_teams);
-      if (Boolean(g.is_active) && Number(g.token_version) === otToken.tv && allowedTeams.length > 0) {
-        const label = String(g.label || 'Admin Lemburan');
-        return {
-          allowed: true,
-          mode: 'grant',
-          label,
-          actorLabel: `${label} (PIN)`,
-          grantId: String(g.id),
-          role: 'admin',
-          allowedTeams,
-          hourlyRate: settings.hourlyRate,
-          canManageSettings: false,
-          canManageEmployees: false,
-          canApprove: false,
-          canLock: false,
-          canDeleteLocked: false,
-          revision: settings.revision,
-          liveChannel: channel,
-          liveEnabled,
-        };
-      }
-    }
-  }
-
-  // Standard Admin PIN checked against Super Admin toggle & allowed teams
-  if (auth.pinRole === 'admin' && settings.adminAccessEnabled && settings.adminAllowedTeams.length > 0) {
-    return {
-      allowed: true,
-      mode: 'admin_pin',
-      label: 'Admin',
-      actorLabel: 'Admin (PIN)',
-      grantId: null,
-      role: 'admin',
-      allowedTeams: settings.adminAllowedTeams,
-      hourlyRate: settings.hourlyRate,
-      canManageSettings: false,
-      canManageEmployees: false,
-      canApprove: false,
-      canLock: false,
-      canDeleteLocked: false,
-      revision: settings.revision,
-      liveChannel: channel,
-      liveEnabled,
-    };
-  }
-
-  return {
-    allowed: false,
-    mode: 'none',
-    label: '',
-    actorLabel: '',
-    grantId: null,
-    role: auth.pinRole,
-    allowedTeams: [],
-    hourlyRate: settings.hourlyRate,
-    canManageSettings: false,
-    canManageEmployees: false,
-    canApprove: false,
-    canLock: false,
-    canDeleteLocked: false,
-    revision: settings.revision,
-    liveChannel: null,
-    liveEnabled: false,
-  };
+  if (!s || s === 'ALL') return null;
+  return normalizeOvertimeTeam(s);
 }
 
 // === Validation Schemas ===
@@ -638,10 +482,9 @@ const employeeSchema = z.object({
 
 const batchEntriesSchema = z.object({
   overtimeDate: z.string().trim().refine(isValidIsoDate, 'Tanggal lembur tidak valid (YYYY-MM-DD).'),
-  team: teamSchema,
-  activity: z.string().trim().min(2, 'Deskripsi aktivitas lembur wajib diisi.').max(500),
+  team: teamSchema.optional(),
+  activity: z.string().trim().max(500).optional().default(''),
   notes: z.string().trim().max(1000).optional().default(''),
-  submitImmediately: z.boolean().optional().default(false),
   idempotencyKey: z.string().trim().max(100).optional(),
   items: z
     .array(
@@ -650,6 +493,7 @@ const batchEntriesSchema = z.object({
         hours: z.union([z.number(), z.string()]),
         activity: z.string().trim().max(500).optional(),
         notes: z.string().trim().max(1000).optional(),
+        overtimeDate: z.string().trim().refine(isValidIsoDate, 'Tanggal baris tidak valid.').optional(),
         idempotencyKey: z.string().trim().max(120).optional(),
       })
     )
@@ -660,34 +504,13 @@ const batchEntriesSchema = z.object({
 const updateEntrySchema = z.object({
   overtimeDate: z.string().trim().refine(isValidIsoDate, 'Tanggal tidak valid.').optional(),
   hours: z.union([z.number(), z.string()]).optional(),
-  activity: z.string().trim().min(2).max(500).optional(),
+  activity: z.string().trim().min(2, 'Deskripsi pekerjaan wajib diisi.').max(500).optional(),
   notes: z.string().trim().max(1000).optional(),
-  ratePerHour: z.number().positive().max(10_000_000).optional(),
   overrideReason: z.string().trim().max(500).optional(),
-  submitImmediately: z.boolean().optional(),
-});
-
-const statusActionSchema = z.object({
-  action: z.enum(['SUBMIT', 'APPROVE', 'REJECT', 'LOCK', 'UNLOCK', 'REOPEN']),
-  reason: z.string().trim().max(500).optional().default(''),
 });
 
 const settingsSchema = z.object({
-  hourlyRate: z.number().positive('Tarif lembur harus lebih dari Rp0.').max(10_000_000).optional(),
-  adminAccessEnabled: z.boolean().optional(),
-  adminAllowedTeams: z.array(teamSchema).optional(),
-});
-
-const upsertGrantSchema = z.object({
-  id: z.string().trim().max(64).optional(),
-  label: z.string().trim().min(2, 'Label admin wajib diisi.').max(120),
-  pin: z.string().trim().min(4, 'PIN minimal 4 karakter.').max(32).optional(),
-  allowedTeams: z.array(teamSchema).min(1, 'Pilih minimal 1 tim.'),
-  isActive: z.boolean().optional().default(true),
-});
-
-const verifyGrantPinSchema = z.object({
-  pin: z.string().trim().min(1, 'PIN wajib diisi.').max(64),
+  hourlyRate: z.number().positive('Tarif lembur harus lebih dari Rp0.').max(10_000_000),
 });
 
 const importEmployeesSchema = z.object({
@@ -705,7 +528,6 @@ const importEmployeesSchema = z.object({
     .max(1000),
 });
 
-// === Route mount ===
 function wrap(fn: (req: Request, res: Response, next: NextFunction) => Promise<void>): RequestHandler {
   return (req, res, next) => {
     void fn(req, res, next).catch(next);
@@ -713,138 +535,57 @@ function wrap(fn: (req: Request, res: Response, next: NextFunction) => Promise<v
 }
 
 export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): void {
-  async function requireAuth(req: Request): Promise<{ auth: OvertimeAuthContext; secret: Buffer; pool: Pool }> {
-    const [auth, secret, pool] = await Promise.all([
-      deps.authorize(req),
-      deps.getSessionSecret(),
-      ensureOvertimePool(),
-    ]);
+  // Layer 2: STRICT SUPER ADMIN ONLY authorization on every endpoint.
+  async function requireSuperAdmin(
+    req: Request
+  ): Promise<{ auth: OvertimeAuthContext; pool: Pool; secret: Buffer; actor: string }> {
+    const [auth, secret] = await Promise.all([deps.authorize(req), deps.getSessionSecret()]);
     if (!auth.authenticated) {
       throw new AppHttpError(401, 'Silakan masuk terlebih dahulu.');
     }
-    return { auth, secret, pool };
+    if (auth.pinRole !== 'super_admin') {
+      throw new AppHttpError(
+        403,
+        'Akses ditolak. Menu dan API Lemburan Inventory hanya dapat diakses oleh Super Admin.'
+      );
+    }
+    const pool = await ensureOvertimePool();
+    return {
+      auth,
+      pool,
+      secret,
+      actor: auth.appSub ? `${SUPER_ADMIN_ACTOR} (${auth.appSub})` : SUPER_ADMIN_ACTOR,
+    };
   }
 
-  async function requireOvertimeAccess(
-    req: Request,
-    opts?: { superAdminOnly?: boolean }
-  ): Promise<{ access: ResolvedOvertimeAccess; pool: Pool; secret: Buffer }> {
-    const { auth, secret, pool } = await requireAuth(req);
-    const access = await resolveOvertimeAccess(req, pool, auth, secret);
-    if (!access.allowed) {
-      throw new AppHttpError(403, 'Anda tidak memiliki izin mengakses menu Lemburan Inventory.');
-    }
-    if (opts?.superAdminOnly && access.mode !== 'super_admin') {
-      throw new AppHttpError(403, 'Hanya Super Admin yang dapat melakukan tindakan ini.');
-    }
-    return { access, pool, secret };
-  }
-
-  // 1. Lightweight access check (called when Admin/Super Admin opens app or checks route)
+  // 1. Access bootstrap (strictly 403 for Admin, Stockkeeper, Coordinator, etc.)
   app.get(
     '/api/overtime/access',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      const [auth, secret] = await Promise.all([deps.authorize(req), deps.getSessionSecret()]);
-      if (!auth.authenticated) {
-        res.status(401).json({ error: 'Silakan masuk terlebih dahulu.' });
-        return;
-      }
-      if (!hasPostgresConfig()) {
-        res.json({
-          allowed: false,
-          mode: 'none',
-          label: '',
-          role: auth.pinRole,
-          allowedTeams: [],
-          hourlyRate: DEFAULT_OVERTIME_RATE,
-          canManageSettings: false,
-          canManageEmployees: false,
-          canApprove: false,
-          canLock: false,
-          canDeleteLocked: false,
-          revision: 0,
-          pgUnavailable: true,
-        });
-        return;
-      }
-      const pool = await ensureOvertimePool();
-      const access = await resolveOvertimeAccess(req, pool, auth, secret);
-      const { actorLabel: _a, grantId: _g, ...publicAccess } = access;
+      const { pool, secret } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
+      const liveChannel = overtimeRevisionChannel(secret, Math.floor(Date.now() / 86400000));
+      const liveEnabled = Boolean(directDatabaseUrl() && process.env.WAREHOUSE_LIVE !== 'off');
       res.json({
-        ...publicAccess,
-        hourlyRate: access.allowed ? access.hourlyRate : 0,
+        allowed: true,
+        role: 'super_admin',
+        hourlyRate: settings.hourlyRate,
+        revision: settings.revision,
+        liveChannel,
+        liveEnabled,
       });
     })
   );
 
-  // 2. Verify dedicated team-scoped Lemburan Admin PIN (NO email binding)
-  app.post(
-    '/api/overtime/pin/verify',
-    wrap(async (req, res) => {
-      const { auth, secret, pool } = await requireAuth(req);
-      const parsed = verifyGrantPinSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'PIN tidak valid.' });
-        return;
-      }
-      const rateKey = `${deps.getClientKey(req)}:overtime_pin`;
-      if (deps.isRateLimited(rateKey)) {
-        res.status(429).json({
-          error: 'Terlalu banyak percobaan PIN gagal. Tunggu 5 menit sebelum mencoba lagi.',
-        });
-        return;
-      }
-      const gRes = await pool.query<Record<string, unknown>>(
-        `SELECT id, label, pin_hash, allowed_teams, token_version
-         FROM overtime_access_grants
-         WHERE is_active = TRUE
-         ORDER BY created_at ASC`
-      );
-      let matched: Record<string, unknown> | null = null;
-      for (const row of gRes.rows) {
-        if (verifyPasswordAny(parsed.data.pin, String(row.pin_hash || ''))) {
-          matched = row;
-          break;
-        }
-      }
-      if (!matched) {
-        deps.recordFailure(rateKey);
-        res.status(401).json({ error: 'PIN Lemburan Inventory tidak sesuai atau tidak aktif.' });
-        return;
-      }
-      deps.clearFailures(rateKey);
-      const allowedTeams = sanitizeTeamsList(matched.allowed_teams);
-      if (!allowedTeams.length) {
-        res.status(403).json({ error: 'PIN Lemburan ini belum memiliki izin tim.' });
-        return;
-      }
-      const issued = issueOvertimeGrantToken(
-        {
-          sub: auth.appSub || '',
-          grantId: String(matched.id),
-          tv: Number(matched.token_version || 1),
-          label: String(matched.label || 'Admin Lemburan'),
-        },
-        secret
-      );
-      res.json({
-        ok: true,
-        token: issued.token,
-        expiresAt: issued.expiresAt,
-        label: String(matched.label || 'Admin Lemburan'),
-        allowedTeams,
-      });
-    })
-  );
-
-  // 3. Lightweight revision & SSE live sync (independent of warehouse sgp_store)
+  // 2. Revision check & SSE live sync (Super Admin channel only)
   app.get(
     '/api/overtime/revision',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      const { access } = await requireOvertimeAccess(req);
-      res.json({ revision: access.revision });
+      const { pool } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
+      res.json({ revision: settings.revision });
     })
   );
 
@@ -862,45 +603,36 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
     })
   );
 
-  // 4. Dashboard Summary (server-aggregated, team-isolated)
+  // 3. Dashboard (KPIs, team comparison, daily trend, top 5 employees, recent activity)
   app.get(
     '/api/overtime/dashboard',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      const { access, pool } = await requireOvertimeAccess(req);
+      const { pool } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
       const fallback = computeDateRangePreset('month', getCurrentWibIsoDate());
       const from = isValidIsoDate(String(req.query.from || '')) ? String(req.query.from) : fallback.from;
       const to = isValidIsoDate(String(req.query.to || '')) ? String(req.query.to) : fallback.to;
-      const teams = parseTeamFilter(req.query.team, access.allowedTeams);
+      const team = parseOptionalTeam(req.query.team);
       const site = String(req.query.site || '').trim();
-      const employeeFilter = String(req.query.employee || '').trim().toLowerCase();
-      const statusFilter = String(req.query.status || '').trim().toUpperCase();
 
       const conds: string[] = [
         'deleted_at IS NULL',
         'overtime_date >= $1::date',
         'overtime_date <= $2::date',
-        'team_snapshot = ANY($3::text[])',
       ];
-      const vals: unknown[] = [from, to, teams];
-
+      const vals: unknown[] = [from, to];
+      if (team) {
+        vals.push(team);
+        conds.push(`team_snapshot = $${vals.length}`);
+      }
       if (site && site !== 'ALL') {
         vals.push(site);
         conds.push(`site_snapshot = $${vals.length}`);
       }
-      if (employeeFilter) {
-        vals.push(`%${employeeFilter}%`);
-        conds.push(
-          `(LOWER(employee_name_snapshot) LIKE $${vals.length} OR LOWER(employee_id_snapshot) LIKE $${vals.length})`
-        );
-      }
-      if (statusFilter && statusFilter !== 'ALL') {
-        vals.push(statusFilter);
-        conds.push(`status = $${vals.length}`);
-      }
-
       const whereSql = conds.join(' AND ');
-      const [aggRes, teamRes, pendingRes, sitesRes, empRes] = await Promise.all([
+
+      const [aggRes, teamRes, trendRes, topRes, recentRes, sitesRes] = await Promise.all([
         pool.query<Record<string, unknown>>(
           `SELECT COUNT(DISTINCT employee_pk)::int AS total_emp,
                   COALESCE(SUM(hours), 0)::numeric AS total_hours,
@@ -919,24 +651,39 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
            GROUP BY team_snapshot`,
           vals
         ),
-        pool.query<{ cnt: number }>(
-          `SELECT COUNT(*)::int AS cnt FROM overtime_entries
-           WHERE deleted_at IS NULL AND status = 'SUBMITTED' AND team_snapshot = ANY($1::text[])`,
-          [access.allowedTeams]
-        ),
-        pool.query<{ site: string }>(
-          `SELECT DISTINCT site FROM employees
-           WHERE site <> '' AND team = ANY($1::text[])
-           ORDER BY site ASC`,
-          [access.allowedTeams]
+        pool.query<Record<string, unknown>>(
+          `SELECT overtime_date,
+                  COALESCE(SUM(hours), 0)::numeric AS total_hours,
+                  COALESCE(SUM(total_amount), 0)::numeric AS total_amount,
+                  COUNT(*)::int AS tx_count
+           FROM overtime_entries WHERE ${whereSql}
+           GROUP BY overtime_date
+           ORDER BY overtime_date ASC`,
+          vals
         ),
         pool.query<Record<string, unknown>>(
-          `SELECT id, employee_id, full_name, team, site
-           FROM employees
-           WHERE team = ANY($1::text[])
-           ORDER BY full_name ASC
-           LIMIT 500`,
-          [access.allowedTeams]
+          `SELECT employee_pk,
+                  MAX(employee_id_snapshot) AS emp_id,
+                  MAX(employee_name_snapshot) AS emp_name,
+                  MAX(team_snapshot) AS team,
+                  MAX(site_snapshot) AS site,
+                  COUNT(DISTINCT overtime_date)::int AS total_days,
+                  COALESCE(SUM(hours), 0)::numeric AS total_hours,
+                  COALESCE(SUM(total_amount), 0)::numeric AS total_amount
+           FROM overtime_entries WHERE ${whereSql}
+           GROUP BY employee_pk
+           ORDER BY total_hours DESC, total_amount DESC
+           LIMIT 5`,
+          vals
+        ),
+        pool.query<Record<string, unknown>>(
+          `SELECT * FROM overtime_entries WHERE ${whereSql}
+           ORDER BY overtime_date DESC, created_at DESC
+           LIMIT 6`,
+          vals
+        ),
+        pool.query<{ site: string }>(
+          `SELECT DISTINCT site FROM employees WHERE site <> '' ORDER BY site ASC`
         ),
       ]);
 
@@ -959,45 +706,55 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
 
       const agg = aggRes.rows[0] || {};
       const payload: OvertimeDashboardDTO = {
-        revision: access.revision,
-        hourlyRate: access.hourlyRate,
+        revision: settings.revision,
+        hourlyRate: settings.hourlyRate,
         from,
         to,
         totalEmployees: Number(agg.total_emp || 0),
         totalHours: roundHours(agg.total_hours),
         totalAmount: roundMoney(Number(agg.total_amount || 0)),
         totalTransactions: Number(agg.total_tx || 0),
-        pendingApprovalCount: Number(pendingRes.rows[0]?.cnt || 0),
         byTeam,
-        sites: sitesRes.rows.map((r) => String(r.site)),
-        employeeOptions: empRes.rows.map((r) => ({
-          employeePk: String(r.id),
-          employeeId: String(r.employee_id),
-          fullName: String(r.full_name),
+        dailyTrend: trendRes.rows.map((r) => ({
+          date: formatDateCol(r.overtime_date),
+          totalHours: roundHours(r.total_hours),
+          totalAmount: roundMoney(Number(r.total_amount || 0)),
+          transactionsCount: Number(r.tx_count || 0),
+        })),
+        topEmployees: topRes.rows.map((r) => ({
+          employeePk: String(r.employee_pk),
+          employeeId: String(r.emp_id || ''),
+          employeeName: String(r.emp_name || ''),
           team: normalizeOvertimeTeam(r.team) || 'A',
           site: String(r.site || ''),
+          totalDays: Number(r.total_days || 0),
+          totalHours: roundHours(r.total_hours),
+          totalAmount: roundMoney(Number(r.total_amount || 0)),
         })),
+        recentEntries: recentRes.rows.map(mapEntryRow),
+        sites: sitesRes.rows.map((r) => String(r.site)),
       };
       res.json(payload);
     })
   );
 
-  // 5. Paginated & filtered Entries Table
+  // 4. Paginated & filtered Entries (Data Lembur)
   app.get(
     '/api/overtime/entries',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      const { access, pool } = await requireOvertimeAccess(req);
-      const teams = parseTeamFilter(req.query.team, access.allowedTeams);
+      const { pool } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
+      const team = parseOptionalTeam(req.query.team);
       const from = isValidIsoDate(String(req.query.from || '')) ? String(req.query.from) : '';
       const to = isValidIsoDate(String(req.query.to || '')) ? String(req.query.to) : '';
       const site = String(req.query.site || '').trim();
-      const status = String(req.query.status || '').trim().toUpperCase();
+      const employeePk = String(req.query.employeePk || '').trim();
       const q = String(req.query.q || '').trim().toLowerCase();
       const sortByRaw = String(req.query.sortBy || 'date').trim();
       const sortDir = String(req.query.sortDir || 'desc').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
       const page = Math.max(1, Number(req.query.page || 1) || 1);
-      const limit = Math.max(10, Math.min(200, Number(req.query.limit || 25) || 25));
+      const limit = Math.max(10, Math.min(200, Number(req.query.limit || 20) || 20));
 
       const sortCol =
         sortByRaw === 'hours'
@@ -1008,8 +765,12 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
               ? 'employee_name_snapshot'
               : 'overtime_date';
 
-      const conds: string[] = ['deleted_at IS NULL', 'team_snapshot = ANY($1::text[])'];
-      const vals: unknown[] = [teams];
+      const conds: string[] = ['deleted_at IS NULL'];
+      const vals: unknown[] = [];
+      if (team) {
+        vals.push(team);
+        conds.push(`team_snapshot = $${vals.length}`);
+      }
       if (from) {
         vals.push(from);
         conds.push(`overtime_date >= $${vals.length}::date`);
@@ -1022,14 +783,14 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         vals.push(site);
         conds.push(`site_snapshot = $${vals.length}`);
       }
-      if (status && status !== 'ALL') {
-        vals.push(status);
-        conds.push(`status = $${vals.length}`);
+      if (employeePk && employeePk !== 'ALL') {
+        vals.push(employeePk);
+        conds.push(`employee_pk = $${vals.length}`);
       }
       if (q) {
         vals.push(`%${q}%`);
         conds.push(
-          `(LOWER(employee_name_snapshot) LIKE $${vals.length} OR LOWER(employee_id_snapshot) LIKE $${vals.length} OR LOWER(activity) LIKE $${vals.length})`
+          `(LOWER(employee_name_snapshot) LIKE $${vals.length} OR LOWER(employee_id_snapshot) LIKE $${vals.length} OR LOWER(activity) LIKE $${vals.length} OR LOWER(site_snapshot) LIKE $${vals.length})`
         );
       }
 
@@ -1056,7 +817,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       );
 
       res.json({
-        revision: access.revision,
+        revision: settings.revision,
         page: safePage,
         limit,
         totalItems,
@@ -1068,34 +829,20 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
     })
   );
 
-  // 6. Batch Create (multi-employee session, transactional, idempotent, server-side rate!)
+  // 5. Create / Bulk Create (single or editable table session, transactional & idempotent)
   app.post(
     '/api/overtime/entries/batch',
     wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req);
+      const { auth, pool, actor } = await requireSuperAdmin(req);
       const parsed = batchEntriesSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data input lembur tidak valid.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data lembur tidak valid.' });
         return;
       }
       const data = parsed.data;
-      if (!access.allowedTeams.includes(data.team)) {
-        res.status(403).json({ error: `Anda tidak memiliki izin menambah lembur untuk Tim ${data.team}.` });
-        return;
-      }
-
-      const initialStatus: OvertimeStatus = data.submitImmediately ? 'SUBMITTED' : 'DRAFT';
-      const client = await pool.connect();
-      let newRevision = access.revision;
-      const created: OvertimeEntryDTO[] = [];
-      let duplicatesSkipped = 0;
-
-      try {
-        await client.query('BEGIN');
+      const outcome = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const settings = await readSettingsRow(client);
         const rate = settings.hourlyRate;
-
-        // Validate all referenced employees belong to Master Employee and are active + in the requested team
         const empPks = Array.from(new Set(data.items.map((it) => it.employeePk)));
         const empRes = await client.query<Record<string, unknown>>(
           `SELECT * FROM employees WHERE id = ANY($1::text[])`,
@@ -1107,7 +854,9 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
           empById.set(e.id, e);
         }
 
-        const seenEmpInBatch = new Set<string>();
+        const created: OvertimeEntryDTO[] = [];
+        let duplicatesSkipped = 0;
+
         for (let idx = 0; idx < data.items.length; idx++) {
           const it = data.items[idx];
           const emp = empById.get(it.employeePk);
@@ -1115,27 +864,26 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
             throw new AppHttpError(400, `Karyawan pada baris ${idx + 1} tidak ditemukan di Master Employee.`);
           }
           if (emp.status !== 'active') {
-            throw new AppHttpError(400, `Karyawan ${emp.fullName} sudah nonaktif.`);
+            throw new AppHttpError(400, `Karyawan ${emp.fullName} berstatus nonaktif.`);
           }
-          if (emp.team !== data.team) {
+          if (data.team && emp.team !== data.team) {
             throw new AppHttpError(
               400,
               `Karyawan ${emp.fullName} terdaftar di Tim ${emp.team}, bukan Tim ${data.team}.`
             );
           }
-          if (seenEmpInBatch.has(emp.id)) {
-            throw new AppHttpError(400, `Karyawan ${emp.fullName} dipilih lebih dari sekali dalam satu sesi.`);
-          }
-          seenEmpInBatch.add(emp.id);
 
           const hours = roundHours(it.hours);
           if (!Number.isFinite(hours) || hours <= 0 || hours > 24) {
             throw new AppHttpError(400, `Jam lembur untuk ${emp.fullName} harus di antara 0,1 sampai 24 jam.`);
           }
-
-          const totalAmount = calculateOvertimeTotal(hours, rate);
-          const itemActivity = String(it.activity || data.activity).trim();
+          const itemActivity = String(it.activity || data.activity || '').trim();
+          if (itemActivity.length < 2) {
+            throw new AppHttpError(400, `Deskripsi pekerjaan untuk ${emp.fullName} wajib diisi.`);
+          }
+          const itemDate = it.overtimeDate || data.overtimeDate;
           const itemNotes = String(it.notes ?? data.notes ?? '').trim();
+          const totalAmount = calculateOvertimeTotal(hours, rate);
           const idempKey =
             it.idempotencyKey || (data.idempotencyKey ? `${data.idempotencyKey}:${idx}:${emp.id}` : null);
           const entryId = `ot_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
@@ -1145,12 +893,12 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
                id, idempotency_key, employee_pk, employee_id_snapshot, employee_name_snapshot,
                position_snapshot, site_snapshot, team_snapshot, overtime_date, hours,
                rate_per_hour, total_amount, activity, notes, status,
-               submitted_at, submitted_by, created_by, updated_by
+               approved_at, approved_by, created_by, updated_by
              ) VALUES (
                $1, $2, $3, $4, $5,
                $6, $7, $8, $9::date, $10,
-               $11, $12, $13, $14, $15,
-               $16, $17, $18, $18
+               $11, $12, $13, $14, 'APPROVED',
+               NOW(), $15, $15, $15
              )
              ON CONFLICT (idempotency_key) DO NOTHING
              RETURNING *`,
@@ -1163,16 +911,13 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
               emp.position,
               emp.site,
               emp.team,
-              data.overtimeDate,
+              itemDate,
               hours,
               rate,
               totalAmount,
               itemActivity,
               itemNotes,
-              initialStatus,
-              initialStatus === 'SUBMITTED' ? new Date() : null,
-              initialStatus === 'SUBMITTED' ? access.actorLabel : '',
-              access.actorLabel,
+              actor,
             ]
           );
 
@@ -1184,84 +929,50 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
           created.push(dto);
 
           await insertAuditLogInTx(client, {
-            action: initialStatus === 'SUBMITTED' ? 'CREATE_SUBMIT' : 'CREATE',
+            action: 'CREATE',
             entityId: dto.id,
             entityLabel: `${dto.employeeId} · ${dto.employeeName}`,
-            summary: `Input lembur Tim ${dto.team} tanggal ${dto.overtimeDate}: ${dto.hours} jam (${dto.activity})`,
-            actorName: access.actorLabel,
-            actorRole: access.role,
+            summary: `Input lembur Tim ${dto.team} (${dto.overtimeDate}): ${dto.hours} jam — ${dto.activity}`,
+            actorName: actor,
             statusLabel: dto.status,
             qtyDelta: dto.hours,
             after: dto,
           });
         }
 
-        if (created.length > 0) {
-          newRevision = await bumpRevisionInTx(client, access.actorLabel);
-        }
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
+        const newRevision = created.length > 0 ? await bumpRevisionInTx(client, actor) : settings.revision;
+        return { created, duplicatesSkipped, newRevision };
+      });
 
-      if (created.length > 0) await notifyRevision(pool, newRevision);
-      res.status(created.length > 0 ? 201 : 200).json({
+      if (outcome.created.length > 0) await notifyRevision(pool, outcome.newRevision);
+      res.status(outcome.created.length > 0 ? 201 : 200).json({
         ok: true,
-        revision: newRevision,
-        createdCount: created.length,
-        duplicatesSkipped,
-        items: created,
+        revision: outcome.newRevision,
+        createdCount: outcome.created.length,
+        duplicatesSkipped: outcome.duplicatesSkipped,
+        items: outcome.created,
       });
     })
   );
 
-  // 7. Update Entry (Admin blocked from editing Approved/Locked or manipulating rate)
+  // 6. Update Entry (preserves original rate snapshot!)
   app.put(
     '/api/overtime/entries/:id',
     wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req);
+      const { auth, pool, actor } = await requireSuperAdmin(req);
       const parsed = updateEntrySchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data perubahan tidak valid.' });
         return;
       }
       const data = parsed.data;
-      const client = await pool.connect();
-      let updated: OvertimeEntryDTO | null = null;
-      let newRevision = access.revision;
-
-      try {
-        await client.query('BEGIN');
+      const outcome = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const exRes = await client.query<Record<string, unknown>>(
           `SELECT * FROM overtime_entries WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
           [req.params.id]
         );
-        if (!exRes.rows.length) {
-          throw new AppHttpError(404, 'Data lemburan tidak ditemukan.');
-        }
+        if (!exRes.rows.length) throw new AppHttpError(404, 'Data lembur tidak ditemukan.');
         const before = mapEntryRow(exRes.rows[0]);
-        if (!access.allowedTeams.includes(before.team)) {
-          throw new AppHttpError(403, `Anda tidak memiliki izin mengubah data Tim ${before.team}.`);
-        }
-
-        if (access.mode !== 'super_admin') {
-          if (before.status === 'APPROVED' || before.status === 'LOCKED') {
-            throw new AppHttpError(403, 'Data yang sudah disetujui atau dikunci tidak dapat diubah oleh Admin.');
-          }
-          if (data.ratePerHour !== undefined) {
-            throw new AppHttpError(403, 'Admin tidak diizinkan mengubah tarif lembur.');
-          }
-        } else {
-          if (before.status === 'LOCKED') {
-            throw new AppHttpError(409, 'Data sedang terkunci. Buka kunci (Unlock) terlebih dahulu untuk mengoreksi.');
-          }
-          if (before.status === 'APPROVED' && !String(data.overrideReason || '').trim()) {
-            throw new AppHttpError(400, 'Wajib isi alasan koreksi saat mengubah data yang sudah Approved.');
-          }
-        }
 
         const nextDate = data.overtimeDate || before.overtimeDate;
         const nextHours = data.hours !== undefined ? roundHours(data.hours) : before.hours;
@@ -1270,296 +981,234 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         }
         const nextActivity = data.activity !== undefined ? data.activity : before.activity;
         const nextNotes = data.notes !== undefined ? data.notes : before.notes;
-        const nextRate =
-          access.mode === 'super_admin' && data.ratePerHour !== undefined
-            ? roundMoney(data.ratePerHour)
-            : before.ratePerHour;
-        const nextTotal = calculateOvertimeTotal(nextHours, nextRate);
-
-        let nextStatus: OvertimeStatus = before.status;
-        let nextSubmittedAt = before.submittedAt;
-        let nextSubmittedBy = before.submittedBy;
-        if (data.submitImmediately && (before.status === 'DRAFT' || before.status === 'REJECTED')) {
-          nextStatus = 'SUBMITTED';
-          nextSubmittedAt = new Date().toISOString();
-          nextSubmittedBy = access.actorLabel;
-        }
+        const nextTotal = calculateOvertimeTotal(nextHours, before.ratePerHour);
 
         const upd = await client.query<Record<string, unknown>>(
           `UPDATE overtime_entries
            SET overtime_date = $1::date,
                hours = $2,
-               rate_per_hour = $3,
-               total_amount = $4,
-               activity = $5,
-               notes = $6,
-               status = $7,
-               submitted_at = $8,
-               submitted_by = $9,
-               updated_by = $10,
+               total_amount = $3,
+               activity = $4,
+               notes = $5,
+               updated_by = $6,
                updated_at = NOW()
-           WHERE id = $11
+           WHERE id = $7
            RETURNING *`,
-          [
-            nextDate,
-            nextHours,
-            nextRate,
-            nextTotal,
-            nextActivity,
-            nextNotes,
-            nextStatus,
-            nextSubmittedAt ? new Date(nextSubmittedAt) : null,
-            nextSubmittedBy,
-            access.actorLabel,
-            before.id,
-          ]
+          [nextDate, nextHours, nextTotal, nextActivity, nextNotes, actor, before.id]
         );
-        updated = mapEntryRow(upd.rows[0]);
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
+        const updated = mapEntryRow(upd.rows[0]);
+        const newRevision = await bumpRevisionInTx(client, actor);
 
         await insertAuditLogInTx(client, {
-          action: before.status === 'APPROVED' ? 'POST_APPROVAL_EDIT' : 'UPDATE',
+          action: 'UPDATE',
           entityId: updated.id,
           entityLabel: `${updated.employeeId} · ${updated.employeeName}`,
           summary: `Edit lembur Tim ${updated.team} (${updated.overtimeDate}): ${before.hours} -> ${updated.hours} jam`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
+          actorName: actor,
           statusLabel: updated.status,
           qtyDelta: roundHours(updated.hours - before.hours),
           before,
           after: updated,
           overrideReason: data.overrideReason || undefined,
         });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
+        return { updated, newRevision };
+      });
 
-      await notifyRevision(pool, newRevision);
-      res.json({ ok: true, revision: newRevision, item: updated });
+      await notifyRevision(pool, outcome.newRevision);
+      res.json({ ok: true, revision: outcome.newRevision, item: outcome.updated });
     })
   );
 
-  // 8. Workflow Status Transition (SUBMIT / APPROVE / REJECT / LOCK / UNLOCK / REOPEN)
-  app.post(
-    '/api/overtime/entries/:id/status',
-    wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req);
-      const parsed = statusActionSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Aksi status tidak valid.' });
-        return;
-      }
-      const { action, reason } = parsed.data;
-      if (action !== 'SUBMIT' && access.mode !== 'super_admin') {
-        throw new AppHttpError(403, 'Hanya Super Admin yang dapat menyetujui, menolak, atau mengunci data.');
-      }
-
-      const client = await pool.connect();
-      let updated: OvertimeEntryDTO | null = null;
-      let newRevision = access.revision;
-
-      try {
-        await client.query('BEGIN');
-        const exRes = await client.query<Record<string, unknown>>(
-          `SELECT * FROM overtime_entries WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
-          [req.params.id]
-        );
-        if (!exRes.rows.length) {
-          throw new AppHttpError(404, 'Data lemburan tidak ditemukan.');
-        }
-        const before = mapEntryRow(exRes.rows[0]);
-        if (!access.allowedTeams.includes(before.team)) {
-          throw new AppHttpError(403, `Anda tidak memiliki izin mengakses data Tim ${before.team}.`);
-        }
-
-        let nextStatus: OvertimeStatus = before.status;
-        let rejReason = before.rejectionReason;
-        const setParts: string[] = ['updated_by = $2', 'updated_at = NOW()'];
-        const qVals: unknown[] = [before.id, access.actorLabel];
-
-        switch (action) {
-          case 'SUBMIT':
-            if (before.status !== 'DRAFT' && before.status !== 'REJECTED') {
-              throw new AppHttpError(409, `Data berstatus ${before.status} tidak dapat disubmit ulang.`);
-            }
-            nextStatus = 'SUBMITTED';
-            rejReason = '';
-            qVals.push(nextStatus, rejReason);
-            setParts.push(
-              `status = $${qVals.length - 1}`,
-              `rejection_reason = $${qVals.length}`,
-              `submitted_at = NOW()`,
-              `submitted_by = $2`
-            );
-            break;
-          case 'APPROVE':
-            if (before.status !== 'SUBMITTED' && before.status !== 'DRAFT') {
-              throw new AppHttpError(409, `Hanya data Draft atau Submitted yang dapat disetujui.`);
-            }
-            nextStatus = 'APPROVED';
-            rejReason = '';
-            qVals.push(nextStatus, rejReason);
-            setParts.push(
-              `status = $${qVals.length - 1}`,
-              `rejection_reason = $${qVals.length}`,
-              `approved_at = NOW()`,
-              `approved_by = $2`
-            );
-            break;
-          case 'REJECT':
-            if (before.status === 'LOCKED') {
-              throw new AppHttpError(409, 'Data sedang terkunci. Buka kunci terlebih dahulu.');
-            }
-            if (!reason.trim()) {
-              throw new AppHttpError(400, 'Wajib sertakan alasan penolakan.');
-            }
-            nextStatus = 'REJECTED';
-            rejReason = reason.trim();
-            qVals.push(nextStatus, rejReason);
-            setParts.push(`status = $${qVals.length - 1}`, `rejection_reason = $${qVals.length}`);
-            break;
-          case 'LOCK':
-            if (before.status !== 'APPROVED') {
-              throw new AppHttpError(409, 'Hanya data berstatus Approved yang dapat dikunci.');
-            }
-            nextStatus = 'LOCKED';
-            qVals.push(nextStatus);
-            setParts.push(`status = $${qVals.length}`, `locked_at = NOW()`, `locked_by = $2`);
-            break;
-          case 'UNLOCK':
-            if (before.status !== 'LOCKED') {
-              throw new AppHttpError(409, 'Data tidak sedang terkunci.');
-            }
-            if (!reason.trim()) {
-              throw new AppHttpError(400, 'Wajib isi alasan saat membuka kunci data.');
-            }
-            nextStatus = 'APPROVED';
-            qVals.push(nextStatus);
-            setParts.push(`status = $${qVals.length}`, `locked_at = NULL`, `locked_by = ''`);
-            break;
-          case 'REOPEN':
-            if (before.status === 'LOCKED') {
-              throw new AppHttpError(409, 'Data sedang terkunci.');
-            }
-            if (!reason.trim()) {
-              throw new AppHttpError(400, 'Wajib isi alasan saat mengembalikan ke Draft.');
-            }
-            nextStatus = 'DRAFT';
-            qVals.push(nextStatus);
-            setParts.push(`status = $${qVals.length}`);
-            break;
-        }
-
-        const upd = await client.query<Record<string, unknown>>(
-          `UPDATE overtime_entries SET ${setParts.join(', ')} WHERE id = $1 RETURNING *`,
-          qVals
-        );
-        updated = mapEntryRow(upd.rows[0]);
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
-
-        await insertAuditLogInTx(client, {
-          action,
-          entityId: updated.id,
-          entityLabel: `${updated.employeeId} · ${updated.employeeName}`,
-          summary: `Status lembur ${before.status} -> ${updated.status} (Tim ${updated.team}, ${updated.overtimeDate})${reason ? ' · ' + reason : ''}`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
-          statusLabel: updated.status,
-          qtyDelta: updated.hours,
-          before: { status: before.status, rejectionReason: before.rejectionReason },
-          after: { status: updated.status, rejectionReason: updated.rejectionReason },
-          overrideReason: reason || undefined,
-        });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
-
-      await notifyRevision(pool, newRevision);
-      res.json({ ok: true, revision: newRevision, item: updated });
-    })
-  );
-
-  // 9. Soft Delete Entry
+  // 7. Soft Delete Entry
   app.delete(
     '/api/overtime/entries/:id',
     wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req);
+      const { auth, pool, actor } = await requireSuperAdmin(req);
       const reason = String(req.body?.reason || req.query.reason || '').trim();
-      const client = await pool.connect();
-      let newRevision = access.revision;
-
-      try {
-        await client.query('BEGIN');
+      const newRevision = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const exRes = await client.query<Record<string, unknown>>(
           `SELECT * FROM overtime_entries WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
           [req.params.id]
         );
-        if (!exRes.rows.length) {
-          throw new AppHttpError(404, 'Data lemburan tidak ditemukan.');
-        }
+        if (!exRes.rows.length) throw new AppHttpError(404, 'Data lembur tidak ditemukan.');
         const before = mapEntryRow(exRes.rows[0]);
-        if (!access.allowedTeams.includes(before.team)) {
-          throw new AppHttpError(403, `Anda tidak memiliki izin menghapus data Tim ${before.team}.`);
-        }
-        if (access.mode !== 'super_admin' && before.status !== 'DRAFT' && before.status !== 'REJECTED') {
-          throw new AppHttpError(403, 'Admin hanya dapat menghapus data berstatus Draft atau Rejected.');
-        }
-        if (before.status === 'LOCKED' && access.mode !== 'super_admin') {
-          throw new AppHttpError(403, 'Data yang terkunci tidak dapat dihapus.');
-        }
 
         await client.query(
           `UPDATE overtime_entries
            SET deleted_at = NOW(), deleted_by = $2, updated_by = $2, updated_at = NOW()
            WHERE id = $1`,
-          [before.id, access.actorLabel]
+          [before.id, actor]
         );
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
+        const rev = await bumpRevisionInTx(client, actor);
 
         await insertAuditLogInTx(client, {
           action: 'SOFT_DELETE',
           entityId: before.id,
           entityLabel: `${before.employeeId} · ${before.employeeName}`,
-          summary: `Hapus lembur Tim ${before.team} tanggal ${before.overtimeDate} (${before.hours} jam)`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
+          summary: `Hapus lembur Tim ${before.team} (${before.overtimeDate}): ${before.hours} jam`,
+          actorName: actor,
           statusLabel: 'DELETED',
           qtyDelta: -before.hours,
           before,
           overrideReason: reason || undefined,
         });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
+        return rev;
+      });
 
       await notifyRevision(pool, newRevision);
       res.json({ ok: true, revision: newRevision });
     })
   );
 
-  // 10. Monthly Report (matrix pivot per employee & per team)
+  // 8. Rekap Karyawan (server-aggregated)
+  app.get(
+    '/api/overtime/rekap/karyawan',
+    wrap(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { pool } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
+      const fallback = computeDateRangePreset('month', getCurrentWibIsoDate());
+      const from = isValidIsoDate(String(req.query.from || '')) ? String(req.query.from) : fallback.from;
+      const to = isValidIsoDate(String(req.query.to || '')) ? String(req.query.to) : fallback.to;
+      const team = parseOptionalTeam(req.query.team);
+      const q = String(req.query.q || '').trim().toLowerCase();
+
+      const conds: string[] = [
+        'deleted_at IS NULL',
+        'overtime_date >= $1::date',
+        'overtime_date <= $2::date',
+      ];
+      const vals: unknown[] = [from, to];
+      if (team) {
+        vals.push(team);
+        conds.push(`team_snapshot = $${vals.length}`);
+      }
+      if (q) {
+        vals.push(`%${q}%`);
+        conds.push(
+          `(LOWER(employee_name_snapshot) LIKE $${vals.length} OR LOWER(employee_id_snapshot) LIKE $${vals.length})`
+        );
+      }
+
+      const aggRes = await pool.query<Record<string, unknown>>(
+        `SELECT employee_pk,
+                MAX(employee_id_snapshot) AS emp_id,
+                MAX(employee_name_snapshot) AS emp_name,
+                MAX(position_snapshot) AS position,
+                MAX(site_snapshot) AS site,
+                team_snapshot AS team,
+                COUNT(DISTINCT overtime_date)::int AS total_days,
+                COUNT(*)::int AS total_tx,
+                COALESCE(SUM(hours), 0)::numeric AS total_hours,
+                COALESCE(SUM(total_amount), 0)::numeric AS total_amount
+         FROM overtime_entries
+         WHERE ${conds.join(' AND ')}
+         GROUP BY employee_pk, team_snapshot
+         ORDER BY total_hours DESC, total_amount DESC`,
+        vals
+      );
+
+      const items: OvertimeEmployeeRecapDTO[] = aggRes.rows.map((r) => ({
+        employeePk: String(r.employee_pk),
+        employeeId: String(r.emp_id || ''),
+        employeeName: String(r.emp_name || ''),
+        position: String(r.position || ''),
+        site: String(r.site || ''),
+        team: normalizeOvertimeTeam(r.team) || 'A',
+        totalDays: Number(r.total_days || 0),
+        totalTransactions: Number(r.total_tx || 0),
+        totalHours: roundHours(r.total_hours),
+        totalAmount: roundMoney(Number(r.total_amount || 0)),
+      }));
+
+      const grandTotalHours = roundHours(items.reduce((s, r) => s + r.totalHours, 0));
+      const grandTotalAmount = roundMoney(items.reduce((s, r) => s + r.totalAmount, 0));
+
+      res.json({
+        revision: settings.revision,
+        from,
+        to,
+        grandTotalHours,
+        grandTotalAmount,
+        items,
+      });
+    })
+  );
+
+  // 9. Rekap Tim A/B/C (server-aggregated)
+  app.get(
+    '/api/overtime/rekap/tim',
+    wrap(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { pool } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
+      const fallback = computeDateRangePreset('month', getCurrentWibIsoDate());
+      const from = isValidIsoDate(String(req.query.from || '')) ? String(req.query.from) : fallback.from;
+      const to = isValidIsoDate(String(req.query.to || '')) ? String(req.query.to) : fallback.to;
+
+      const teamRes = await pool.query<Record<string, unknown>>(
+        `SELECT team_snapshot AS team,
+                COUNT(DISTINCT employee_pk)::int AS emp_count,
+                COUNT(*)::int AS tx_count,
+                COUNT(DISTINCT overtime_date)::int AS active_days,
+                COALESCE(SUM(hours), 0)::numeric AS total_hours,
+                COALESCE(SUM(total_amount), 0)::numeric AS total_amount
+         FROM overtime_entries
+         WHERE deleted_at IS NULL AND overtime_date >= $1::date AND overtime_date <= $2::date
+         GROUP BY team_snapshot`,
+        [from, to]
+      );
+
+      const mapByTeam = new Map<OvertimeTeam, Record<string, unknown>>();
+      let grandTotalAmount = 0;
+      let grandTotalHours = 0;
+      for (const r of teamRes.rows) {
+        const t = normalizeOvertimeTeam(r.team);
+        if (!t) continue;
+        mapByTeam.set(t, r);
+        grandTotalAmount += Number(r.total_amount || 0);
+        grandTotalHours += Number(r.total_hours || 0);
+      }
+
+      const items: OvertimeTeamRecapDTO[] = OVERTIME_TEAMS.map((t) => {
+        const r = mapByTeam.get(t);
+        const empCount = Number(r?.emp_count || 0);
+        const totalHours = roundHours(r?.total_hours || 0);
+        const totalAmount = roundMoney(Number(r?.total_amount || 0));
+        return {
+          team: t,
+          employeesCount: empCount,
+          transactionsCount: Number(r?.tx_count || 0),
+          activeDaysCount: Number(r?.active_days || 0),
+          totalHours,
+          totalAmount,
+          avgHoursPerEmployee: empCount > 0 ? roundHours(totalHours / empCount) : 0,
+          costSharePct: grandTotalAmount > 0 ? Math.round((totalAmount / grandTotalAmount) * 1000) / 10 : 0,
+        };
+      });
+
+      res.json({
+        revision: settings.revision,
+        from,
+        to,
+        grandTotalHours: roundHours(grandTotalHours),
+        grandTotalAmount: roundMoney(grandTotalAmount),
+        items,
+      });
+    })
+  );
+
+  // 10. Laporan Bulanan (matrix pivot + detail export)
   app.get(
     '/api/overtime/report/monthly',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      const { access, pool } = await requireOvertimeAccess(req);
+      const { pool } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
       const monthRaw = String(req.query.month || '').trim();
       const month = isValidYearMonth(monthRaw) ? monthRaw : getCurrentWibYearMonth();
-      const teams = parseTeamFilter(req.query.team, access.allowedTeams);
+      const team = parseOptionalTeam(req.query.team);
       const site = String(req.query.site || '').trim();
-      const includeDrafts = String(req.query.includeDrafts || 'true').toLowerCase() !== 'false';
       const lastDay = getDaysInMonth(month);
       const from = `${month}-01`;
       const to = `${month}-${String(lastDay).padStart(2, '0')}`;
@@ -1568,11 +1217,11 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         'deleted_at IS NULL',
         'overtime_date >= $1::date',
         'overtime_date <= $2::date',
-        'team_snapshot = ANY($3::text[])',
       ];
-      const vals: unknown[] = [from, to, teams];
-      if (!includeDrafts) {
-        conds.push(`status IN ('APPROVED', 'LOCKED')`);
+      const vals: unknown[] = [from, to];
+      if (team) {
+        vals.push(team);
+        conds.push(`team_snapshot = $${vals.length}`);
       }
       if (site && site !== 'ALL') {
         vals.push(site);
@@ -1581,9 +1230,9 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
 
       const [entriesRes, sitesRes] = await Promise.all([
         pool.query<Record<string, unknown>>(
-          `SELECT employee_pk, employee_id_snapshot, employee_name_snapshot, position_snapshot,
+          `SELECT id, employee_pk, employee_id_snapshot, employee_name_snapshot, position_snapshot,
                   site_snapshot, team_snapshot, overtime_date, hours, rate_per_hour, total_amount,
-                  activity, notes, status, id
+                  activity, notes, status
            FROM overtime_entries
            WHERE ${conds.join(' AND ')}
            ORDER BY team_snapshot ASC, employee_name_snapshot ASC, overtime_date ASC`,
@@ -1591,18 +1240,16 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         ),
         pool.query<{ site: string }>(
           `SELECT DISTINCT site_snapshot AS site FROM overtime_entries
-           WHERE deleted_at IS NULL AND site_snapshot <> '' AND team_snapshot = ANY($1::text[])
-           ORDER BY site_snapshot ASC`,
-          [access.allowedTeams]
+           WHERE deleted_at IS NULL AND site_snapshot <> ''
+           ORDER BY site_snapshot ASC`
         ),
       ]);
 
       const entries = entriesRes.rows.map(mapEntryRow);
       const pivot = buildMonthlyPivot(entries, month);
       res.json({
-        revision: access.revision,
+        revision: settings.revision,
         month,
-        includeDrafts,
         sites: sitesRes.rows.map((r) => String(r.site)),
         pivot,
         entries,
@@ -1610,33 +1257,41 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
     })
   );
 
-  // 11. Master Employees CRUD (team-scoped read; Super Admin write)
+  // 11. Master Employees CRUD (Super Admin only)
   app.get(
     '/api/overtime/employees',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      const { access, pool } = await requireOvertimeAccess(req);
-      const teams = parseTeamFilter(req.query.team, access.allowedTeams);
+      const { pool } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
+      const team = parseOptionalTeam(req.query.team);
       const status = String(req.query.status || 'active').toLowerCase();
       const q = String(req.query.q || '').trim().toLowerCase();
 
-      const conds: string[] = ['team = ANY($1::text[])'];
-      const vals: unknown[] = [teams];
+      const conds: string[] = [];
+      const vals: unknown[] = [];
+      if (team) {
+        vals.push(team);
+        conds.push(`team = $${vals.length}`);
+      }
       if (status === 'active' || status === 'inactive') {
         vals.push(status);
         conds.push(`status = $${vals.length}`);
       }
       if (q) {
         vals.push(`%${q}%`);
-        conds.push(`(LOWER(full_name) LIKE $${vals.length} OR LOWER(employee_id) LIKE $${vals.length} OR LOWER(site) LIKE $${vals.length})`);
+        conds.push(
+          `(LOWER(full_name) LIKE $${vals.length} OR LOWER(employee_id) LIKE $${vals.length} OR LOWER(site) LIKE $${vals.length})`
+        );
       }
 
+      const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
       const listRes = await pool.query<Record<string, unknown>>(
-        `SELECT * FROM employees WHERE ${conds.join(' AND ')} ORDER BY team ASC, full_name ASC`,
+        `SELECT * FROM employees ${whereSql} ORDER BY team ASC, full_name ASC`,
         vals
       );
       res.json({
-        revision: access.revision,
+        revision: settings.revision,
         items: listRes.rows.map(mapEmployeeRow),
       });
     })
@@ -1645,7 +1300,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
   app.post(
     '/api/overtime/employees',
     wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
+      const { auth, pool, actor } = await requireSuperAdmin(req);
       const parsed = employeeSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data karyawan tidak valid.' });
@@ -1655,81 +1310,56 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       const empCode = normalizeEmployeeCode(d.employeeId);
       const pk = `emp_${crypto.createHash('sha1').update(empCode).digest('hex').slice(0, 14)}`;
 
-      const client = await pool.connect();
-      let item: EmployeeDTO | null = null;
-      let newRevision = access.revision;
-      try {
-        await client.query('BEGIN');
+      const outcome = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const ins = await client.query<Record<string, unknown>>(
           `INSERT INTO employees (id, employee_id, full_name, position, site, team, user_id, status, created_by, updated_by)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
            ON CONFLICT (employee_id) DO NOTHING
            RETURNING *`,
-          [pk, empCode, d.fullName, d.position, d.site, d.team, d.userId || null, d.status, access.actorLabel]
+          [pk, empCode, d.fullName, d.position, d.site, d.team, d.userId || null, d.status, actor]
         );
-        if (!ins.rows.length) {
-          throw new AppHttpError(409, `Employee ID ${empCode} sudah terdaftar.`);
-        }
-        item = mapEmployeeRow(ins.rows[0]);
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
+        if (!ins.rows.length) throw new AppHttpError(409, `Employee ID ${empCode} sudah terdaftar.`);
+        const item = mapEmployeeRow(ins.rows[0]);
+        const newRevision = await bumpRevisionInTx(client, actor);
         await insertAuditLogInTx(client, {
           action: 'EMPLOYEE_CREATE',
           entityId: item.id,
           entityLabel: `${item.employeeId} · ${item.fullName}`,
           summary: `Tambah karyawan ${item.fullName} (${item.employeeId}) ke Tim ${item.team}`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
+          actorName: actor,
           after: item,
         });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
-      await notifyRevision(pool, newRevision);
-      res.status(201).json({ ok: true, revision: newRevision, item });
+        return { item, newRevision };
+      });
+      await notifyRevision(pool, outcome.newRevision);
+      res.status(201).json({ ok: true, revision: outcome.newRevision, item: outcome.item });
     })
   );
 
   app.put(
     '/api/overtime/employees/:id',
     wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
+      const { auth, pool, actor } = await requireSuperAdmin(req);
       const parsed = employeeSchema.partial().safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data karyawan tidak valid.' });
         return;
       }
       const d = parsed.data;
-      const client = await pool.connect();
-      let item: EmployeeDTO | null = null;
-      let newRevision = access.revision;
-      try {
-        await client.query('BEGIN');
+      const outcome = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const exRes = await client.query<Record<string, unknown>>(
           `SELECT * FROM employees WHERE id = $1 FOR UPDATE`,
           [req.params.id]
         );
-        if (!exRes.rows.length) {
-          throw new AppHttpError(404, 'Karyawan tidak ditemukan.');
-        }
+        if (!exRes.rows.length) throw new AppHttpError(404, 'Karyawan tidak ditemukan.');
         const before = mapEmployeeRow(exRes.rows[0]);
         const nextEmpId = d.employeeId ? normalizeEmployeeCode(d.employeeId) : before.employeeId;
         const nextTeam = d.team || before.team;
         const upd = await client.query<Record<string, unknown>>(
           `UPDATE employees
-           SET employee_id = $1,
-               full_name = $2,
-               position = $3,
-               site = $4,
-               team = $5,
-               status = $6,
-               updated_by = $7,
-               updated_at = NOW()
-           WHERE id = $8
-           RETURNING *`,
+           SET employee_id = $1, full_name = $2, position = $3, site = $4, team = $5, status = $6,
+               updated_by = $7, updated_at = NOW()
+           WHERE id = $8 RETURNING *`,
           [
             nextEmpId,
             d.fullName ?? before.fullName,
@@ -1737,45 +1367,36 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
             d.site ?? before.site,
             nextTeam,
             d.status ?? before.status,
-            access.actorLabel,
+            actor,
             before.id,
           ]
         );
-        item = mapEmployeeRow(upd.rows[0]);
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
+        const item = mapEmployeeRow(upd.rows[0]);
+        const newRevision = await bumpRevisionInTx(client, actor);
         const transferred = before.team !== item.team;
         await insertAuditLogInTx(client, {
           action: transferred ? 'EMPLOYEE_TRANSFER_TEAM' : 'EMPLOYEE_UPDATE',
           entityId: item.id,
           entityLabel: `${item.employeeId} · ${item.fullName}`,
           summary: transferred
-            ? `Pindah tim ${item.fullName}: Tim ${before.team} -> Tim ${item.team} (histori lembur tetap aman)`
-            : `Perbarui data karyawan ${item.fullName} (${item.employeeId})`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
+            ? `Pindah tim ${item.fullName}: Tim ${before.team} -> Tim ${item.team} (histori lembur aman)`
+            : `Perbarui karyawan ${item.fullName} (${item.employeeId})`,
+          actorName: actor,
           before,
           after: item,
         });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
-      await notifyRevision(pool, newRevision);
-      res.json({ ok: true, revision: newRevision, item });
+        return { item, newRevision };
+      });
+      await notifyRevision(pool, outcome.newRevision);
+      res.json({ ok: true, revision: outcome.newRevision, item: outcome.item });
     })
   );
 
   app.delete(
     '/api/overtime/employees/:id',
     wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
-      const client = await pool.connect();
-      let newRevision = access.revision;
-      try {
-        await client.query('BEGIN');
+      const { auth, pool, actor } = await requireSuperAdmin(req);
+      const newRevision = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const exRes = await client.query<Record<string, unknown>>(
           `SELECT * FROM employees WHERE id = $1 FOR UPDATE`,
           [req.params.id]
@@ -1784,25 +1405,19 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         const before = mapEmployeeRow(exRes.rows[0]);
         await client.query(
           `UPDATE employees SET status = 'inactive', updated_by = $2, updated_at = NOW() WHERE id = $1`,
-          [before.id, access.actorLabel]
+          [before.id, actor]
         );
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
+        const rev = await bumpRevisionInTx(client, actor);
         await insertAuditLogInTx(client, {
           action: 'EMPLOYEE_DEACTIVATE',
           entityId: before.id,
           entityLabel: `${before.employeeId} · ${before.fullName}`,
-          summary: `Nonaktifkan karyawan ${before.fullName} (${before.employeeId}) — histori lembur tetap tersimpan`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
+          summary: `Nonaktifkan karyawan ${before.fullName} (${before.employeeId})`,
+          actorName: actor,
           before,
         });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
+        return rev;
+      });
       await notifyRevision(pool, newRevision);
       res.json({ ok: true, revision: newRevision });
     })
@@ -1811,20 +1426,16 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
   app.post(
     '/api/overtime/employees/import',
     wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
+      const { auth, pool, actor } = await requireSuperAdmin(req);
       const parsed = importEmployeesSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: 'Format import karyawan tidak valid.' });
         return;
       }
-      const client = await pool.connect();
-      let inserted = 0;
-      let updated = 0;
-      let skipped = 0;
-      let newRevision = access.revision;
-
-      try {
-        await client.query('BEGIN');
+      const outcome = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
+        let inserted = 0;
+        let updated = 0;
+        let skipped = 0;
         for (const raw of parsed.data.rows) {
           const empCode = normalizeEmployeeCode(raw.employeeId);
           const team = normalizeOvertimeTeam(raw.team);
@@ -1845,269 +1456,115 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
                    updated_by = EXCLUDED.updated_by,
                    updated_at = NOW()
              RETURNING (xmax = 0) AS is_insert`,
-            [pk, empCode, raw.fullName.trim(), raw.position.trim(), raw.site.trim(), team, access.actorLabel]
+            [pk, empCode, raw.fullName.trim(), raw.position.trim(), raw.site.trim(), team, actor]
           );
           if (r.rows[0]?.is_insert) inserted += 1;
           else updated += 1;
         }
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
+        const newRevision = await bumpRevisionInTx(client, actor);
         await insertAuditLogInTx(client, {
           action: 'EMPLOYEE_BULK_IMPORT',
           entityId: 'employees_import',
           entityLabel: 'Master Employee',
           summary: `Import karyawan: ${inserted} baru, ${updated} diperbarui, ${skipped} dilewati`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
+          actorName: actor,
           after: { inserted, updated, skipped },
         });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
-      await notifyRevision(pool, newRevision);
-      res.json({ ok: true, revision: newRevision, inserted, updated, skipped });
+        return { inserted, updated, skipped, newRevision };
+      });
+      await notifyRevision(pool, outcome.newRevision);
+      res.json({
+        ok: true,
+        revision: outcome.newRevision,
+        inserted: outcome.inserted,
+        updated: outcome.updated,
+        skipped: outcome.skipped,
+      });
     })
   );
 
-  // 12. Settings & PIN Access Grants (Super Admin only)
+  // 12. Pengaturan Tarif (Super Admin only)
   app.get(
     '/api/overtime/settings',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      const { pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
-      const [settings, grantsRes] = await Promise.all([
-        readSettingsRow(pool),
-        pool.query<Record<string, unknown>>(
-          `SELECT id, label, allowed_teams, is_active, created_by, updated_by, created_at, updated_at
-           FROM overtime_access_grants
-           ORDER BY created_at ASC`
-        ),
-      ]);
-      res.json({
-        settings,
-        grants: grantsRes.rows.map((g) => ({
-          id: String(g.id),
-          label: String(g.label),
-          allowedTeams: sanitizeTeamsList(g.allowed_teams),
-          isActive: Boolean(g.is_active),
-          createdBy: String(g.created_by || ''),
-          updatedBy: String(g.updated_by || ''),
-          createdAt: g.created_at ? new Date(String(g.created_at)).toISOString() : '',
-          updatedAt: g.updated_at ? new Date(String(g.updated_at)).toISOString() : '',
-        })),
-      });
+      const { pool } = await requireSuperAdmin(req);
+      const settings = await readSettingsRow(pool);
+      res.json({ settings });
     })
   );
 
   app.put(
     '/api/overtime/settings',
     wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
+      const { auth, pool, actor } = await requireSuperAdmin(req);
       const parsed = settingsSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Pengaturan tidak valid.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Tarif lembur tidak valid.' });
         return;
       }
-      const d = parsed.data;
-      const client = await pool.connect();
-      let updatedSettings;
-      try {
-        await client.query('BEGIN');
+      const nextRate = roundMoney(parsed.data.hourlyRate);
+      const updatedSettings = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const before = await readSettingsRow(client);
-        const nextRate = d.hourlyRate !== undefined ? roundMoney(d.hourlyRate) : before.hourlyRate;
-        const nextAdminEnabled =
-          d.adminAccessEnabled !== undefined ? d.adminAccessEnabled : before.adminAccessEnabled;
-        const nextAdminTeams =
-          d.adminAllowedTeams !== undefined
-            ? sanitizeTeamsList(d.adminAllowedTeams)
-            : before.adminAllowedTeams;
-
         await client.query(
           `UPDATE overtime_settings
            SET hourly_rate = $1,
-               admin_access_enabled = $2,
-               admin_allowed_teams = $3::jsonb,
+               admin_access_enabled = FALSE,
+               admin_allowed_teams = '[]'::jsonb,
                revision = revision + 1,
-               updated_by = $4,
+               updated_by = $2,
                updated_at = NOW()
            WHERE id = 1`,
-          [nextRate, nextAdminEnabled, JSON.stringify(nextAdminTeams), access.actorLabel]
+          [nextRate, actor]
         );
-        updatedSettings = await readSettingsRow(client);
+        const after = await readSettingsRow(client);
         await insertAuditLogInTx(client, {
-          action: before.hourlyRate !== nextRate ? 'RATE_CHANGE' : 'SETTINGS_UPDATE',
+          action: 'RATE_CHANGE',
           entityId: 'overtime_settings',
-          entityLabel: 'Pengaturan Lemburan',
-          summary:
-            before.hourlyRate !== nextRate
-              ? `Ubah tarif lembur: ${before.hourlyRate} -> ${nextRate} (transaksi lama tidak berubah)`
-              : `Perbarui izin Admin Lemburan (aktif: ${nextAdminEnabled}, tim: ${nextAdminTeams.join(',') || '-'})`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
+          entityLabel: 'Tarif Lembur',
+          summary: `Ubah tarif lembur: ${before.hourlyRate} -> ${nextRate}/jam (transaksi lama tidak berubah)`,
+          actorName: actor,
           before,
-          after: updatedSettings,
+          after,
         });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
+        return after;
+      });
       await notifyRevision(pool, updatedSettings.revision);
       res.json({ ok: true, settings: updatedSettings });
     })
   );
 
-  app.post(
-    '/api/overtime/grants',
-    wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
-      const parsed = upsertGrantSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data PIN admin tidak valid.' });
-        return;
-      }
-      const d = parsed.data;
-      const client = await pool.connect();
-      let newRevision = access.revision;
-      let grantId = d.id || `otg_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
-      try {
-        await client.query('BEGIN');
-        if (d.id) {
-          const ex = await client.query<Record<string, unknown>>(
-            `SELECT * FROM overtime_access_grants WHERE id = $1 FOR UPDATE`,
-            [d.id]
-          );
-          if (!ex.rows.length) throw new AppHttpError(404, 'Izin PIN admin tidak ditemukan.');
-          const nextPinHash = d.pin ? hashPasswordBcrypt(d.pin) : String(ex.rows[0].pin_hash);
-          await client.query(
-            `UPDATE overtime_access_grants
-             SET label = $1,
-                 pin_hash = $2,
-                 allowed_teams = $3::jsonb,
-                 is_active = $4,
-                 token_version = token_version + 1,
-                 updated_by = $5,
-                 updated_at = NOW()
-             WHERE id = $6`,
-            [d.label, nextPinHash, JSON.stringify(d.allowedTeams), d.isActive, access.actorLabel, d.id]
-          );
-          grantId = d.id;
-        } else {
-          if (!d.pin) {
-            throw new AppHttpError(400, 'PIN wajib diisi untuk membuat akses baru.');
-          }
-          const pinHash = hashPasswordBcrypt(d.pin);
-          await client.query(
-            `INSERT INTO overtime_access_grants (id, label, pin_hash, allowed_teams, is_active, token_version, created_by, updated_by)
-             VALUES ($1, $2, $3, $4::jsonb, $5, 1, $6, $6)`,
-            [grantId, d.label, pinHash, JSON.stringify(d.allowedTeams), d.isActive, access.actorLabel]
-          );
-        }
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
-        await insertAuditLogInTx(client, {
-          action: d.id ? 'GRANT_UPDATE' : 'GRANT_CREATE',
-          entityId: grantId,
-          entityLabel: d.label,
-          summary: `${d.id ? 'Perbarui' : 'Tambah'} PIN Admin Lemburan "${d.label}" (Tim: ${d.allowedTeams.join(', ')})`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
-          after: { id: grantId, label: d.label, allowedTeams: d.allowedTeams, isActive: d.isActive },
-        });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
-      await notifyRevision(pool, newRevision);
-      res.json({ ok: true, id: grantId, revision: newRevision });
-    })
-  );
-
-  app.delete(
-    '/api/overtime/grants/:id',
-    wrap(async (req, res) => {
-      const { access, pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
-      const client = await pool.connect();
-      let newRevision = access.revision;
-      try {
-        await client.query('BEGIN');
-        const ex = await client.query<{ id: string; label: string }>(
-          `DELETE FROM overtime_access_grants WHERE id = $1 RETURNING id, label`,
-          [req.params.id]
-        );
-        if (!ex.rows.length) throw new AppHttpError(404, 'Izin PIN admin tidak ditemukan.');
-        newRevision = await bumpRevisionInTx(client, access.actorLabel);
-        await insertAuditLogInTx(client, {
-          action: 'GRANT_DELETE',
-          entityId: ex.rows[0].id,
-          entityLabel: ex.rows[0].label,
-          summary: `Hapus PIN Admin Lemburan "${ex.rows[0].label}"`,
-          actorName: access.actorLabel,
-          actorRole: access.role,
-        });
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
-      await notifyRevision(pool, newRevision);
-      res.json({ ok: true, revision: newRevision });
-    })
-  );
-
-  // 13. Paginated Audit Log strictly for Lemburan Inventory
+  // 13. Paginated Audit Log strictly for Lemburan Inventory (fetched lazily on Settings page)
   app.get(
     '/api/overtime/audit',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      const { pool } = await requireOvertimeAccess(req, { superAdminOnly: true });
+      const { pool } = await requireSuperAdmin(req);
       const page = Math.max(1, Number(req.query.page || 1) || 1);
-      const limit = Math.max(10, Math.min(100, Number(req.query.limit || 25) || 25));
+      const limit = Math.max(10, Math.min(50, Number(req.query.limit || 15) || 15));
       const offset = (page - 1) * limit;
       const action = String(req.query.action || '').trim().toUpperCase();
-      const q = String(req.query.q || '').trim().toLowerCase();
-
       const conds: string[] = ['module = $1'];
       const vals: unknown[] = [OVERTIME_MODULE];
       if (action && action !== 'ALL') {
         vals.push(action);
         conds.push(`action = $${vals.length}`);
       }
-      if (q) {
-        vals.push(`%${q}%`);
-        conds.push(
-          `(LOWER(summary) LIKE $${vals.length} OR LOWER(entity_label) LIKE $${vals.length} OR LOWER(actor_name) LIKE $${vals.length})`
-        );
-      }
-
       const whereSql = conds.join(' AND ');
-      const countRes = await pool.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM audit_logs WHERE ${whereSql}`,
-        vals
-      );
+      const [countRes, rowsRes] = await Promise.all([
+        pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM audit_logs WHERE ${whereSql}`, vals),
+        pool.query<Record<string, unknown>>(
+          `SELECT id, action, entity_label, summary, actor_name, qty_delta, status_label,
+                  before_json, after_json, override_reason, timestamp_wib, created_at
+           FROM audit_logs
+           WHERE ${whereSql}
+           ORDER BY created_at DESC
+           LIMIT $${vals.length + 1} OFFSET $${vals.length + 2}`,
+          [...vals, limit, offset]
+        ),
+      ]);
       const totalItems = Number(countRes.rows[0]?.cnt || 0);
       const totalPages = Math.max(1, Math.ceil(totalItems / limit));
-
-      const rowsRes = await pool.query<Record<string, unknown>>(
-        `SELECT id, action, entity_id, entity_label, summary, actor_name, actor_role,
-                qty_delta, status_label, before_json, after_json, override_reason,
-                timestamp_wib, created_at
-         FROM audit_logs
-         WHERE ${whereSql}
-         ORDER BY created_at DESC
-         LIMIT $${vals.length + 1} OFFSET $${vals.length + 2}`,
-        [...vals, limit, offset]
-      );
-
       res.json({
         page: Math.min(page, totalPages),
         limit,
@@ -2116,18 +1573,15 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         items: rowsRes.rows.map((r) => ({
           id: String(r.id),
           action: String(r.action),
-          entityId: String(r.entity_id || ''),
           entityLabel: String(r.entity_label || ''),
           summary: String(r.summary || ''),
           actorName: String(r.actor_name || ''),
-          actorRole: String(r.actor_role || ''),
           qtyDelta: r.qty_delta !== null && r.qty_delta !== undefined ? Number(r.qty_delta) : null,
           statusLabel: String(r.status_label || ''),
           before: r.before_json,
           after: r.after_json,
           overrideReason: r.override_reason ? String(r.override_reason) : '',
           timestampWib: String(r.timestamp_wib || ''),
-          createdAt: r.created_at ? new Date(String(r.created_at)).toISOString() : '',
         })),
       });
     })

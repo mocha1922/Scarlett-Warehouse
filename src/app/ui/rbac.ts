@@ -1,5 +1,4 @@
 import { AUTH_REMEMBER_KEY, AUTH_SESSION_TOKEN_KEY, AUTH_TOKEN_KEY, PIN_ROLE_KEY, PIN_TOKEN_KEY, ROLE_LABELS, appState, renderApp, safeDel, safeSetRaw, sessionSetRaw } from '../state/store.ts';
-import { clearOvertimeSession, fetchOvertimeAccess, getCachedOvertimeAccess, getOvertimeGrantToken, invalidateOvertimeAccessCache, verifyOvertimeGrantPin } from '../services/overtimeApi.ts';
 import { syncAppAuthStatus } from './authGate.ts';
 import { showToast } from './feedback.ts';
 import { esc } from '../utils/format.ts';
@@ -41,7 +40,6 @@ export function persistPinSession(tok?: string | null, role?: string | null) {
   appState.pinSessionRole = (role === 'admin' || role === 'super_admin') ? role : null;
   sessionSetRaw(PIN_TOKEN_KEY, '');
   sessionSetRaw(PIN_ROLE_KEY, '');
-  invalidateOvertimeAccessCache();
   window.__sgpCloud?.setPinTokenProvider?.(() => appState.pinSessionToken || null);
   window.__sgpCloud?.warehouse?.invalidateQueryCaches?.();
 }
@@ -85,40 +83,12 @@ export function defaultTabForRole(role) {
   return normalizeAppRole(role) === 'stockkeeper' ? 'masuk' : 'dashboard';
 }
 
-function hasOvertimeMenuAccess(role: string): boolean {
-  var r = normalizeAppRole(role);
-  if (r === 'super_admin') return true;
-  var cached = getCachedOvertimeAccess();
-  if (r === 'admin') return Boolean(cached && cached.allowed);
-  return Boolean(getOvertimeGrantToken() && cached && cached.allowed);
-}
-
+// Layer 1 (Frontend): Lemburan Inventory is strictly Super Admin ONLY.
 export function getAllowedTabsForRole(role) {
   var r = normalizeAppRole(role);
-  var allowOt = hasOvertimeMenuAccess(r);
-  if (r === 'stockkeeper') return allowOt ? ['masuk', 'keluar', 'pindah', 'stok', 'cyclecount', 'lemburan'] : ['masuk', 'keluar', 'pindah', 'stok', 'cyclecount'];
-  if (r === 'admin') return allowOt ? ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'combinedcyclecount', 'lemburan', 'audit'] : ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'combinedcyclecount', 'audit'];
+  if (r === 'stockkeeper') return ['masuk', 'keluar', 'pindah', 'stok', 'cyclecount'];
+  if (r === 'admin') return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'combinedcyclecount', 'audit'];
   return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'combinedcyclecount', 'opname', 'semua', 'analitik', 'cek', 'audit', 'gudang', 'master', 'lemburan'];
-}
-
-function isDisallowedOvertimeUrl(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    var path = String(window.location.pathname || '').toLowerCase();
-    var hash = String(window.location.hash || '').toLowerCase();
-    var params = new URLSearchParams(window.location.search || '');
-    var qTab = String(params.get('tab') || params.get('menu') || params.get('page') || '').toLowerCase();
-    return (
-      path === '/lemburan' ||
-      path === '/lemburan-inventory' ||
-      hash === '#lemburan' ||
-      hash === '#/lemburan' ||
-      qTab === 'lemburan' ||
-      qTab === 'lemburan-inventory'
-    );
-  } catch {
-    return false;
-  }
 }
 
 function isDisallowedTransferUrl(): boolean {
@@ -148,6 +118,28 @@ function isDisallowedTransferUrl(): boolean {
   return false;
 }
 
+function isOvertimeUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    var path = String(window.location.pathname || '').toLowerCase();
+    var hash = String(window.location.hash || '').toLowerCase();
+    var params = new URLSearchParams(window.location.search || '');
+    var qTab = String(params.get('tab') || params.get('menu') || params.get('page') || '').toLowerCase();
+    return (
+      path === '/lemburan' ||
+      path === '/lemburan-inventory' ||
+      path.startsWith('/lemburan/') ||
+      hash === '#lemburan' ||
+      hash === '#/lemburan' ||
+      hash.startsWith('#lemburan/') ||
+      qTab === 'lemburan' ||
+      qTab === 'lemburan-inventory'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function enforceRoleRouteGuard() {
   var role = getEffectiveRole();
   var allowed = getAllowedTabsForRole(role);
@@ -167,7 +159,8 @@ export function enforceRoleRouteGuard() {
       // ignore history errors
     }
   }
-  if (isDisallowedOvertimeUrl() && allowed.indexOf('lemburan') < 0) {
+  // Block direct URL navigation to Lemburan Inventory for any non-Super Admin role.
+  if (isOvertimeUrl() && role !== 'super_admin') {
     appState.currentTab = defaultTabForRole(role);
     try {
       var cleanOtUrl = new URL(window.location.href);
@@ -175,7 +168,7 @@ export function enforceRoleRouteGuard() {
       cleanOtUrl.searchParams.delete('menu');
       cleanOtUrl.searchParams.delete('page');
       cleanOtUrl.hash = '';
-      if (/^\/(lemburan|lemburan-inventory)\/?$/i.test(cleanOtUrl.pathname)) {
+      if (/^\/(lemburan|lemburan-inventory)(\/|$)/i.test(cleanOtUrl.pathname)) {
         cleanOtUrl.pathname = '/';
       }
       window.history.replaceState(null, '', cleanOtUrl.pathname + cleanOtUrl.search);
@@ -195,43 +188,35 @@ export function enforceRoleRouteGuard() {
 export function getNavGroupsForRole(role) {
   var r = normalizeAppRole(role);
   if (r === 'stockkeeper') {
-    var skItems = [
-      { id: 'masuk', label: 'Barang Masuk' },
-      { id: 'keluar', label: 'Barang Keluar' },
-      { id: 'pindah', label: 'Perpindahan Barang' },
-      { id: 'stok', label: 'Stok Aktif' },
-      { id: 'cyclecount', label: 'Cycle Count' }
-    ];
-    if (hasOvertimeMenuAccess(r)) {
-      skItems.push({ id: 'lemburan', label: 'Lemburan Inventory' });
-    }
     return [
       {
         title: 'Input Lapangan',
         collapsible: false,
-        items: skItems
+        items: [
+          { id: 'masuk', label: 'Barang Masuk' },
+          { id: 'keluar', label: 'Barang Keluar' },
+          { id: 'pindah', label: 'Perpindahan Barang' },
+          { id: 'stok', label: 'Stok Aktif' },
+          { id: 'cyclecount', label: 'Cycle Count' }
+        ]
       }
     ];
   }
   if (r === 'admin') {
-    var admItems = [
-      { id: 'dashboard', label: 'Dashboard' },
-      { id: 'masuk', label: 'Barang Masuk' },
-      { id: 'inbound', label: 'Surat Jalan' },
-      { id: 'keluar', label: 'Barang Keluar' },
-      { id: 'pindah', label: 'Perpindahan Barang' },
-      { id: 'stok', label: 'Stok Aktif' },
-      { id: 'combinedcyclecount', label: 'Cycle Count' },
-      { id: 'audit', label: 'Riwayat Aktivitas' }
-    ];
-    if (hasOvertimeMenuAccess(r)) {
-      admItems.splice(7, 0, { id: 'lemburan', label: 'Lemburan Inventory' });
-    }
     return [
       {
         title: 'Operasional Gudang',
         collapsible: false,
-        items: admItems
+        items: [
+          { id: 'dashboard', label: 'Dashboard' },
+          { id: 'masuk', label: 'Barang Masuk' },
+          { id: 'inbound', label: 'Surat Jalan' },
+          { id: 'keluar', label: 'Barang Keluar' },
+          { id: 'pindah', label: 'Perpindahan Barang' },
+          { id: 'stok', label: 'Stok Aktif' },
+          { id: 'combinedcyclecount', label: 'Cycle Count' },
+          { id: 'audit', label: 'Riwayat Aktivitas' }
+        ]
       }
     ];
   }
@@ -285,21 +270,11 @@ export async function refreshPinStatus() {
     };
     if (appState.pinSessionToken && !res.sessionValid) {
       persistPinSession('', null);
-      clearOvertimeSession();
       appState.rolePreviewOverride = '';
       try { renderApp(); } catch (re) { console.error(re); }
     } else if (res.sessionValid && res.sessionRole && appState.pinSessionRole !== res.sessionRole) {
       persistPinSession(appState.pinSessionToken, res.sessionRole);
-      if (res.sessionRole === 'admin' || res.sessionRole === 'super_admin') {
-        void fetchOvertimeAccess(true).then(() => { try { renderApp(); } catch (re) { console.error(re); } });
-      }
       try { renderApp(); } catch (re) { console.error(re); }
-    } else if (res.sessionValid && (res.sessionRole === 'admin' || res.sessionRole === 'super_admin')) {
-      void fetchOvertimeAccess(false).then((acc) => {
-        if (acc && acc.allowed) {
-          try { renderApp(); } catch (re) { console.error(re); }
-        }
-      });
     }
   } catch {
     if (myPinSeq === appState.pinTransitionSeq) {
@@ -342,7 +317,7 @@ export async function openRoleModal(preselectTarget?: string) {
       {
         id: 'super_admin',
         title: 'Super Admin',
-        desc: 'Akses penuh + Pengaturan & Master: kelola PIN akses, master SKU, gudang, dan alat lanjutan.'
+        desc: 'Akses penuh + Lemburan Inventory + Pengaturan & Master: kelola PIN, master SKU, gudang, dan alat lanjutan.'
       }
     ];
 
@@ -361,22 +336,6 @@ export async function openRoleModal(preselectTarget?: string) {
     if (appState.pinSessionToken && appState.pinSessionRole) {
       html += '<div style="margin-bottom:12px;display:flex;justify-content:flex-end">' +
         '<button type="button" class="btn btn-sm btn-danger" id="modal-pin-lock-btn">Kunci Sesi PIN (Kembali ke Stockkeeper)</button>' +
-        '</div>';
-    }
-
-    if (effectiveRole !== 'super_admin') {
-      var hasOtGrant = Boolean(getOvertimeGrantToken());
-      html += '<div class="card" style="margin:0 0 12px;padding:12px 14px">' +
-        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
-        '<strong style="font-size:13px">PIN Admin Lemburan (Tim A/B/C)</strong>' +
-        (hasOtGrant ? '<button type="button" class="btn btn-sm btn-danger" id="modal-ot-lock-btn">Kunci PIN Lemburan</button>' : '') +
-        '</div>' +
-        (hasOtGrant
-          ? '<p class="muted" style="margin:0;font-size:12px">Akses Lemburan aktif: <strong>' + esc((getCachedOvertimeAccess() && getCachedOvertimeAccess()!.label) || 'Admin Lemburan') + '</strong> (Tim: ' + esc(((getCachedOvertimeAccess() && getCachedOvertimeAccess()!.allowedTeams) || []).join(', ')) + ').</p>'
-          : '<form id="form-verify-ot-pin" style="display:flex;gap:8px;align-items:center">' +
-            '<input id="verify-ot-pin-inp" type="password" inputmode="numeric" class="input" placeholder="Masukkan PIN Lemburan Tim…" autocomplete="off" style="flex:1" />' +
-            '<button type="submit" class="btn btn-sm btn-primary">Buka Lemburan</button>' +
-            '</form>') +
         '</div>';
     }
 
@@ -431,43 +390,11 @@ export async function openRoleModal(preselectTarget?: string) {
       lockPinBtn.addEventListener('click', function () {
         appState.pinTransitionSeq += 1;
         persistPinSession('', null);
-        clearOvertimeSession();
         appState.rolePreviewOverride = '';
         appState.currentTab = defaultTabForRole(getEffectiveRole());
         closeRoleModal();
         showToast('Akses PIN dikunci. Kembali ke mode Stockkeeper.', 'ok');
         try { renderApp(); } catch (re) { console.error(re); }
-      });
-    }
-
-    var lockOtBtn = byId('modal-ot-lock-btn');
-    if (lockOtBtn) {
-      lockOtBtn.addEventListener('click', function () {
-        clearOvertimeSession();
-        if (appState.currentTab === 'lemburan') {
-          appState.currentTab = defaultTabForRole(getEffectiveRole());
-        }
-        closeRoleModal();
-        showToast('PIN Admin Lemburan dikunci.', 'ok');
-        try { renderApp(); } catch (re) { console.error(re); }
-      });
-    }
-
-    var otPinForm = byId('form-verify-ot-pin');
-    if (otPinForm) {
-      otPinForm.addEventListener('submit', async function (e) {
-        e.preventDefault();
-        var pinVal = (byId('verify-ot-pin-inp') as HTMLInputElement).value.trim();
-        if (!pinVal) return;
-        try {
-          var res = await verifyOvertimeGrantPin(pinVal);
-          appState.currentTab = 'lemburan';
-          closeRoleModal();
-          showToast('Akses Lemburan dibuka: ' + res.label + ' (Tim ' + res.allowedTeams.join(', ') + ')', 'ok');
-          try { renderApp(); } catch (re) { console.error(re); }
-        } catch (err) {
-          showToast((err && err.message) || 'PIN Lemburan salah', 'err');
-        }
       });
     }
 
@@ -538,9 +465,6 @@ export async function openRoleModal(preselectTarget?: string) {
           appState.currentTab = defaultTabForRole(res.role);
           closeRoleModal();
           showToast('Role ' + ROLE_LABELS[res.role] + ' dibuka', 'ok');
-          if (res.role === 'admin' || res.role === 'super_admin') {
-            void fetchOvertimeAccess(true).then(() => { try { renderApp(); } catch (re) { console.error(re); } });
-          }
           try { renderApp(); } catch (re) { console.error(re); showToast('Gagal merender tampilan ' + ROLE_LABELS[res.role] + ': ' + ((re && re.message) || 'coba lagi'), 'err'); }
         } catch (err) {
           if (err && err.needsSetup) {

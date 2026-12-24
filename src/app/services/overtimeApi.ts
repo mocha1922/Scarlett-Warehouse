@@ -3,26 +3,15 @@ import type {
   MonthlyPivotReport,
   OvertimeAccessDTO,
   OvertimeDashboardDTO,
+  OvertimeEmployeeRecapDTO,
   OvertimeEntryDTO,
   OvertimeTeam,
+  OvertimeTeamRecapDTO,
 } from '../core/overtime.ts';
 import { appState } from '../state/store.ts';
 
-export interface OvertimeGrantPublic {
-  id: string;
-  label: string;
-  allowedTeams: OvertimeTeam[];
-  isActive: boolean;
-  createdBy: string;
-  updatedBy: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export interface OvertimeSettingsDTO {
   hourlyRate: number;
-  adminAccessEnabled: boolean;
-  adminAllowedTeams: OvertimeTeam[];
   revision: number;
   updatedBy: string;
   updatedAt: string;
@@ -31,46 +20,15 @@ export interface OvertimeSettingsDTO {
 export interface OvertimeAuditItem {
   id: string;
   action: string;
-  entityId: string;
   entityLabel: string;
   summary: string;
   actorName: string;
-  actorRole: string;
   qtyDelta: number | null;
   statusLabel: string;
   before: unknown;
   after: unknown;
   overrideReason: string;
   timestampWib: string;
-  createdAt: string;
-}
-
-// Keep dedicated PIN grant token strictly in memory (matches pinSessionToken posture).
-let overtimeGrantToken = '';
-let cachedAccess: OvertimeAccessDTO | null = null;
-let lastAccessKey = '';
-
-export function getOvertimeGrantToken(): string {
-  return overtimeGrantToken;
-}
-
-export function setOvertimeGrantToken(token: string): void {
-  overtimeGrantToken = String(token || '').trim();
-  invalidateOvertimeAccessCache();
-}
-
-export function clearOvertimeSession(): void {
-  overtimeGrantToken = '';
-  invalidateOvertimeAccessCache();
-}
-
-export function invalidateOvertimeAccessCache(): void {
-  cachedAccess = null;
-  lastAccessKey = '';
-}
-
-export function getCachedOvertimeAccess(): OvertimeAccessDTO | null {
-  return cachedAccess;
 }
 
 function buildHeaders(hasJsonBody = false): Record<string, string> {
@@ -78,7 +36,6 @@ function buildHeaders(hasJsonBody = false): Record<string, string> {
   if (hasJsonBody) headers['Content-Type'] = 'application/json';
   if (appState.appAuthToken) headers['X-App-Auth'] = appState.appAuthToken;
   if (appState.pinSessionToken) headers['X-Pin-Token'] = appState.pinSessionToken;
-  if (overtimeGrantToken) headers['X-Overtime-Token'] = overtimeGrantToken;
   return headers;
 }
 
@@ -108,9 +65,6 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const msg = (body && typeof body.error === 'string' && body.error) || `Permintaan gagal (${res.status}).`;
-    if (res.status === 401 || res.status === 403) {
-      if (url.startsWith('/api/overtime/access')) invalidateOvertimeAccessCache();
-    }
     throw new OvertimeApiError(msg, res.status);
   }
   return body as T;
@@ -126,71 +80,32 @@ function toQuery(params: Record<string, string | number | boolean | undefined | 
   return s ? `?${s}` : '';
 }
 
-export async function fetchOvertimeAccess(force = false): Promise<OvertimeAccessDTO | null> {
-  if (!appState.appAuthStatusCache.authenticated) {
-    invalidateOvertimeAccessCache();
-    return null;
-  }
-  const key = [
-    appState.appAuthToken || 'cookie',
-    appState.pinSessionToken || 'nopin',
-    appState.pinSessionRole || 'sk',
-    overtimeGrantToken || 'nogrant',
-  ].join('|');
-  if (!force && cachedAccess && lastAccessKey === key) return cachedAccess;
-  try {
-    const data = await requestJson<OvertimeAccessDTO>('/api/overtime/access');
-    cachedAccess = data;
-    lastAccessKey = key;
-    return data;
-  } catch {
-    return null;
-  }
+export function fetchOvertimeAccess(signal?: AbortSignal): Promise<OvertimeAccessDTO> {
+  return requestJson<OvertimeAccessDTO>('/api/overtime/access', { signal });
 }
 
-export async function verifyOvertimeGrantPin(pin: string): Promise<{
-  ok: boolean;
-  token: string;
-  label: string;
-  allowedTeams: OvertimeTeam[];
-}> {
-  const res = await requestJson<{
-    ok: boolean;
-    token: string;
-    label: string;
-    allowedTeams: OvertimeTeam[];
-  }>('/api/overtime/pin/verify', {
-    method: 'POST',
-    body: JSON.stringify({ pin }),
-  });
-  setOvertimeGrantToken(res.token);
-  await fetchOvertimeAccess(true);
-  return res;
+export function fetchOvertimeDashboard(
+  params: { from: string; to: string; team?: string; site?: string },
+  signal?: AbortSignal
+): Promise<OvertimeDashboardDTO> {
+  return requestJson<OvertimeDashboardDTO>('/api/overtime/dashboard' + toQuery(params), { signal });
 }
 
-export function fetchOvertimeDashboard(params: {
-  from: string;
-  to: string;
-  team?: string;
-  site?: string;
-  employee?: string;
-  status?: string;
-}): Promise<OvertimeDashboardDTO> {
-  return requestJson<OvertimeDashboardDTO>('/api/overtime/dashboard' + toQuery(params));
-}
-
-export function fetchOvertimeEntries(params: {
-  page?: number;
-  limit?: number;
-  from?: string;
-  to?: string;
-  team?: string;
-  site?: string;
-  status?: string;
-  q?: string;
-  sortBy?: string;
-  sortDir?: string;
-}): Promise<{
+export function fetchOvertimeEntries(
+  params: {
+    page?: number;
+    limit?: number;
+    from?: string;
+    to?: string;
+    team?: string;
+    site?: string;
+    employeePk?: string;
+    q?: string;
+    sortBy?: string;
+    sortDir?: string;
+  },
+  signal?: AbortSignal
+): Promise<{
   revision: number;
   page: number;
   limit: number;
@@ -200,21 +115,21 @@ export function fetchOvertimeEntries(params: {
   filteredAmount: number;
   items: OvertimeEntryDTO[];
 }> {
-  return requestJson('/api/overtime/entries' + toQuery(params));
+  return requestJson('/api/overtime/entries' + toQuery(params), { signal });
 }
 
 export function createOvertimeBatch(payload: {
   overtimeDate: string;
-  team: OvertimeTeam;
-  activity: string;
+  team?: OvertimeTeam;
+  activity?: string;
   notes?: string;
-  submitImmediately?: boolean;
   idempotencyKey: string;
   items: Array<{
     employeePk: string;
     hours: number;
     activity?: string;
     notes?: string;
+    overtimeDate?: string;
   }>;
 }): Promise<{
   ok: boolean;
@@ -236,25 +151,12 @@ export function updateOvertimeEntry(
     hours?: number;
     activity?: string;
     notes?: string;
-    ratePerHour?: number;
     overrideReason?: string;
-    submitImmediately?: boolean;
   }
 ): Promise<{ ok: boolean; revision: number; item: OvertimeEntryDTO }> {
   return requestJson(`/api/overtime/entries/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
-  });
-}
-
-export function transitionOvertimeStatus(
-  id: string,
-  action: 'SUBMIT' | 'APPROVE' | 'REJECT' | 'LOCK' | 'UNLOCK' | 'REOPEN',
-  reason?: string
-): Promise<{ ok: boolean; revision: number; item: OvertimeEntryDTO }> {
-  return requestJson(`/api/overtime/entries/${encodeURIComponent(id)}/status`, {
-    method: 'POST',
-    body: JSON.stringify({ action, reason: reason || '' }),
   });
 }
 
@@ -265,28 +167,52 @@ export function deleteOvertimeEntry(id: string, reason?: string): Promise<{ ok: 
   });
 }
 
-export function fetchMonthlyOvertimeReport(params: {
-  month: string;
-  team?: string;
-  site?: string;
-  includeDrafts?: boolean;
-}): Promise<{
+export function fetchEmployeeRecap(
+  params: { from: string; to: string; team?: string; q?: string },
+  signal?: AbortSignal
+): Promise<{
+  revision: number;
+  from: string;
+  to: string;
+  grandTotalHours: number;
+  grandTotalAmount: number;
+  items: OvertimeEmployeeRecapDTO[];
+}> {
+  return requestJson('/api/overtime/rekap/karyawan' + toQuery(params), { signal });
+}
+
+export function fetchTeamRecap(
+  params: { from: string; to: string },
+  signal?: AbortSignal
+): Promise<{
+  revision: number;
+  from: string;
+  to: string;
+  grandTotalHours: number;
+  grandTotalAmount: number;
+  items: OvertimeTeamRecapDTO[];
+}> {
+  return requestJson('/api/overtime/rekap/tim' + toQuery(params), { signal });
+}
+
+export function fetchMonthlyOvertimeReport(
+  params: { month: string; team?: string; site?: string },
+  signal?: AbortSignal
+): Promise<{
   revision: number;
   month: string;
-  includeDrafts: boolean;
   sites: string[];
   pivot: MonthlyPivotReport;
   entries: OvertimeEntryDTO[];
 }> {
-  return requestJson('/api/overtime/report/monthly' + toQuery(params));
+  return requestJson('/api/overtime/report/monthly' + toQuery(params), { signal });
 }
 
-export function fetchOvertimeEmployees(params?: {
-  team?: string;
-  status?: string;
-  q?: string;
-}): Promise<{ revision: number; items: EmployeeDTO[] }> {
-  return requestJson('/api/overtime/employees' + toQuery(params || {}));
+export function fetchOvertimeEmployees(
+  params?: { team?: string; status?: string; q?: string },
+  signal?: AbortSignal
+): Promise<{ revision: number; items: EmployeeDTO[] }> {
+  return requestJson('/api/overtime/employees' + toQuery(params || {}), { signal });
 }
 
 export function createOvertimeEmployee(payload: {
@@ -334,56 +260,28 @@ export function importOvertimeEmployees(
   });
 }
 
-export function fetchOvertimeSettings(): Promise<{
-  settings: OvertimeSettingsDTO;
-  grants: OvertimeGrantPublic[];
-}> {
-  return requestJson('/api/overtime/settings');
+export function fetchOvertimeSettings(signal?: AbortSignal): Promise<{ settings: OvertimeSettingsDTO }> {
+  return requestJson('/api/overtime/settings', { signal });
 }
 
-export function updateOvertimeSettings(payload: {
-  hourlyRate?: number;
-  adminAccessEnabled?: boolean;
-  adminAllowedTeams?: OvertimeTeam[];
-}): Promise<{ ok: boolean; settings: OvertimeSettingsDTO }> {
+export function updateOvertimeSettings(hourlyRate: number): Promise<{ ok: boolean; settings: OvertimeSettingsDTO }> {
   return requestJson('/api/overtime/settings', {
     method: 'PUT',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ hourlyRate }),
   });
 }
 
-export function upsertOvertimeGrant(payload: {
-  id?: string;
-  label: string;
-  pin?: string;
-  allowedTeams: OvertimeTeam[];
-  isActive: boolean;
-}): Promise<{ ok: boolean; id: string; revision: number }> {
-  return requestJson('/api/overtime/grants', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-}
-
-export function deleteOvertimeGrant(id: string): Promise<{ ok: boolean; revision: number }> {
-  return requestJson(`/api/overtime/grants/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-}
-
-export function fetchOvertimeAudit(params: {
-  page?: number;
-  limit?: number;
-  action?: string;
-  q?: string;
-}): Promise<{
+export function fetchOvertimeAudit(
+  params: { page?: number; limit?: number; action?: string },
+  signal?: AbortSignal
+): Promise<{
   page: number;
   limit: number;
   totalItems: number;
   totalPages: number;
   items: OvertimeAuditItem[];
 }> {
-  return requestJson('/api/overtime/audit' + toQuery(params));
+  return requestJson('/api/overtime/audit' + toQuery(params), { signal });
 }
 
 // === Lightweight live sync watcher (SSE + hidden-aware fallback) ===
@@ -399,12 +297,16 @@ export function startOvertimeLiveWatcher(opts: {
   let source: EventSource | null = null;
   let fallbackTimer: ReturnType<typeof setInterval> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let delay = 5000;
 
   const notify = (rev: number) => {
     if (stopped || rev <= lastRev) return;
     lastRev = rev;
-    opts.onRevision(rev);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      if (!stopped) opts.onRevision(rev);
+    }, 300);
   };
 
   const stopFallback = () => {
@@ -485,6 +387,7 @@ export function startOvertimeLiveWatcher(opts: {
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('online', connect);
     if (retryTimer) clearTimeout(retryTimer);
+    if (debounceTimer) clearTimeout(debounceTimer);
     stopFallback();
     closeSource();
   };

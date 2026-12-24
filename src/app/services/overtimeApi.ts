@@ -228,7 +228,8 @@ export function fetchOvertimeEmployees(
 }
 
 export function createOvertimeEmployee(payload: {
-  employeeId: string;
+  employeeId?: string;
+  autoGenerateId?: boolean;
   fullName: string;
   position?: string;
   site?: string;

@@ -2018,7 +2018,7 @@ function openEmployeeFormModal(root: HTMLElement, emp: EmployeeDTO | null): void
      <form id="ot-emp-form">
        <div class="ot-modal-body">
          <div class="ot-form-grid-2">
-           <div class="ot-field"><label>Employee ID</label><input type="text" class="ot-input mono" id="ot-ef-id" value="${esc(emp?.employeeId || '')}" required placeholder="EMP-001" /></div>
+           <div class="ot-field"><label>Employee ID ${emp ? '' : '<span class="muted">(opsional)</span>'}</label><input type="text" class="ot-input mono" id="ot-ef-id" value="${esc(emp?.employeeId || '')}" ${emp ? 'required' : ''} placeholder="${emp ? '80000637' : 'Kosongkan untuk otomatis TEMP-001'}" /></div>
            <div class="ot-field"><label>Tim</label><select class="ot-select" id="ot-ef-team">
              ${OVERTIME_TEAMS.map((t) => `<option value="${t}"${(emp?.team || 'A') === t ? ' selected' : ''}>Tim ${t}</option>`).join('')}
            </select></div>
@@ -2037,17 +2037,28 @@ function openEmployeeFormModal(root: HTMLElement, emp: EmployeeDTO | null): void
   );
   modal.querySelector('#ot-emp-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const rawId = (modal.querySelector('#ot-ef-id') as HTMLInputElement).value.trim();
+    const isPlaceholder = !rawId || /^[-–—_./\s]+$/.test(rawId);
+    if (emp && isPlaceholder) {
+      showToast("Employee ID tidak boleh kosong atau hanya tanda '-'.", 'warn');
+      return;
+    }
     const payload = {
-      employeeId: (modal.querySelector('#ot-ef-id') as HTMLInputElement).value.trim(),
+      employeeId: isPlaceholder ? '' : rawId,
+      autoGenerateId: !emp && isPlaceholder,
       fullName: (modal.querySelector('#ot-ef-name') as HTMLInputElement).value.trim(),
       position: (modal.querySelector('#ot-ef-pos') as HTMLInputElement).value.trim(),
       site: (modal.querySelector('#ot-ef-site') as HTMLInputElement).value.trim(),
       team: (modal.querySelector('#ot-ef-team') as HTMLSelectElement).value as OvertimeTeam,
     };
     try {
-      if (emp) await updateOvertimeEmployee(emp.id, payload);
-      else await createOvertimeEmployee(payload);
-      showToast(emp ? 'Data karyawan diperbarui.' : 'Karyawan ditambahkan.', 'ok');
+      if (emp) {
+        await updateOvertimeEmployee(emp.id, payload);
+        showToast('Data karyawan diperbarui.', 'ok');
+      } else {
+        const res = await createOvertimeEmployee(payload);
+        showToast(`Karyawan ditambahkan (ID: ${res.item.employeeId}).`, 'ok');
+      }
       state.dataEmployeesList = [];
       await openMasterEmployeesModal(root);
       void loadSubTab(root, true);
@@ -2082,7 +2093,7 @@ function openImportEmployeesModal(root: HTMLElement): void {
         site: String(cols[3] || '').trim(),
         team: String(cols[4] || '').trim(),
       }))
-      .filter((r) => r.employeeId && r.fullName && !/^employee\s*id$/i.test(r.employeeId));
+      .filter((r) => r.fullName && !/^employee\s*id$/i.test(r.employeeId) && !/^nama$/i.test(r.fullName));
     if (!rows.length) {
       showToast('Tidak ada baris valid.', 'warn');
       return;

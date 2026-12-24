@@ -481,10 +481,33 @@ const teamSchema = z
   .transform((v) => normalizeOvertimeTeam(v))
   .refine((v): v is OvertimeTeam => v === 'A' || v === 'B' || v === 'C', 'Tim harus dipilih antara A, B, atau C.');
 
+const PLACEHOLDER_ID_RE = /^[-–—_./\s]+$/;
+
+function isPlaceholderEmployeeId(raw: string): boolean {
+  const s = raw.trim();
+  return !s || PLACEHOLDER_ID_RE.test(s);
+}
+
+async function generateNextTempEmployeeId(client: PoolClient): Promise<string> {
+  const res = await client.query<{ max_num: number }>(
+    `SELECT COALESCE(MAX(CAST(SUBSTRING(employee_id FROM '^TEMP-([0-9]+)$') AS INTEGER)), 0)::int AS max_num
+     FROM employees
+     WHERE employee_id ~ '^TEMP-[0-9]+$'`
+  );
+  let next = Number(res.rows[0]?.max_num || 0) + 1;
+  for (let i = 0; i < 20; i++) {
+    const candidate = `TEMP-${String(next).padStart(3, '0')}`;
+    const check = await client.query(`SELECT 1 FROM employees WHERE employee_id = $1 LIMIT 1`, [candidate]);
+    if (!check.rows.length) return candidate;
+    next += 1;
+  }
+  return `TEMP-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+}
+
 const employeeIdSchema = z
   .union([z.string(), z.number()])
   .transform((v) => normalizeEmployeeCode(v))
-  .refine((v) => v.length >= 1 && v.length <= 64, 'Employee ID wajib diisi (maks. 64 karakter).');
+  .refine((v) => v.length <= 64, 'Employee ID maksimal 64 karakter.');
 
 const isoDateFieldSchema = z
   .string()
@@ -493,7 +516,8 @@ const isoDateFieldSchema = z
   .refine((v) => Boolean(v), 'Tanggal lembur tidak valid (gunakan YYYY-MM-DD atau DD-MM-YYYY).');
 
 const employeeSchema = z.object({
-  employeeId: employeeIdSchema,
+  employeeId: employeeIdSchema.optional().default(''),
+  autoGenerateId: z.boolean().optional().default(false),
   fullName: z.string().trim().min(1, 'Nama karyawan wajib diisi.').max(160),
   position: z.string().trim().max(120).optional().default(''),
   site: z.string().trim().max(120).optional().default(''),
@@ -539,7 +563,7 @@ const importEmployeesSchema = z.object({
   rows: z
     .array(
       z.object({
-        employeeId: z.union([z.string(), z.number()]).transform((v) => String(v ?? '').trim()).refine((v) => v.length >= 1 && v.length <= 64),
+        employeeId: z.union([z.string(), z.number(), z.null(), z.undefined()]).transform((v) => String(v ?? '').trim()).refine((v) => v.length <= 64),
         fullName: z.string().trim().min(1).max(160),
         position: z.string().trim().max(120).optional().default(''),
         site: z.string().trim().max(120).optional().default(''),
@@ -1392,10 +1416,19 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         return;
       }
       const d = parsed.data;
-      const empCode = normalizeEmployeeCode(d.employeeId);
-      const pk = `emp_${crypto.createHash('sha1').update(empCode).digest('hex').slice(0, 14)}`;
+      const rawCode = normalizeEmployeeCode(d.employeeId);
+      const isPlaceholder = isPlaceholderEmployeeId(rawCode);
+      if (isPlaceholder && !d.autoGenerateId) {
+        res.status(400).json({
+          error: "Employee ID tidak boleh kosong atau hanya tanda '-'. Masukkan ID valid atau kosongkan dengan opsi ID otomatis.",
+          code: 'INVALID_EMPLOYEE_ID',
+        });
+        return;
+      }
 
       const outcome = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
+        const empCode = isPlaceholder ? await generateNextTempEmployeeId(client) : rawCode;
+        const pk = `emp_${crypto.createHash('sha1').update(empCode).digest('hex').slice(0, 14)}`;
         const existing = await client.query<{ full_name: string; team: string; status: string }>(
           `SELECT full_name, team, status FROM employees WHERE employee_id = $1 LIMIT 1`,
           [empCode]
@@ -1449,7 +1482,10 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         );
         if (!exRes.rows.length) throw new AppHttpError(404, 'Karyawan tidak ditemukan.');
         const before = mapEmployeeRow(exRes.rows[0]);
-        const nextEmpId = d.employeeId ? normalizeEmployeeCode(d.employeeId) : before.employeeId;
+        const nextEmpId = d.employeeId !== undefined ? normalizeEmployeeCode(d.employeeId) : before.employeeId;
+        if (isPlaceholderEmployeeId(nextEmpId)) {
+          throw new AppHttpError(400, "Employee ID tidak boleh kosong atau hanya tanda '-'.", 'INVALID_EMPLOYEE_ID');
+        }
         const nextTeam = d.team || before.team;
         const upd = await client.query<Record<string, unknown>>(
           `UPDATE employees
@@ -1533,12 +1569,15 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         let updated = 0;
         let skipped = 0;
         for (const raw of parsed.data.rows) {
-          const empCode = normalizeEmployeeCode(raw.employeeId);
+          const rawEmpCode = normalizeEmployeeCode(raw.employeeId);
           const team = normalizeOvertimeTeam(raw.team);
-          if (!empCode || !raw.fullName.trim() || !team) {
+          if (!raw.fullName.trim() || !team) {
             skipped += 1;
             continue;
           }
+          const empCode = isPlaceholderEmployeeId(rawEmpCode)
+            ? await generateNextTempEmployeeId(client)
+            : rawEmpCode;
           const pk = `emp_${crypto.createHash('sha1').update(empCode).digest('hex').slice(0, 14)}`;
           const r = await client.query<{ is_insert: boolean }>(
             `INSERT INTO employees (id, employee_id, full_name, position, site, team, status, created_by, updated_by)

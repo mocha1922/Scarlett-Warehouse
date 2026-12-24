@@ -89,6 +89,10 @@ const LAZY_VIEW_LOADERS: Record<string, () => Promise<ViewRenderer>> = {
     const m = await import('./views/auditView.ts');
     return (root, d, an) => m.renderAuditTrail(root, d, an);
   },
+  lemburan: async () => {
+    const m = await import('./views/overtimeView.ts');
+    return (root) => m.renderOvertimeView(root);
+  },
   gudang: async () => {
     const m = await import('./views/adminViews.ts');
     return (root) => m.renderKelolaGudang(root);

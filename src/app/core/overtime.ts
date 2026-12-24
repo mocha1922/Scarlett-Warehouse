@@ -1,0 +1,410 @@
+export type OvertimeTeam = 'A' | 'B' | 'C';
+
+export type OvertimeStatus = 'DRAFT' | 'SUBMITTED' | 'APPROVED' | 'REJECTED' | 'LOCKED';
+
+export const OVERTIME_TEAMS: readonly OvertimeTeam[] = ['A', 'B', 'C'] as const;
+
+export const OVERTIME_STATUSES: readonly OvertimeStatus[] = [
+  'DRAFT',
+  'SUBMITTED',
+  'APPROVED',
+  'REJECTED',
+  'LOCKED',
+] as const;
+
+export const DEFAULT_OVERTIME_RATE = 15000;
+
+export const OVERTIME_ACTIVITY_PRESETS: readonly string[] = [
+  'Bongkar muatan',
+  'Perapihan free product',
+  'Stock opname',
+  'Picking dan packing',
+  'Bongkar kiriman gudang',
+  'Bantu operasional warehouse',
+  'Aktivitas lainnya',
+] as const;
+
+export const OVERTIME_STATUS_META: Record<
+  OvertimeStatus,
+  { label: string; badgeClass: string; desc: string }
+> = {
+  DRAFT: {
+    label: 'Draft',
+    badgeClass: 'badge-neutral',
+    desc: 'Belum disubmit ke Super Admin',
+  },
+  SUBMITTED: {
+    label: 'Submitted',
+    badgeClass: 'badge-info',
+    desc: 'Menunggu pemeriksaan Super Admin',
+  },
+  APPROVED: {
+    label: 'Approved',
+    badgeClass: 'badge-ok',
+    desc: 'Disetujui Super Admin',
+  },
+  REJECTED: {
+    label: 'Rejected',
+    badgeClass: 'badge-err',
+    desc: 'Ditolak — dapat diperbaiki Admin',
+  },
+  LOCKED: {
+    label: 'Locked',
+    badgeClass: 'badge-warn',
+    desc: 'Terkunci permanen dari edit Admin',
+  },
+};
+
+export interface EmployeeDTO {
+  id: string;
+  employeeId: string;
+  fullName: string;
+  position: string;
+  site: string;
+  team: OvertimeTeam;
+  userId: string | null;
+  status: 'active' | 'inactive';
+  createdBy: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OvertimeEntryDTO {
+  id: string;
+  idempotencyKey: string | null;
+  employeePk: string;
+  employeeId: string;
+  employeeName: string;
+  position: string;
+  site: string;
+  team: OvertimeTeam;
+  overtimeDate: string; // YYYY-MM-DD
+  hours: number;
+  ratePerHour: number;
+  totalAmount: number;
+  activity: string;
+  notes: string;
+  status: OvertimeStatus;
+  rejectionReason: string;
+  submittedAt: string | null;
+  submittedBy: string;
+  approvedAt: string | null;
+  approvedBy: string;
+  lockedAt: string | null;
+  lockedBy: string;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OvertimeAccessDTO {
+  allowed: boolean;
+  mode: 'super_admin' | 'admin_pin' | 'grant' | 'none';
+  label: string;
+  role: 'super_admin' | 'admin' | 'stockkeeper';
+  allowedTeams: OvertimeTeam[];
+  hourlyRate: number;
+  canManageSettings: boolean;
+  canManageEmployees: boolean;
+  canApprove: boolean;
+  canLock: boolean;
+  canDeleteLocked: boolean;
+  revision: number;
+  liveChannel?: string | null;
+  liveEnabled?: boolean;
+}
+
+export interface OvertimeTeamSummary {
+  team: OvertimeTeam;
+  employeesCount: number;
+  transactionsCount: number;
+  totalHours: number;
+  totalAmount: number;
+}
+
+export interface OvertimeDashboardDTO {
+  revision: number;
+  hourlyRate: number;
+  from: string;
+  to: string;
+  totalEmployees: number;
+  totalHours: number;
+  totalAmount: number;
+  totalTransactions: number;
+  pendingApprovalCount: number;
+  byTeam: Record<OvertimeTeam, OvertimeTeamSummary>;
+  sites: string[];
+  employeeOptions: Array<{
+    employeePk: string;
+    employeeId: string;
+    fullName: string;
+    team: OvertimeTeam;
+    site: string;
+  }>;
+}
+
+export interface MonthlyPivotEmployeeRow {
+  employeePk: string;
+  employeeId: string;
+  employeeName: string;
+  team: OvertimeTeam;
+  position: string;
+  site: string;
+  dailyHours: Record<number, number>; // day 1..31 -> hours
+  totalHours: number;
+  totalAmount: number;
+  entriesCount: number;
+}
+
+export interface MonthlyPivotTeamSummary {
+  team: OvertimeTeam;
+  employeesCount: number;
+  totalHours: number;
+  totalAmount: number;
+  entriesCount: number;
+}
+
+export interface MonthlyPivotReport {
+  month: string; // YYYY-MM
+  daysInMonth: number;
+  rows: MonthlyPivotEmployeeRow[];
+  byTeam: Record<OvertimeTeam, MonthlyPivotTeamSummary>;
+  grandTotalHours: number;
+  grandTotalAmount: number;
+  grandTotalEmployees: number;
+  grandTotalEntries: number;
+}
+
+export function normalizeOvertimeTeam(value: unknown): OvertimeTeam | null {
+  const s = String(value ?? '').trim().toUpperCase().replace(/^TIM\s+/i, '');
+  if (s === 'A' || s === 'B' || s === 'C') return s;
+  return null;
+}
+
+export function sanitizeTeamsList(raw: unknown): OvertimeTeam[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<OvertimeTeam>();
+  for (const item of raw) {
+    const t = normalizeOvertimeTeam(item);
+    if (t) seen.add(t);
+  }
+  return OVERTIME_TEAMS.filter((t) => seen.has(t));
+}
+
+export function roundHours(value: unknown): number {
+  const n = typeof value === 'string' ? Number(value.trim().replace(',', '.')) : Number(value);
+  if (!Number.isFinite(n)) return NaN;
+  return Math.round(n * 100) / 100;
+}
+
+export function roundMoney(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100) / 100;
+}
+
+export function calculateOvertimeTotal(hours: number, ratePerHour: number): number {
+  const h = roundHours(hours);
+  const r = Number(ratePerHour);
+  if (!Number.isFinite(h) || h < 0 || !Number.isFinite(r) || r < 0) return 0;
+  return roundMoney(h * r);
+}
+
+export function formatRupiah(amount: unknown): string {
+  const n = Number(amount || 0);
+  if (!Number.isFinite(n)) return 'Rp0';
+  const rounded = Math.round(n * 100) / 100;
+  const hasDecimals = Math.abs(rounded - Math.round(rounded)) > 0.001;
+  const formatted = Math.abs(rounded).toLocaleString('id-ID', {
+    minimumFractionDigits: hasDecimals ? 2 : 0,
+    maximumFractionDigits: hasDecimals ? 2 : 0,
+  });
+  return `${rounded < 0 ? '-' : ''}Rp${formatted}`;
+}
+
+export function formatHours(hours: unknown): string {
+  const n = Number(hours || 0);
+  if (!Number.isFinite(n)) return '0';
+  const rounded = Math.round(n * 100) / 100;
+  return rounded.toLocaleString('id-ID', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
+}
+
+export function isValidIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+export function isValidYearMonth(value: string): boolean {
+  if (!/^\d{4}-\d{2}$/.test(value)) return false;
+  const [y, m] = value.split('-').map(Number);
+  return y >= 2000 && y <= 2100 && m >= 1 && m <= 12;
+}
+
+export function getDaysInMonth(yearMonth: string): number {
+  if (!isValidYearMonth(yearMonth)) return 31;
+  const [y, m] = yearMonth.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+export function getCurrentWibIsoDate(nowMs = Date.now()): string {
+  const d = new Date(nowMs + 7 * 3600 * 1000);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    d.getUTCDate()
+  ).padStart(2, '0')}`;
+}
+
+export function getCurrentWibYearMonth(nowMs = Date.now()): string {
+  return getCurrentWibIsoDate(nowMs).slice(0, 7);
+}
+
+export function computeDateRangePreset(
+  preset: 'today' | 'week' | 'month',
+  baseIso = getCurrentWibIsoDate()
+): { from: string; to: string } {
+  const [y, m, d] = baseIso.split('-').map(Number);
+  if (preset === 'today') {
+    return { from: baseIso, to: baseIso };
+  }
+  if (preset === 'week') {
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    const dayOfWeek = dt.getUTCDay(); // 0=Sun..6=Sat
+    const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+    const mon = new Date(Date.UTC(y, m - 1, d + diffToMon));
+    const sun = new Date(Date.UTC(y, m - 1, d + diffToMon + 6));
+    const fmt = (x: Date) =>
+      `${x.getUTCFullYear()}-${String(x.getUTCMonth() + 1).padStart(2, '0')}-${String(
+        x.getUTCDate()
+      ).padStart(2, '0')}`;
+    return { from: fmt(mon), to: fmt(sun) };
+  }
+  const ym = `${y}-${String(m).padStart(2, '0')}`;
+  const lastDay = getDaysInMonth(ym);
+  return {
+    from: `${ym}-01`,
+    to: `${ym}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
+export function buildMonthlyPivot(
+  entries: ReadonlyArray<
+    Pick<
+      OvertimeEntryDTO,
+      | 'employeePk'
+      | 'employeeId'
+      | 'employeeName'
+      | 'team'
+      | 'position'
+      | 'site'
+      | 'overtimeDate'
+      | 'hours'
+      | 'totalAmount'
+    >
+  >,
+  month: string
+): MonthlyPivotReport {
+  const safeMonth = isValidYearMonth(month) ? month : getCurrentWibYearMonth();
+  const daysInMonth = getDaysInMonth(safeMonth);
+  const byEmployee = new Map<string, MonthlyPivotEmployeeRow>();
+
+  const teamEmployees: Record<OvertimeTeam, Set<string>> = {
+    A: new Set(),
+    B: new Set(),
+    C: new Set(),
+  };
+
+  const byTeam: Record<OvertimeTeam, MonthlyPivotTeamSummary> = {
+    A: { team: 'A', employeesCount: 0, totalHours: 0, totalAmount: 0, entriesCount: 0 },
+    B: { team: 'B', employeesCount: 0, totalHours: 0, totalAmount: 0, entriesCount: 0 },
+    C: { team: 'C', employeesCount: 0, totalHours: 0, totalAmount: 0, entriesCount: 0 },
+  };
+
+  let grandTotalHours = 0;
+  let grandTotalAmount = 0;
+  let grandTotalEntries = 0;
+
+  for (const entry of entries) {
+    if (!String(entry.overtimeDate || '').startsWith(safeMonth + '-')) continue;
+    const dayNum = Number(entry.overtimeDate.slice(8, 10));
+    if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > daysInMonth) continue;
+
+    const team: OvertimeTeam = normalizeOvertimeTeam(entry.team) || 'A';
+    const empKey = `${entry.employeePk || entry.employeeId}::${team}`;
+    const h = roundHours(entry.hours);
+    const hrs = Number.isFinite(h) && h > 0 ? h : 0;
+    const amt = roundMoney(Number(entry.totalAmount || 0));
+
+    let row = byEmployee.get(empKey);
+    if (!row) {
+      row = {
+        employeePk: entry.employeePk,
+        employeeId: entry.employeeId,
+        employeeName: entry.employeeName,
+        team,
+        position: entry.position,
+        site: entry.site,
+        dailyHours: {},
+        totalHours: 0,
+        totalAmount: 0,
+        entriesCount: 0,
+      };
+      byEmployee.set(empKey, row);
+    }
+
+    row.dailyHours[dayNum] = roundHours((row.dailyHours[dayNum] || 0) + hrs);
+    row.totalHours = roundHours(row.totalHours + hrs);
+    row.totalAmount = roundMoney(row.totalAmount + amt);
+    row.entriesCount += 1;
+
+    teamEmployees[team].add(entry.employeePk || entry.employeeId);
+    byTeam[team].totalHours = roundHours(byTeam[team].totalHours + hrs);
+    byTeam[team].totalAmount = roundMoney(byTeam[team].totalAmount + amt);
+    byTeam[team].entriesCount += 1;
+
+    grandTotalHours = roundHours(grandTotalHours + hrs);
+    grandTotalAmount = roundMoney(grandTotalAmount + amt);
+    grandTotalEntries += 1;
+  }
+
+  for (const t of OVERTIME_TEAMS) {
+    byTeam[t].employeesCount = teamEmployees[t].size;
+  }
+
+  const rows = Array.from(byEmployee.values()).sort((a, b) => {
+    if (a.team !== b.team) return a.team.localeCompare(b.team);
+    return a.employeeName.localeCompare(b.employeeName, 'id');
+  });
+
+  const uniqueEmpSet = new Set<string>();
+  for (const r of rows) uniqueEmpSet.add(r.employeePk || r.employeeId);
+
+  return {
+    month: safeMonth,
+    daysInMonth,
+    rows,
+    byTeam,
+    grandTotalHours,
+    grandTotalAmount,
+    grandTotalEmployees: uniqueEmpSet.size,
+    grandTotalEntries,
+  };
+}
+
+export function csvSafeCell(v: unknown): string {
+  let s = String(v ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function normalizeEmployeeCode(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+}

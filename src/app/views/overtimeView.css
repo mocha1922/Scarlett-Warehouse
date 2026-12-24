@@ -1,0 +1,449 @@
+/* === LEMBURAN INVENTORY MODULE === */
+.ot-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ot-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ot-title-block h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.ot-title-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--text-subtle);
+}
+
+.ot-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-subtle);
+  display: inline-block;
+  margin-right: 5px;
+}
+
+.ot-live-dot.connected {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-bg);
+}
+
+.ot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ot-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.ot-filter-bar .field {
+  min-width: 135px;
+  flex: 1 1 140px;
+}
+
+.ot-filter-bar .field.ot-grow {
+  flex: 2 1 210px;
+}
+
+.ot-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.ot-team-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ot-team-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ot-team-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ot-team-card-val {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.ot-team-card-sub {
+  font-size: 12.5px;
+  color: var(--text-subtle);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ot-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.ot-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.ot-bar-fill.team-A { background: var(--accent); }
+.ot-bar-fill.team-B { background: var(--info); }
+.ot-bar-fill.team-C { background: var(--ok); }
+
+.ot-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.ot-compare-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 10px;
+}
+
+.ot-compare-row:last-child {
+  margin-bottom: 0;
+}
+
+.ot-compare-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+}
+
+.ot-subtotal-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.ot-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 13px;
+}
+
+.ot-action-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ot-sort-btn {
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ot-sort-btn:hover {
+  color: var(--accent-text);
+}
+
+/* Modal & Multi-employee input rows */
+.ot-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.52);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.ot-modal-backdrop.open {
+  display: flex;
+}
+
+.ot-modal {
+  width: 100%;
+  max-width: 860px;
+  max-height: 92vh;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ot-modal.ot-modal-sm {
+  max-width: 520px;
+}
+
+.ot-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.ot-modal-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.ot-modal-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ot-modal-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.ot-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ot-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ot-chip {
+  background: var(--surface-2);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ot-chip:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.ot-batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ot-batch-row {
+  display: grid;
+  grid-template-columns: 2fr 1.2fr 0.9fr 1fr auto;
+  gap: 8px;
+  align-items: end;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.ot-emp-auto {
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  padding: 7px 0;
+  line-height: 1.35;
+}
+
+/* Monthly Pivot Table */
+.ot-pivot-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.ot-pivot-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ot-pivot-table th,
+.ot-pivot-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.ot-pivot-table thead th {
+  background: var(--surface-2);
+  font-weight: 700;
+  text-align: center;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.ot-pivot-table td.day-cell {
+  text-align: center;
+  min-width: 30px;
+  padding: 5px 4px;
+}
+
+.ot-pivot-table td.day-cell.has-hours {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.ot-pivot-table tr.ot-pivot-total td {
+  background: var(--surface-2);
+  font-weight: 700;
+}
+
+.ot-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.ot-check-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.ot-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ot-diff-pre {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  font-size: 11.5px;
+  overflow-x: auto;
+  max-height: 220px;
+  margin: 4px 0 0;
+}
+
+@media (max-width: 960px) {
+  .ot-team-grid,
+  .ot-compare-grid,
+  .ot-settings-grid {
+    grid-template-columns: 1fr;
+  }
+  .ot-batch-row {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .ot-form-grid,
+  .ot-batch-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media print {
+  body.printing-overtime .sidebar,
+  body.printing-overtime .app-header,
+  body.printing-overtime .mobile-dock,
+  body.printing-overtime .ot-no-print,
+  body.printing-overtime .seg-group,
+  body.printing-overtime .ot-topbar {
+    display: none !important;
+  }
+  body.printing-overtime .main-wrap,
+  body.printing-overtime .content-wrap,
+  body.printing-overtime #view-root {
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+  body.printing-overtime .ot-pivot-wrap {
+    overflow: visible !important;
+  }
+  body.printing-overtime .ot-pivot-table {
+    font-size: 9px !important;
+  }
+  body.printing-overtime .ot-pivot-table th,
+  body.printing-overtime .ot-pivot-table td {
+    padding: 3px 3px !important;
+  }
+}

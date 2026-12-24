@@ -165,6 +165,10 @@ const WORKFORCE_DDL_STATEMENTS: readonly string[] = [
   `CREATE TRIGGER trg_guard_wf_policy_super_admin BEFORE INSERT OR UPDATE OR DELETE ON workforce_policies FOR EACH ROW EXECUTE FUNCTION sgp_guard_workforce_super_admin()`,
   `DROP TRIGGER IF EXISTS trg_guard_wf_lock_super_admin ON workforce_period_locks`,
   `CREATE TRIGGER trg_guard_wf_lock_super_admin BEFORE INSERT OR UPDATE OR DELETE ON workforce_period_locks FOR EACH ROW EXECUTE FUNCTION sgp_guard_workforce_super_admin()`,
+  `DROP TRIGGER IF EXISTS trg_guard_wf_shifts_super_admin ON workforce_shifts`,
+  `CREATE TRIGGER trg_guard_wf_shifts_super_admin BEFORE INSERT OR UPDATE OR DELETE ON workforce_shifts FOR EACH ROW EXECUTE FUNCTION sgp_guard_workforce_super_admin()`,
+  `DROP TRIGGER IF EXISTS trg_guard_wf_holidays_super_admin ON workforce_holidays`,
+  `CREATE TRIGGER trg_guard_wf_holidays_super_admin BEFORE INSERT OR UPDATE OR DELETE ON workforce_holidays FOR EACH ROW EXECUTE FUNCTION sgp_guard_workforce_super_admin()`,
 ];
 
 async function runWorkforceSchemaInit(pool: Pool): Promise<void> {
@@ -804,10 +808,12 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
         }
 
         const shift = await resolveShiftForEmployee(client, emp.shift_id ? String(emp.shift_id) : null, empTeam);
+        const holidayCheck = await client.query(`SELECT 1 FROM workforce_holidays WHERE holiday_date = $1::date LIMIT 1`, [d.attendanceDate]);
+        const isHoliday = holidayCheck.rows.length > 0;
         const checkIn = formatTimeHHMM(d.checkInTime);
         const checkOut = formatTimeHHMM(d.checkOutTime);
         const evalRes = evaluateAttendanceStatus({
-          explicitStatus: d.status || null,
+          explicitStatus: d.status || (isHoliday ? 'LIBUR' : null),
           scheduledIn: shift.checkInTime,
           scheduledOut: shift.checkOutTime,
           toleranceMinutes: shift.toleranceMinutes,

@@ -176,24 +176,33 @@ export async function ensureOvertimePoolReady(): Promise<Pool> {
   return ensureOvertimePool();
 }
 
-async function assertOvertimePeriodUnlocked(client: PoolClient, isoDate: string): Promise<void> {
+async function assertOvertimePeriodUnlocked(
+  client: PoolClient,
+  isoDate: string,
+  checkedMonths?: Set<string>
+): Promise<void> {
   const ym = String(isoDate || '').slice(0, 7);
   if (!/^\d{4}-\d{2}$/.test(ym)) return;
-  try {
-    const res = await client.query<{ is_locked: boolean }>(
-      `SELECT is_locked FROM workforce_period_locks WHERE period_month = $1 LIMIT 1`,
-      [ym]
-    );
-    if (res.rows[0]?.is_locked) {
-      throw new AppHttpError(
-        409,
-        `Periode ${ym} sudah dikunci (Monthly Closing). Buka kunci dengan alasan di Rekap & Laporan -> Pengaturan terlebih dahulu.`
-      );
-    }
-  } catch (err) {
-    if ((err as { code?: string })?.code === '42P01') return; // table not initialized yet
-    throw err;
+  if (checkedMonths && checkedMonths.has(ym)) return;
+  // Safe table existence check using to_regclass() so missing table NEVER aborts the PG transaction (25P02).
+  const existsRes = await client.query<{ tbl: string | null }>(
+    `SELECT to_regclass('public.workforce_period_locks') AS tbl`
+  );
+  if (!existsRes.rows[0]?.tbl) {
+    checkedMonths?.add(ym);
+    return;
   }
+  const res = await client.query<{ is_locked: boolean }>(
+    `SELECT is_locked FROM workforce_period_locks WHERE period_month = $1 LIMIT 1`,
+    [ym]
+  );
+  if (res.rows[0]?.is_locked) {
+    throw new AppHttpError(
+      409,
+      `Periode ${ym} sudah dikunci (Monthly Closing). Buka kunci dengan alasan di Rekap & Laporan -> Pengaturan terlebih dahulu.`
+    );
+  }
+  checkedMonths?.add(ym);
 }
 
 async function ensureOvertimePool(): Promise<Pool> {
@@ -989,6 +998,8 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
 
         const created: OvertimeEntryDTO[] = [];
         let duplicatesSkipped = 0;
+        const checkedMonths = new Set<string>();
+        const seenInBatch = new Set<string>();
 
         for (let idx = 0; idx < data.items.length; idx++) {
           const it = data.items[idx];
@@ -1015,7 +1026,15 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
             throw new AppHttpError(400, `Deskripsi pekerjaan untuk ${emp.fullName} wajib diisi.`);
           }
           const itemDate = it.overtimeDate || data.overtimeDate;
-          await assertOvertimePeriodUnlocked(client, itemDate);
+          const dupKey = `${emp.id}::${itemDate}`;
+          if (seenInBatch.has(dupKey)) {
+            throw new AppHttpError(
+              400,
+              `Karyawan ${emp.fullName} dipilih lebih dari sekali untuk tanggal ${itemDate}.`
+            );
+          }
+          seenInBatch.add(dupKey);
+          await assertOvertimePeriodUnlocked(client, itemDate, checkedMonths);
           const itemNotes = String(it.notes ?? data.notes ?? '').trim();
           const totalAmount = calculateOvertimeTotal(hours, rate);
           const idempKey =

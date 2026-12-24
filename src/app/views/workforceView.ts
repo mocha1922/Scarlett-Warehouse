@@ -22,7 +22,7 @@ import {
   type DisciplineRecordDTO,
   type DisciplineStage,
 } from '../core/workforce.ts';
-import { fetchOvertimeEmployees } from '../services/overtimeApi.ts';
+import { fetchOvertimeAccess, fetchOvertimeEmployees, startOvertimeLiveWatcher } from '../services/overtimeApi.ts';
 import {
   correctAttendance,
   createAttendance,
@@ -77,11 +77,13 @@ const wfState = {
 
 let abortCtrl: AbortController | null = null;
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
+let stopWfWatcher: (() => void) | null = null;
 let seq = 0;
 
 function clearRuntime(): void {
   if (abortCtrl) { abortCtrl.abort(); abortCtrl = null; }
   if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+  if (stopWfWatcher) { stopWfWatcher(); stopWfWatcher = null; }
 }
 
 function teamTag(team: OvertimeTeam): string {
@@ -144,6 +146,25 @@ export function renderWorkforceSection(root: HTMLElement, section: WorkforceSect
     return;
   }
   void loadSection(root);
+  // Reuse existing Lemburan SSE revision stream for live cross-device Workforce sync (zero new polling).
+  void fetchOvertimeAccess()
+    .then((acc) => {
+      if (appState.currentTab !== `wf_${section}` && !(section === 'dashboard' && appState.currentTab === 'wf_dashboard')) return;
+      if (stopWfWatcher) stopWfWatcher();
+      stopWfWatcher = startOvertimeLiveWatcher({
+        liveChannel: acc.liveChannel,
+        liveEnabled: acc.liveEnabled,
+        currentRevision: acc.revision,
+        onRevision: () => {
+          if (!String(appState.currentTab || '').startsWith('wf_')) {
+            clearRuntime();
+            return;
+          }
+          void loadSection(root);
+        },
+      });
+    })
+    .catch(() => {});
 }
 
 async function loadSection(root: HTMLElement): Promise<void> {

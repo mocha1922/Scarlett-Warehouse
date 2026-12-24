@@ -1,16 +1,17 @@
 import {
   OVERTIME_TEAMS,
   csvSafeCell,
-  formatMonthYearId,
   getCurrentWibIsoDate,
-  getCurrentWibYearMonth,
-  getDaysInMonth,
-  type OvertimeTeam,
 } from '../core/overtime.ts';
 import {
   ATTENDANCE_STATUSES,
   ATTENDANCE_STATUS_META,
   computeMatrixRowTotals,
+  formatCutoffRangeId,
+  formatCutoffShortDate,
+  getCurrentCutoffPeriodMonth,
+  getCutoffPeriodBounds,
+  shiftYearMonth,
   type AttendanceMatrixDTO,
   type AttendanceStatus,
   type MatrixEmployeeRowDTO,
@@ -19,17 +20,17 @@ import {
   bulkSetAttendance,
   fetchAttendanceMatrix,
   setAttendanceCell,
+  toggleWorkforcePeriodLock,
 } from '../services/workforceApi.ts';
 import { showToast } from '../ui/feedback.ts';
 import { esc } from '../utils/format.ts';
 import './workforceMatrix.css';
 
 const DOW_ID = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
-const MON_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 
 interface MatrixState {
-  month: string;
-  activeDay: number;
+  month: string; // periodMonth YYYY-MM (bulan tanggal akhir cut-off 21–20)
+  activeDate: string; // ISO date YYYY-MM-DD untuk strip KPI
   team: string;
   job: string;
   site: string;
@@ -44,8 +45,8 @@ interface MatrixState {
 
 const initToday = getCurrentWibIsoDate();
 const mxState: MatrixState = {
-  month: getCurrentWibYearMonth(),
-  activeDay: Number(initToday.slice(8, 10)) || 1,
+  month: getCurrentCutoffPeriodMonth(),
+  activeDate: initToday,
   team: 'ALL',
   job: 'ALL',
   site: 'ALL',
@@ -63,21 +64,14 @@ let searchTimer: ReturnType<typeof setTimeout> | null = null;
 let activePopover: HTMLElement | null = null;
 let docClickCleanup: (() => void) | null = null;
 
-function shiftMonth(ym: string, delta: number): string {
-  const [y, m] = ym.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1 + delta, 1));
-  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
-}
-
-function getDowLabel(month: string, day: number): { label: string; isWeekend: boolean } {
-  const [y, m] = month.split('-').map(Number);
-  const dow = new Date(Date.UTC(y, m - 1, day)).getUTCDay();
+function getDowLabel(isoDate: string): { label: string; isWeekend: boolean } {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
   return { label: DOW_ID[dow], isWeekend: dow === 0 || dow === 6 };
 }
 
-function getShortDateHeader(month: string, day: number): string {
-  const m = Number(month.slice(5, 7));
-  return `${day}-${MON_SHORT_ID[m - 1] || month.slice(5, 7)}`;
+function getShortDateHeader(isoDate: string): string {
+  return formatCutoffShortDate(isoDate).replace(' ', '-');
 }
 
 function closePopover(): void {
@@ -97,7 +91,14 @@ export function cleanupAttendanceMatrix(): void {
   if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
 }
 
-function computeActiveDayKpis(data: AttendanceMatrixDTO, activeDay: number): {
+function resolveActiveDate(data: AttendanceMatrixDTO): string {
+  if (data.dates.includes(mxState.activeDate)) return mxState.activeDate;
+  const today = getCurrentWibIsoDate();
+  if (data.dates.includes(today)) return today;
+  return data.to || data.dates[data.dates.length - 1] || '';
+}
+
+function computeActiveDayKpis(data: AttendanceMatrixDTO, activeDate: string): {
   totalEmployees: number;
   hadir: number;
   terlambat: number;
@@ -109,7 +110,7 @@ function computeActiveDayKpis(data: AttendanceMatrixDTO, activeDay: number): {
   let tidakHadir = 0;
   let belumDiinput = 0;
   for (const r of data.rows) {
-    const cell = r.cells[activeDay];
+    const cell = r.cells[activeDate];
     if (!cell) {
       belumDiinput += 1;
       continue;
@@ -135,8 +136,9 @@ function computeActiveDayKpis(data: AttendanceMatrixDTO, activeDay: number): {
 function renderKpiStripHtml(): string {
   const data = mxState.data;
   if (!data) return '';
-  const kpi = computeActiveDayKpis(data, Math.min(mxState.activeDay, data.daysInMonth));
-  const dayLabel = getShortDateHeader(data.month, Math.min(mxState.activeDay, data.daysInMonth));
+  const actDate = resolveActiveDate(data);
+  const kpi = computeActiveDayKpis(data, actDate);
+  const dayLabel = formatCutoffShortDate(actDate);
   return `<div class="mx-kpi-grid" id="mx-kpi-grid">
     <div class="mx-kpi"><span class="mx-kpi-label">Total Karyawan</span><div class="mx-kpi-val">${kpi.totalEmployees}</div></div>
     <div class="mx-kpi"><span class="mx-kpi-label">Hadir (${esc(dayLabel)})</span><div class="mx-kpi-val" style="color:var(--ok-text)">${kpi.hadir}</div></div>
@@ -146,20 +148,19 @@ function renderKpiStripHtml(): string {
   </div>`;
 }
 
-function renderRowHtml(r: MatrixEmployeeRowDTO, data: AttendanceMatrixDTO, days: number[], holidaySet: Set<string>): string {
+function renderRowHtml(r: MatrixEmployeeRowDTO, dates: string[], holidaySet: Set<string>): string {
   const totals = computeMatrixRowTotals(r.cells);
   const checked = mxState.selectedIds.has(r.id);
-  const dayCells = days
-    .map((d) => {
-      const iso = `${data.month}-${String(d).padStart(2, '0')}`;
+  const dayCells = dates
+    .map((iso) => {
       const isHol = holidaySet.has(iso);
-      const cell = r.cells[d];
+      const cell = r.cells[iso];
       const meta = cell ? ATTENDANCE_STATUS_META[cell.status] : null;
       const cls = `mx-cell-btn${meta ? ' ' + meta.cellClass : ''}${!meta && isHol ? ' mx-is-holiday' : ''}`;
       const title = cell
         ? `${r.fullName} · ${iso}: ${meta?.label || cell.status}${cell.lateMinutes ? ` (+${cell.lateMinutes}m)` : ''}${cell.notes ? ` · ${cell.notes}` : ''}`
         : `${r.fullName} · ${iso}: Belum diinput (klik untuk isi)`;
-      return `<td><button type="button" class="${cls}" data-mx-cell="${esc(r.id)}|${d}" title="${esc(title)}">${meta ? esc(meta.code) : ''}</button></td>`;
+      return `<td><button type="button" class="${cls}" data-mx-cell="${esc(r.id)}|${esc(iso)}" title="${esc(title)}">${meta ? esc(meta.code) : ''}</button></td>`;
     })
     .join('');
 
@@ -221,8 +222,7 @@ export function mountAttendanceMatrix(
       mxState.data = data;
       mxState.loading = false;
       mxState.errorMsg = '';
-      if (mxState.activeDay > data.daysInMonth) mxState.activeDay = data.daysInMonth;
-      // Clean selections that are no longer visible
+      mxState.activeDate = resolveActiveDate(data);
       const visibleIds = new Set(data.rows.map((r) => r.id));
       for (const id of Array.from(mxState.selectedIds)) {
         if (!visibleIds.has(id)) mxState.selectedIds.delete(id);
@@ -241,8 +241,14 @@ function renderMatrixView(container: HTMLElement, callbacks: MatrixHostCallbacks
   const prevScrollEl = container.querySelector('.mx-scroll') as HTMLElement | null;
   const prevScrollLeft = prevScrollEl ? prevScrollEl.scrollLeft : 0;
   const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+
   const data = mxState.data;
-  const days = data ? Array.from({ length: data.daysInMonth }, (_, i) => i + 1) : [];
+  const bounds = getCutoffPeriodBounds(mxState.month);
+  const dates = data?.dates?.length ? data.dates : bounds.dates;
+  const periodLabel = data?.periodLabel || bounds.label;
+  const rangeLabel = data ? formatCutoffRangeId(data.from, data.to) : bounds.rangeLabel;
+  const actDate = data ? resolveActiveDate(data) : dates[dates.length - 1] || '';
+
   const holidayMap = new Map<string, string>();
   if (data) for (const h of data.holidays) holidayMap.set(h.holidayDate, h.description);
   const holidaySet = new Set(holidayMap.keys());
@@ -255,17 +261,28 @@ function renderMatrixView(container: HTMLElement, callbacks: MatrixHostCallbacks
     .map((s) => `<option value="${esc(s)}"${mxState.site === s ? ' selected' : ''}>${esc(s)}</option>`)
     .join('');
 
+  const lockBadge = data?.isLocked
+    ? `<span class="ot-status-badge ot-status-warn" title="Ditutup oleh ${esc(data.lockInfo?.lockedBy || 'Super Admin')}">Periode Ditutup</span>`
+    : `<span class="ot-status-badge ot-status-ok">Periode Terbuka</span>`;
+
+  const lockMeta = data?.isLocked && data.lockInfo?.lockedBy
+    ? `<span style="font-size:11.5px;color:var(--text-subtle)">Ditutup oleh <strong>${esc(data.lockInfo.lockedBy)}</strong>${data.lockInfo.lockedAt ? ` (${esc(new Date(data.lockInfo.lockedAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }))} WIB)` : ''}</span>`
+    : '';
+
   container.innerHTML = `
     <div class="ot-panel ot-no-print" style="display:flex;flex-direction:column;gap:12px">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px">
-        <div class="mx-month-nav">
-          <button type="button" class="ot-btn ot-btn-sm" id="mx-prev-mo" title="Bulan sebelumnya">‹ Sebelumnya</button>
-          <input type="month" class="ot-input" id="mx-month" value="${esc(mxState.month)}" style="width:155px;height:32px" />
-          <button type="button" class="ot-btn ot-btn-sm" id="mx-next-mo" title="Bulan berikutnya">Berikutnya ›</button>
-          ${data?.isLocked ? `<span class="ot-status-badge ot-status-warn">Periode Terkunci</span>` : ''}
+        <div class="mx-month-nav" style="flex-wrap:wrap">
+          <button type="button" class="ot-btn ot-btn-sm" id="mx-prev-mo" title="Periode cut-off sebelumnya">‹ Sebelumnya</button>
+          <input type="month" class="ot-input" id="mx-month" value="${esc(mxState.month)}" style="width:155px;height:32px" title="Pilih bulan periode cut-off (21–20)" />
+          <button type="button" class="ot-btn ot-btn-sm" id="mx-next-mo" title="Periode cut-off berikutnya">Berikutnya ›</button>
+          <span class="ot-status-badge ot-status-info">Cut-Off ${esc(periodLabel)}: ${esc(rangeLabel)}</span>
+          ${lockBadge}
+          ${lockMeta}
         </div>
         <div class="ot-btn-group">
-          <button type="button" class="ot-btn ot-btn-sm ot-btn-primary" id="mx-bulk-btn">Isi Massal${mxState.selectedIds.size ? ` (${mxState.selectedIds.size})` : ''}</button>
+          <button type="button" class="ot-btn ot-btn-sm${data?.isLocked ? '' : ' ot-btn-danger'}" id="mx-lock-toggle-btn">${data?.isLocked ? 'Buka Kunci Periode' : 'Tutup Periode'}</button>
+          <button type="button" class="ot-btn ot-btn-sm ot-btn-primary" id="mx-bulk-btn"${data?.isLocked ? ' disabled' : ''}>Isi Massal${mxState.selectedIds.size ? ` (${mxState.selectedIds.size})` : ''}</button>
           <button type="button" class="ot-btn ot-btn-sm" id="mx-xlsx-btn">Export Excel</button>
           <button type="button" class="ot-btn ot-btn-sm" id="mx-csv-btn">Export CSV</button>
           <button type="button" class="ot-btn ot-btn-sm" id="mx-print-btn">Print</button>
@@ -287,8 +304,8 @@ function renderMatrixView(container: HTMLElement, callbacks: MatrixHostCallbacks
           <option value="team:asc"${mxState.sortBy === 'team' ? ' selected' : ''}>Regu</option>
           <option value="site:asc"${mxState.sortBy === 'site' ? ' selected' : ''}>Site</option>
         </select></div>
-        <div class="ot-field compact"><label>Ringkasan Tanggal</label><select class="ot-select" id="mx-active-day">
-          ${(days.length ? days : [1]).map((d) => `<option value="${d}"${d === mxState.activeDay ? ' selected' : ''}>${esc(getShortDateHeader(mxState.month, d))}</option>`).join('')}
+        <div class="ot-field compact"><label>Ringkasan Tanggal</label><select class="ot-select" id="mx-active-date">
+          ${dates.map((iso) => `<option value="${esc(iso)}"${iso === actDate ? ' selected' : ''}>${esc(formatCutoffShortDate(iso))}</option>`).join('')}
         </select></div>
       </div>
     </div>
@@ -305,7 +322,7 @@ function renderMatrixView(container: HTMLElement, callbacks: MatrixHostCallbacks
               ? `<div class="ot-state-box"><h3>Belum Ada Karyawan Sesuai Filter</h3><p>Pastikan Master Employee sudah diisi di menu Lemburan Inventory atau ubah filter.</p></div>`
               : `
         <div style="margin-bottom:8px;font-size:12px;color:var(--text-subtle);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">
-          <span><strong>Absensi Bulanan — ${esc(formatMonthYearId(data.month))}</strong> · Klik sel tanggal untuk mengisi atau mengubah status secara langsung.</span>
+          <span><strong>Absensi Cut-Off ${esc(periodLabel)} (${esc(rangeLabel)})</strong> · ${data.isLocked ? 'Periode telah ditutup (read-only). Buka kunci dengan alasan untuk mengoreksi.' : 'Klik sel tanggal untuk mengisi atau mengubah status secara langsung.'}</span>
           <span>Klik nama karyawan untuk melihat riwayat absensi, lembur & SP.</span>
         </div>
         <div class="mx-scroll">
@@ -318,17 +335,16 @@ function renderMatrixView(container: HTMLElement, callbacks: MatrixHostCallbacks
                 <th class="mx-sticky mx-col-regu">REGU</th>
                 <th class="mx-sticky mx-col-job">JOB</th>
                 <th class="mx-sticky mx-col-site">SITE</th>
-                ${days
-                  .map((d) => {
-                    const iso = `${data.month}-${String(d).padStart(2, '0')}`;
-                    const dow = getDowLabel(data.month, d);
+                ${dates
+                  .map((iso) => {
+                    const dow = getDowLabel(iso);
                     const holDesc = holidayMap.get(iso);
                     const cls = [
                       dow.isWeekend ? 'mx-is-weekend' : '',
                       holDesc ? 'mx-is-holiday' : '',
-                      d === mxState.activeDay ? 'mx-is-active-day' : '',
+                      iso === actDate ? 'mx-is-active-day' : '',
                     ].filter(Boolean).join(' ');
-                    return `<th class="${cls}" title="${esc(holDesc || `${d} ${formatMonthYearId(data.month)}`)}" data-mx-th-day="${d}" style="cursor:pointer">${esc(getShortDateHeader(data.month, d))}<span class="mx-day-dow">${esc(dow.label)}</span></th>`;
+                    return `<th class="${cls}" title="${esc(holDesc ? `${iso} — ${holDesc}` : iso)}" data-mx-th-date="${esc(iso)}" style="cursor:pointer">${esc(getShortDateHeader(iso))}<span class="mx-day-dow">${esc(dow.label)}</span></th>`;
                   })
                   .join('')}
                 <th class="mx-recap-th" title="Total Hadir">H</th>
@@ -342,7 +358,7 @@ function renderMatrixView(container: HTMLElement, callbacks: MatrixHostCallbacks
               </tr>
             </thead>
             <tbody>
-              ${data.rows.map((r) => renderRowHtml(r, data, days, holidaySet)).join('')}
+              ${data.rows.map((r) => renderRowHtml(r, dates, holidaySet)).join('')}
             </tbody>
           </table>
         </div>
@@ -388,7 +404,7 @@ function updateRowRecapAndKpis(container: HTMLElement, row: MatrixEmployeeRowDTO
 function openCellPopover(
   anchorBtn: HTMLButtonElement,
   row: MatrixEmployeeRowDTO,
-  day: number,
+  isoDate: string,
   container: HTMLElement,
   callbacks: MatrixHostCallbacks
 ): void {
@@ -396,18 +412,17 @@ function openCellPopover(
   const data = mxState.data;
   if (!data) return;
   if (data.isLocked) {
-    showToast(`Periode ${data.month} sedang dikunci. Buka kunci di Pengaturan Workforce terlebih dahulu.`, 'warn');
+    showToast(`Periode cut-off ${data.periodLabel} (${formatCutoffRangeId(data.from, data.to)}) sudah ditutup. Klik "Buka Kunci Periode" dengan alasan untuk koreksi.`, 'warn');
     return;
   }
 
-  const iso = `${data.month}-${String(day).padStart(2, '0')}`;
-  const existing = row.cells[day] || null;
+  const existing = row.cells[isoDate] || null;
   const pop = document.createElement('div');
   pop.className = 'mx-popover';
   pop.innerHTML = `
     <div class="mx-popover-head">
       <strong>${esc(row.fullName)}</strong>
-      ${esc(row.employeeId)} · ${esc(getShortDateHeader(data.month, day))} (${esc(getDowLabel(data.month, day).label)})${existing ? ` · Saat ini: <b>${esc(existing.code)}</b>` : ''}
+      ${esc(row.employeeId)} · ${esc(formatCutoffShortDate(isoDate))} (${esc(getDowLabel(isoDate).label)})${existing ? ` · Saat ini: <b>${esc(existing.code)}</b>` : ''}
     </div>
     <div class="mx-popover-grid">
       ${ATTENDANCE_STATUSES.map((st) => {
@@ -421,7 +436,6 @@ function openCellPopover(
   document.body.appendChild(pop);
   activePopover = pop;
 
-  // Smart positioning within viewport
   const rect = anchorBtn.getBoundingClientRect();
   const popW = 248;
   const popH = 260;
@@ -438,16 +452,15 @@ function openCellPopover(
       const nextStatus: AttendanceStatus | null = pickedRaw === '__CLEAR__' ? null : (pickedRaw as AttendanceStatus);
       closePopover();
 
-      // Optimistic cell update (saves ONLY this single cell to server!)
-      const prevCell = row.cells[day] ? { ...row.cells[day] } : null;
+      const prevCell = row.cells[isoDate] ? { ...row.cells[isoDate] } : null;
       anchorBtn.classList.add('saving');
       if (nextStatus === null) {
-        delete row.cells[day];
+        delete row.cells[isoDate];
         anchorBtn.className = 'mx-cell-btn saving';
         anchorBtn.textContent = '';
       } else {
         const meta = ATTENDANCE_STATUS_META[nextStatus];
-        row.cells[day] = {
+        row.cells[isoDate] = {
           id: prevCell?.id || 'pending',
           status: nextStatus,
           code: meta.code,
@@ -464,22 +477,21 @@ function openCellPopover(
       try {
         const res = await setAttendanceCell({
           employeePk: row.id,
-          attendanceDate: iso,
+          attendanceDate: isoDate,
           status: nextStatus,
         });
-        if (res.cleared || !res.cell) delete row.cells[day];
-        else row.cells[day] = res.cell;
+        if (res.cleared || !res.cell) delete row.cells[isoDate];
+        else row.cells[isoDate] = res.cell;
         anchorBtn.classList.remove('saving');
         updateRowRecapAndKpis(container, row);
       } catch (err: any) {
-        // Revert cell on error
         if (prevCell) {
-          row.cells[day] = prevCell;
+          row.cells[isoDate] = prevCell;
           const pm = ATTENDANCE_STATUS_META[prevCell.status];
           anchorBtn.className = `mx-cell-btn ${pm.cellClass}`;
           anchorBtn.textContent = pm.code;
         } else {
-          delete row.cells[day];
+          delete row.cells[isoDate];
           anchorBtn.className = 'mx-cell-btn';
           anchorBtn.textContent = '';
         }
@@ -513,24 +525,23 @@ function openBulkFillModal(container: HTMLElement, callbacks: MatrixHostCallback
     return;
   }
   if (data.isLocked) {
-    showToast(`Periode ${data.month} sedang dikunci.`, 'warn');
+    showToast(`Periode cut-off ${data.periodLabel} sudah ditutup.`, 'warn');
     return;
   }
   const hasSelected = mxState.selectedIds.size > 0;
-  const maxDay = data.daysInMonth;
-  const defDay = String(Math.min(mxState.activeDay, maxDay)).padStart(2, '0');
-  const defIso = `${data.month}-${defDay}`;
+  const defIso = resolveActiveDate(data);
 
   const modal = callbacks.onOpenModal(
-    `<div class="ot-modal-head"><h3>Isi Massal Absensi Bulanan</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
+    `<div class="ot-modal-head"><h3>Isi Massal Absensi — Cut-Off ${esc(data.periodLabel)}</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
      <form id="mx-bulk-form"><div class="ot-modal-body">
+       <div class="muted" style="font-size:12px">Rentang periode aktif: <strong>${esc(formatCutoffRangeId(data.from, data.to))}</strong></div>
        <div class="ot-field"><label>Target Karyawan</label><select class="ot-select" id="mx-bf-scope">
          ${hasSelected ? `<option value="selected">Karyawan Tercentang (${mxState.selectedIds.size} orang)</option>` : ''}
          <option value="filtered">Semua Karyawan Sesuai Filter Aktif (${data.rows.length} orang)</option>
        </select></div>
        <div class="ot-form-grid-2">
-         <div class="ot-field"><label>Dari Tanggal</label><input type="date" class="ot-input" id="mx-bf-from" value="${esc(defIso)}" required /></div>
-         <div class="ot-field"><label>Sampai Tanggal</label><input type="date" class="ot-input" id="mx-bf-to" value="${esc(defIso)}" required /></div>
+         <div class="ot-field"><label>Dari Tanggal</label><input type="date" class="ot-input" id="mx-bf-from" min="${esc(data.from)}" max="${esc(data.to)}" value="${esc(defIso)}" required /></div>
+         <div class="ot-field"><label>Sampai Tanggal</label><input type="date" class="ot-input" id="mx-bf-to" min="${esc(data.from)}" max="${esc(data.to)}" value="${esc(defIso)}" required /></div>
        </div>
        <div class="ot-field"><label>Status yang Diterapkan</label><select class="ot-select" id="mx-bf-status">
          ${ATTENDANCE_STATUSES.map((st) => `<option value="${st}">${esc(ATTENDANCE_STATUS_META[st].code)} — ${esc(ATTENDANCE_STATUS_META[st].label)}</option>`).join('')}
@@ -586,18 +597,20 @@ function openBulkFillModal(container: HTMLElement, callbacks: MatrixHostCallback
 }
 
 function buildMatrixExportAoA(data: AttendanceMatrixDTO): Array<Array<string | number>> {
-  const days = Array.from({ length: data.daysInMonth }, (_, i) => i + 1);
   const header = [
     'NO EMPLOYEE', 'PIC INVENTORY', 'REGU', 'JOB', 'SITE',
-    ...days.map((d) => getShortDateHeader(data.month, d)),
+    ...data.dates.map((iso) => formatCutoffShortDate(iso)),
     'H', 'T/K', 'S', 'I', 'C', 'A', 'PA', 'OFF/L',
   ];
-  const rows: Array<Array<string | number>> = [header];
+  const rows: Array<Array<string | number>> = [
+    [`Periode Cut-Off: ${data.periodLabel} (${formatCutoffRangeId(data.from, data.to)})`],
+    header,
+  ];
   for (const r of data.rows) {
     const totals = computeMatrixRowTotals(r.cells);
     rows.push([
       r.employeeId, r.fullName, r.team, r.position, r.site,
-      ...days.map((d) => r.cells[d]?.code || ''),
+      ...data.dates.map((iso) => r.cells[iso]?.code || ''),
       totals.H, totals.T + totals.K, totals.S, totals.I, totals.C, totals.A, totals.PA, totals.OFF + totals.L,
     ]);
   }
@@ -607,18 +620,17 @@ function buildMatrixExportAoA(data: AttendanceMatrixDTO): Array<Array<string | n
 function bindMatrixEvents(container: HTMLElement, callbacks: MatrixHostCallbacks): void {
   container.querySelector('#mx-retry')?.addEventListener('click', () => mountAttendanceMatrix(container, callbacks));
   container.querySelector('#mx-prev-mo')?.addEventListener('click', () => {
-    mxState.month = shiftMonth(mxState.month, -1);
+    mxState.month = shiftYearMonth(mxState.month, -1);
     mountAttendanceMatrix(container, callbacks);
   });
   container.querySelector('#mx-next-mo')?.addEventListener('click', () => {
-    mxState.month = shiftMonth(mxState.month, 1);
+    mxState.month = shiftYearMonth(mxState.month, 1);
     mountAttendanceMatrix(container, callbacks);
   });
   container.querySelector('#mx-month')?.addEventListener('change', (e) => {
     const val = (e.target as HTMLInputElement).value;
     if (/^\d{4}-\d{2}$/.test(val)) {
       mxState.month = val;
-      mxState.activeDay = Math.min(mxState.activeDay, getDaysInMonth(val));
       mountAttendanceMatrix(container, callbacks);
     }
   });
@@ -640,8 +652,8 @@ function bindMatrixEvents(container: HTMLElement, callbacks: MatrixHostCallbacks
     mxState.sortDir = (dir === 'desc' ? 'desc' : 'asc');
     mountAttendanceMatrix(container, callbacks);
   });
-  container.querySelector('#mx-active-day')?.addEventListener('change', (e) => {
-    mxState.activeDay = Number((e.target as HTMLSelectElement).value) || 1;
+  container.querySelector('#mx-active-date')?.addEventListener('change', (e) => {
+    mxState.activeDate = (e.target as HTMLSelectElement).value;
     renderMatrixView(container, callbacks);
   });
   container.querySelector('#mx-q')?.addEventListener('input', (e) => {
@@ -649,14 +661,42 @@ function bindMatrixEvents(container: HTMLElement, callbacks: MatrixHostCallbacks
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => mountAttendanceMatrix(container, callbacks), 300);
   });
-  container.querySelectorAll('[data-mx-th-day]').forEach((th) => {
+  container.querySelectorAll('[data-mx-th-date]').forEach((th) => {
     th.addEventListener('click', () => {
-      mxState.activeDay = Number(th.getAttribute('data-mx-th-day')) || 1;
+      mxState.activeDate = th.getAttribute('data-mx-th-date') || mxState.activeDate;
       renderMatrixView(container, callbacks);
     });
   });
 
-  // Checkboxes for bulk selection
+  // Closing Periode / Buka Kunci langsung dari Matrix Attendance
+  container.querySelector('#mx-lock-toggle-btn')?.addEventListener('click', async () => {
+    const data = mxState.data;
+    if (!data) return;
+    const rangeTxt = formatCutoffRangeId(data.from, data.to);
+    if (!data.isLocked) {
+      if (!window.confirm(`Tutup periode cut-off ${data.periodLabel} (${rangeTxt})?\n\nSetelah ditutup, data absensi & lembur di rentang tanggal tersebut tidak dapat diubah tanpa membuka kunci dengan alasan.`)) {
+        return;
+      }
+      try {
+        await toggleWorkforcePeriodLock(data.month, true);
+        showToast(`Periode cut-off ${data.periodLabel} ditutup.`, 'ok');
+        mountAttendanceMatrix(container, callbacks, true);
+      } catch (err: any) {
+        showToast(err?.message || 'Gagal menutup periode.', 'err');
+      }
+    } else {
+      const reason = window.prompt(`Wajib isi alasan membuka kembali periode ${data.periodLabel} (${rangeTxt}):`);
+      if (!reason || reason.trim().length < 3) return;
+      try {
+        await toggleWorkforcePeriodLock(data.month, false, reason.trim());
+        showToast(`Periode cut-off ${data.periodLabel} dibuka kembali.`, 'ok');
+        mountAttendanceMatrix(container, callbacks, true);
+      } catch (err: any) {
+        showToast(err?.message || 'Gagal membuka kembali periode.', 'err');
+      }
+    }
+  });
+
   container.querySelector('#mx-chk-all')?.addEventListener('change', (e) => {
     const checked = (e.target as HTMLInputElement).checked;
     if (mxState.data) {
@@ -677,22 +717,18 @@ function bindMatrixEvents(container: HTMLElement, callbacks: MatrixHostCallbacks
     });
   });
 
-  // Direct cell click -> Status Picker Popover
   container.querySelectorAll('[data-mx-cell]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const [empId, dayStr] = (btn.getAttribute('data-mx-cell') || '').split('|');
+      const [empId, isoDate] = (btn.getAttribute('data-mx-cell') || '').split('|');
       const row = mxState.data?.rows.find((r) => r.id === empId);
-      const day = Number(dayStr);
-      if (row && day >= 1) openCellPopover(btn as HTMLButtonElement, row, day, container, callbacks);
+      if (row && isoDate) openCellPopover(btn as HTMLButtonElement, row, isoDate, container, callbacks);
     });
   });
 
-  // Employee History drawer click
   container.querySelectorAll('[data-mx-hist]').forEach((btn) => {
     btn.addEventListener('click', () => callbacks.onOpenHistory(btn.getAttribute('data-mx-hist') || ''));
   });
 
-  // Bulk Fill, Exports & Print
   container.querySelector('#mx-bulk-btn')?.addEventListener('click', () => openBulkFillModal(container, callbacks));
   container.querySelector('#mx-xlsx-btn')?.addEventListener('click', () => {
     if (!mxState.data || typeof window.XLSX === 'undefined') {
@@ -701,9 +737,9 @@ function bindMatrixEvents(container: HTMLElement, callbacks: MatrixHostCallbacks
     }
     const wb = window.XLSX.utils.book_new();
     const ws = window.XLSX.utils.aoa_to_sheet(buildMatrixExportAoA(mxState.data));
-    window.XLSX.utils.book_append_sheet(wb, ws, `Absensi-${mxState.data.month}`);
-    window.XLSX.writeFile(wb, `Absensi-Matrix-${mxState.data.month}.xlsx`);
-    showToast(`Excel Absensi ${mxState.data.month} diunduh.`, 'ok');
+    window.XLSX.utils.book_append_sheet(wb, ws, `CutOff-${mxState.data.month}`);
+    window.XLSX.writeFile(wb, `Absensi-Matrix-CutOff-${mxState.data.month}.xlsx`);
+    showToast(`Excel Cut-Off ${mxState.data.periodLabel} diunduh.`, 'ok');
   });
   container.querySelector('#mx-csv-btn')?.addEventListener('click', () => {
     if (!mxState.data) return;
@@ -711,10 +747,10 @@ function bindMatrixEvents(container: HTMLElement, callbacks: MatrixHostCallbacks
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Absensi-Matrix-${mxState.data.month}.csv`;
+    a.download = `Absensi-Matrix-CutOff-${mxState.data.month}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast(`CSV Absensi ${mxState.data.month} diunduh.`, 'ok');
+    showToast(`CSV Cut-Off ${mxState.data.periodLabel} diunduh.`, 'ok');
   });
   container.querySelector('#mx-print-btn')?.addEventListener('click', () => {
     document.body.classList.add('printing-overtime');

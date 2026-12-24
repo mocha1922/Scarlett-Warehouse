@@ -53,6 +53,9 @@ function qs(params: Record<string, string | number | undefined | null>): string 
 export interface WorkforceDashboardDTO {
   today: string;
   month: string;
+  periodLabel: string;
+  periodFrom: string;
+  periodTo: string;
   isHolidayToday: boolean;
   summary: {
     totalActiveEmployees: number;
@@ -187,11 +190,22 @@ export function fetchWorkforceReport(
   return reqJson('/api/workforce/reports' + qs(params), { signal });
 }
 
+export interface WorkforcePeriodHistoryItemDTO {
+  id: string;
+  periodMonth: string;
+  action: string;
+  actorName: string;
+  summary: string;
+  reason: string;
+  timestampWib: string;
+}
+
 export function fetchWorkforceSettings(signal?: AbortSignal): Promise<{
   shifts: WorkforceShiftDTO[];
   holidays: WorkforceHolidayDTO[];
   policy: WorkforcePolicyDTO;
   locks: WorkforcePeriodLockDTO[];
+  periodHistory: WorkforcePeriodHistoryItemDTO[];
   overtimeHourlyRate: number;
 }> {
   return reqJson('/api/workforce/settings', { signal });

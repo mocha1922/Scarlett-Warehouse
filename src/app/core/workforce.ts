@@ -1,4 +1,95 @@
-import type { OvertimeTeam } from './overtime.ts';
+import {
+  formatMonthYearId,
+  getCurrentWibIsoDate,
+  isValidIsoDate,
+  isValidYearMonth,
+  type OvertimeTeam,
+} from './overtime.ts';
+
+const MON_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+
+export interface CutoffPeriodBounds {
+  periodMonth: string; // YYYY-MM (bulan tanggal akhir cut-off, mis. 2027-01 = 21 Des 2026 – 20 Jan 2027)
+  from: string; // YYYY-MM-DD (tgl 21 bulan sebelumnya)
+  to: string; // YYYY-MM-DD (tgl 20 bulan periode)
+  dates: string[]; // urutan ISO date dari from s/d to
+  label: string; // mis. "Januari 2027"
+  rangeLabel: string; // mis. "21 Des 2026 – 20 Jan 2027"
+}
+
+export function shiftYearMonth(yearMonth: string, delta: number): string {
+  const safe = isValidYearMonth(yearMonth) ? yearMonth : getCurrentWibIsoDate().slice(0, 7);
+  const [y, m] = safe.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+/**
+ * Menentukan nama periode cut-off 21–20 dari sebuah tanggal kalender YYYY-MM-DD.
+ * - Tgl 21–31 => masuk periode bulan berikutnya (contoh: 2026-12-21 => 2027-01)
+ * - Tgl 1–20  => masuk periode bulan tersebut   (contoh: 2026-12-20 => 2026-12)
+ */
+export function getCutoffPeriodMonthForDate(isoDate: string): string {
+  if (!isValidIsoDate(isoDate)) return getCurrentCutoffPeriodMonth();
+  const ym = isoDate.slice(0, 7);
+  const day = Number(isoDate.slice(8, 10));
+  return day >= 21 ? shiftYearMonth(ym, 1) : ym;
+}
+
+/** Periode cut-off aktif berdasarkan tanggal hari ini di zona waktu Asia/Jakarta (WIB). */
+export function getCurrentCutoffPeriodMonth(nowMs = Date.now()): string {
+  const todayWib = getCurrentWibIsoDate(nowMs);
+  return getCutoffPeriodMonthForDate(todayWib);
+}
+
+export function formatCutoffShortDate(isoDate: string): string {
+  if (!isValidIsoDate(isoDate)) return isoDate;
+  const m = Number(isoDate.slice(5, 7));
+  const d = Number(isoDate.slice(8, 10));
+  return `${d} ${MON_SHORT_ID[m - 1] || isoDate.slice(5, 7)}`;
+}
+
+export function formatCutoffRangeId(from: string, to: string): string {
+  if (!isValidIsoDate(from) || !isValidIsoDate(to)) return `${from} – ${to}`;
+  const fmt = (iso: string) => {
+    const [y, m, d] = iso.split('-').map(Number);
+    return `${d} ${MON_SHORT_ID[m - 1] || iso.slice(5, 7)} ${y}`;
+  };
+  return `${fmt(from)} – ${fmt(to)}`;
+}
+
+/**
+ * Menghasilkan rentang tanggal cut-off 21–20 (UTC murni agar aman pergantian tahun & TZ):
+ * - 2026-12 => 2026-11-21 s/d 2026-12-20
+ * - 2027-01 => 2026-12-21 s/d 2027-01-20
+ * - 2027-02 => 2027-01-21 s/d 2027-02-20
+ */
+export function getCutoffPeriodBounds(periodMonth: string): CutoffPeriodBounds {
+  const safePeriod = isValidYearMonth(periodMonth) ? periodMonth : getCurrentCutoffPeriodMonth();
+  const prevMonth = shiftYearMonth(safePeriod, -1);
+  const from = `${prevMonth}-21`;
+  const to = `${safePeriod}-20`;
+  const dates: string[] = [];
+  const [fy, fm, fd] = from.split('-').map(Number);
+  const [ty, tm, td] = to.split('-').map(Number);
+  const endMs = Date.UTC(ty, tm - 1, td);
+  for (let ms = Date.UTC(fy, fm - 1, fd); ms <= endMs; ms += 86400000) {
+    const dt = new Date(ms);
+    dates.push(
+      `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+        dt.getUTCDate()
+      ).padStart(2, '0')}`
+    );
+  }
+  return {
+    periodMonth: safePeriod,
+    from,
+    to,
+    dates,
+    label: formatMonthYearId(safePeriod),
+    rangeLabel: formatCutoffRangeId(from, to),
+  };
+}
 
 export type AttendanceStatus =
   | 'HADIR'
@@ -66,13 +157,18 @@ export interface MatrixEmployeeRowDTO {
   position: string;
   site: string;
   status: string;
-  cells: Record<number, MatrixCellDTO>; // day 1..31 -> cell
+  cells: Record<string, MatrixCellDTO>; // ISO date YYYY-MM-DD -> cell (mendukung cut-off 21–20 lintas bulan/tahun)
 }
 
 export interface AttendanceMatrixDTO {
-  month: string;
-  daysInMonth: number;
+  month: string; // periodMonth YYYY-MM (bulan tanggal akhir cut-off)
+  periodLabel: string; // mis. "Januari 2027"
+  from: string; // tgl 21 bulan sebelumnya
+  to: string; // tgl 20 bulan periode
+  dates: string[]; // urutan tanggal ISO cut-off
+  daysInMonth: number; // jumlah hari dalam rentang cut-off (28–31)
   isLocked: boolean;
+  lockInfo: WorkforcePeriodLockDTO | null;
   holidays: Array<{ holidayDate: string; description: string }>;
   filterOptions: { jobs: string[]; sites: string[] };
   rows: MatrixEmployeeRowDTO[];
@@ -93,7 +189,7 @@ export interface AttendanceRowTotals {
 }
 
 export function computeMatrixRowTotals(
-  cells: Record<number, Pick<MatrixCellDTO, 'status'>>
+  cells: Record<string | number, Pick<MatrixCellDTO, 'status'>>
 ): AttendanceRowTotals {
   const out: AttendanceRowTotals = { H: 0, T: 0, K: 0, S: 0, I: 0, C: 0, A: 0, PA: 0, OFF: 0, L: 0, filled: 0 };
   for (const cell of Object.values(cells || {})) {

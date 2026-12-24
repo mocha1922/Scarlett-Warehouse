@@ -7,6 +7,9 @@ import {
   computeMatrixRowTotals,
   evaluateAttendanceStatus,
   formatTimeHHMM,
+  getCurrentCutoffPeriodMonth,
+  getCutoffPeriodBounds,
+  getCutoffPeriodMonthForDate,
   recommendDisciplineStage,
 } from '../src/app/core/workforce.ts';
 
@@ -115,15 +118,15 @@ test('discipline recommendation ladder follows policy thresholds without auto-is
 
 test('matrix monthly totals include KESIANGAN and never count OFF/LIBUR as Alpha', () => {
   const totals = computeMatrixRowTotals({
-    1: { status: 'HADIR' },
-    2: { status: 'TERLAMBAT' },
-    3: { status: 'KESIANGAN' },
-    4: { status: 'SAKIT' },
-    5: { status: 'IZIN' },
-    6: { status: 'CUTI' },
-    7: { status: 'PULANG_AWAL' },
-    8: { status: 'OFF' },
-    9: { status: 'LIBUR' },
+    '2026-12-21': { status: 'HADIR' },
+    '2026-12-22': { status: 'TERLAMBAT' },
+    '2026-12-23': { status: 'KESIANGAN' },
+    '2026-12-24': { status: 'SAKIT' },
+    '2026-12-25': { status: 'IZIN' },
+    '2026-12-26': { status: 'CUTI' },
+    '2026-12-27': { status: 'PULANG_AWAL' },
+    '2026-12-28': { status: 'OFF' },
+    '2027-01-01': { status: 'LIBUR' },
   });
   assert.equal(totals.H, 1);
   assert.equal(totals.T, 1);
@@ -136,4 +139,38 @@ test('matrix monthly totals include KESIANGAN and never count OFF/LIBUR as Alpha
   assert.equal(totals.L, 1);
   assert.equal(totals.A, 0);
   assert.equal(totals.filled, 9);
+});
+
+test('cut-off 21-20 period bounds handle year rollover and WIB active period accurately', () => {
+  const dec = getCutoffPeriodBounds('2026-12');
+  assert.equal(dec.from, '2026-11-21');
+  assert.equal(dec.to, '2026-12-20');
+  assert.equal(dec.label, 'Desember 2026');
+  assert.equal(dec.dates.length, 30);
+
+  const jan = getCutoffPeriodBounds('2027-01');
+  assert.equal(jan.from, '2026-12-21');
+  assert.equal(jan.to, '2027-01-20');
+  assert.equal(jan.label, 'Januari 2027');
+  assert.equal(jan.dates[0], '2026-12-21');
+  assert.equal(jan.dates[jan.dates.length - 1], '2027-01-20');
+  assert.equal(jan.dates.length, 31);
+
+  const feb = getCutoffPeriodBounds('2027-02');
+  assert.equal(feb.from, '2027-01-21');
+  assert.equal(feb.to, '2027-02-20');
+  assert.equal(feb.label, 'Februari 2027');
+  assert.equal(feb.dates.length, 31);
+
+  assert.equal(getCutoffPeriodMonthForDate('2026-12-20'), '2026-12');
+  assert.equal(getCutoffPeriodMonthForDate('2026-12-21'), '2027-01');
+  assert.equal(getCutoffPeriodMonthForDate('2027-01-20'), '2027-01');
+  assert.equal(getCutoffPeriodMonthForDate('2027-01-21'), '2027-02');
+
+  // 2026-12-24 09:00 UTC = 2026-12-24 16:00 WIB => periode Januari 2027
+  assert.equal(getCurrentCutoffPeriodMonth(Date.UTC(2026, 11, 24, 9, 0, 0)), '2027-01');
+  // 2026-12-20 16:59 UTC = 2026-12-20 23:59 WIB => masih Desember 2026
+  assert.equal(getCurrentCutoffPeriodMonth(Date.UTC(2026, 11, 20, 16, 59, 0)), '2026-12');
+  // 2026-12-20 17:00 UTC = 2026-12-21 00:00 WIB => sudah masuk Januari 2027!
+  assert.equal(getCurrentCutoffPeriodMonth(Date.UTC(2026, 11, 20, 17, 0, 0)), '2027-01');
 });

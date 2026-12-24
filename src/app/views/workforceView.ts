@@ -1,13 +1,10 @@
 import {
   OVERTIME_TEAMS,
-  computeDateRangePreset,
   csvSafeCell,
   formatHours,
-  formatMonthYearId,
   formatRupiah,
   formatShortDateId,
   getCurrentWibIsoDate,
-  getCurrentWibYearMonth,
   type EmployeeDTO,
   type OvertimeTeam,
 } from '../core/overtime.ts';
@@ -16,6 +13,9 @@ import {
   ATTENDANCE_STATUS_META,
   DISCIPLINE_STAGES,
   DISCIPLINE_STAGE_META,
+  formatCutoffRangeId,
+  getCurrentCutoffPeriodMonth,
+  getCutoffPeriodBounds,
   type AttendanceRecordDTO,
   type AttendanceStatus,
   type DisciplineRecommendationDTO,
@@ -51,14 +51,14 @@ import './overtimeView.css';
 export type WorkforceSection = 'dashboard' | 'absensi' | 'sp' | 'laporan';
 type ReportTab = 'attendance' | 'overtime' | 'discipline' | 'sp' | 'settings';
 
-const initMonth = computeDateRangePreset('month', getCurrentWibIsoDate());
+const initCutoff = getCutoffPeriodBounds(getCurrentCutoffPeriodMonth());
 const wfState = {
   section: 'dashboard' as WorkforceSection,
   errorMsg: '',
   dashboard: null as WorkforceDashboardDTO | null,
   // Absensi
-  attFrom: initMonth.from,
-  attTo: initMonth.to,
+  attFrom: initCutoff.from,
+  attTo: initCutoff.to,
   attTeam: 'ALL',
   attStatus: 'ALL',
   attQ: '',
@@ -66,11 +66,11 @@ const wfState = {
   attData: null as { page: number; totalItems: number; totalPages: number; items: AttendanceRecordDTO[] } | null,
   employees: [] as EmployeeDTO[],
   // SP
-  spMonth: getCurrentWibYearMonth(),
+  spMonth: initCutoff.periodMonth,
   spData: null as Awaited<ReturnType<typeof fetchDiscipline>> | null,
   // Laporan & Settings
   repTab: 'attendance' as ReportTab,
-  repMonth: getCurrentWibYearMonth(),
+  repMonth: initCutoff.periodMonth,
   repTeam: 'ALL',
   repResult: null as any,
   settingsData: null as Awaited<ReturnType<typeof fetchWorkforceSettings>> | null,
@@ -307,9 +307,9 @@ function renderDashboardBody(): string {
         <span class="ot-kpi-foot">Melewati toleransi jadwal</span>
       </div>
       <div class="ot-kpi">
-        <span class="ot-kpi-label">Total Jam Lembur Bulan Ini</span>
+        <span class="ot-kpi-label">Total Jam Lembur Periode Ini</span>
         <div class="ot-kpi-value num">${esc(formatHours(d.summary.monthOvertimeHours))}<span class="ot-kpi-unit">jam</span></div>
-        <span class="ot-kpi-foot">${esc(formatMonthYearId(d.month))}</span>
+        <span class="ot-kpi-foot">Cut-Off ${esc(d.periodLabel)} (${esc(formatCutoffRangeId(d.periodFrom, d.periodTo))})</span>
       </div>
     </div>
 
@@ -364,7 +364,8 @@ function renderDashboardBody(): string {
         </div>
 
         <div class="ot-panel">
-          <div class="ot-panel-head"><h3 class="ot-panel-title">Ringkasan Lemburan Bulan Ini</h3></div>
+          <div class="ot-panel-head"><h3 class="ot-panel-title">Ringkasan Lemburan Cut-Off ${esc(d.periodLabel)}</h3></div>
+          <div style="font-size:11.5px;color:var(--text-subtle);margin-bottom:6px">${esc(formatCutoffRangeId(d.periodFrom, d.periodTo))}</div>
           <div style="display:flex;justify-content:space-between;margin-bottom:10px;font-size:13px">
             <span>Total: <strong class="num">${esc(formatHours(d.overtimeSummary.totalHours))} jam</strong></span>
             <span>Biaya: <strong class="num">${esc(formatRupiah(d.overtimeSummary.totalAmount))}</strong></span>
@@ -483,7 +484,7 @@ function renderSpBody(): string {
   return `
     <div class="ot-panel" style="margin-bottom:16px">
       <div class="ot-panel-head">
-        <div><h3 class="ot-panel-title">Rekomendasi Otomatis (Menunggu Persetujuan Super Admin)</h3><p class="ot-panel-sub">SP tidak pernah terbit otomatis — tinjau terlebih dahulu sebelum menerbitkan dokumen.</p></div>
+        <div><h3 class="ot-panel-title">Rekomendasi Otomatis (Menunggu Persetujuan Super Admin)</h3><p class="ot-panel-sub">Cut-off ${esc(getCutoffPeriodBounds(wfState.spMonth).label)} (${esc(getCutoffPeriodBounds(wfState.spMonth).rangeLabel)}) — SP tidak pernah terbit otomatis.</p></div>
         <input type="month" class="ot-input" id="wf-sp-month" value="${esc(wfState.spMonth)}" style="width:170px" />
       </div>
       ${
@@ -578,7 +579,7 @@ function renderLaporanBody(): string {
   } else {
     content = `
       <div class="ot-toolbar ot-no-print" style="margin-bottom:14px">
-        <div class="ot-field compact"><label>Bulan & Tahun</label><input type="month" class="ot-input" id="wf-rp-month" value="${esc(wfState.repMonth)}" /></div>
+        <div class="ot-field compact"><label>Periode Cut-Off (21–20)</label><input type="month" class="ot-input" id="wf-rp-month" value="${esc(wfState.repMonth)}" /></div>
         <div class="ot-field compact"><label>Tim</label><select class="ot-select" id="wf-rp-team">
           <option value="ALL">Semua Tim</option>
           ${OVERTIME_TEAMS.map((t) => `<option value="${t}"${wfState.repTeam === t ? ' selected' : ''}>Tim ${t}</option>`).join('')}
@@ -590,6 +591,7 @@ function renderLaporanBody(): string {
           <button type="button" class="ot-btn" id="wf-rp-print">Print</button>
         </div>
       </div>
+      <div style="font-size:12px;color:var(--text-subtle);margin-bottom:10px">Periode aktif: <strong>${esc(getCutoffPeriodBounds(wfState.repMonth).label)}</strong> (${esc(getCutoffPeriodBounds(wfState.repMonth).rangeLabel)})</div>
       ${renderReportTableHtml()}
     `;
   }
@@ -610,7 +612,7 @@ function renderReportTableHtml(): string {
 
   if (wfState.repTab === 'attendance') {
     const items = r.items || [];
-    if (!items.length) return emptyHtml('Belum Ada Rekap Absensi', `Tidak ada data absensi untuk ${formatMonthYearId(wfState.repMonth)}.`);
+    if (!items.length) return emptyHtml('Belum Ada Rekap Absensi', `Tidak ada data absensi untuk cut-off ${getCutoffPeriodBounds(wfState.repMonth).label} (${getCutoffPeriodBounds(wfState.repMonth).rangeLabel}).`);
     return `<div class="ot-table-wrap"><table class="ot-table">
       <thead><tr><th>ID</th><th>Nama</th><th>Tim</th><th class="num-col">Hadir</th><th class="num-col">Terlambat</th><th class="num-col">Menit</th><th class="num-col">Izin</th><th class="num-col">Sakit</th><th class="num-col">Cuti</th><th class="num-col">Alpha</th><th class="num-col">Pulang Awal</th></tr></thead>
       <tbody>${items.map((x: any) => `<tr>
@@ -624,7 +626,7 @@ function renderReportTableHtml(): string {
 
   if (wfState.repTab === 'overtime') {
     const emps = r.employees || [];
-    if (!emps.length) return emptyHtml('Belum Ada Rekap Lemburan', `Tidak ada data lembur untuk ${formatMonthYearId(wfState.repMonth)}.`);
+    if (!emps.length) return emptyHtml('Belum Ada Rekap Lemburan', `Tidak ada data lembur untuk cut-off ${getCutoffPeriodBounds(wfState.repMonth).label} (${getCutoffPeriodBounds(wfState.repMonth).rangeLabel}).`);
     return `<div class="ot-table-wrap"><table class="ot-table">
       <thead><tr><th>ID</th><th>Nama</th><th>Tim</th><th class="num-col">Transaksi</th><th class="num-col">Total Jam</th><th class="num-col">Total Nominal</th></tr></thead>
       <tbody>${emps.map((x: any) => `<tr>
@@ -647,7 +649,7 @@ function renderReportTableHtml(): string {
   }
 
   const sps: DisciplineRecordDTO[] = r.items || [];
-  if (!sps.length) return emptyHtml('Belum Ada Dokumen SP', `Tidak ada SP yang diterbitkan pada ${formatMonthYearId(wfState.repMonth)}.`);
+  if (!sps.length) return emptyHtml('Belum Ada Dokumen SP', `Tidak ada SP yang diterbitkan pada cut-off ${getCutoffPeriodBounds(wfState.repMonth).label} (${getCutoffPeriodBounds(wfState.repMonth).rangeLabel}).`);
   return `<div class="ot-table-wrap"><table class="ot-table">
     <thead><tr><th>No. Dokumen</th><th>Nama</th><th>Tim</th><th>Tahapan</th><th>Tanggal</th><th>Status</th></tr></thead>
     <tbody>${sps.map((x) => `<tr>
@@ -704,14 +706,28 @@ function renderSettingsTab(): string {
       </div>
 
       <div class="ot-panel">
-        <div class="ot-panel-head"><h3 class="ot-panel-title">Monthly Closing (Kunci Periode)</h3></div>
+        <div class="ot-panel-head"><h3 class="ot-panel-title">Closing Periode (Cut-Off 21–20)</h3></div>
         <form id="wf-lock-form" style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
-          <input type="month" class="ot-input" id="wf-lock-month" value="${esc(getCurrentWibYearMonth())}" required style="flex:1" />
-          <button type="submit" class="ot-btn ot-btn-primary">Kunci Periode</button>
+          <input type="month" class="ot-input" id="wf-lock-month" value="${esc(getCurrentCutoffPeriodMonth())}" required style="flex:1" />
+          <button type="submit" class="ot-btn ot-btn-primary">Tutup Periode</button>
         </form>
-        <div style="display:flex;flex-direction:column;gap:6px">
-          ${s.locks.length ? s.locks.map((l) => `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;padding:6px 8px;background:var(--surface-2);border-radius:6px"><span><strong class="mono">${esc(l.periodMonth)}</strong> · ${l.isLocked ? '<span class="ot-status-badge ot-status-warn">Terkunci</span>' : '<span class="ot-status-badge ot-status-ok">Terbuka</span>'}</span>${l.isLocked ? `<button type="button" class="ot-btn ot-btn-sm" data-wf-unlock="${esc(l.periodMonth)}">Buka Kunci</button>` : ''}</div>`).join('') : '<span class="muted" style="font-size:12.5px">Belum ada periode yang dikunci.</span>'}
+        <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px">
+          ${s.locks.length ? s.locks.map((l) => {
+            const b = getCutoffPeriodBounds(l.periodMonth);
+            return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;padding:6px 8px;background:var(--surface-2);border-radius:6px;flex-wrap:wrap">
+              <span><strong>${esc(b.label)}</strong> <span class="muted">(${esc(b.rangeLabel)})</span> · ${l.isLocked ? '<span class="ot-status-badge ot-status-warn">Ditutup</span>' : '<span class="ot-status-badge ot-status-ok">Terbuka</span>'}${l.lockedBy ? ` <span class="muted">oleh ${esc(l.lockedBy)}</span>` : ''}</span>
+              ${l.isLocked ? `<button type="button" class="ot-btn ot-btn-sm" data-wf-unlock="${esc(l.periodMonth)}">Buka Kunci</button>` : ''}
+            </div>`;
+          }).join('') : '<span class="muted" style="font-size:12.5px">Belum ada periode cut-off yang ditutup.</span>'}
         </div>
+        ${s.periodHistory && s.periodHistory.length ? `<div style="border-top:1px solid var(--border);padding-top:10px">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px">Riwayat Tutup / Buka Kembali Periode</div>
+          <div style="display:flex;flex-direction:column;gap:5px;max-height:180px;overflow-y:auto">
+            ${s.periodHistory.map((h) => `<div style="font-size:11.5px;color:var(--text-subtle);line-height:1.4">
+              <strong style="color:var(--text)">${esc(h.action === 'PERIOD_LOCK' ? 'Ditutup' : 'Dibuka')}</strong> · ${esc(h.summary)} — <span>${esc(h.actorName)}</span> <span class="mono">(${esc(h.timestampWib)})</span>
+            </div>`).join('')}
+          </div>
+        </div>` : ''}
       </div>
     </div>
   `;
@@ -826,13 +842,13 @@ function bindLaporan(root: HTMLElement): void {
     const { header, rows } = getRows();
     const wb = window.XLSX.utils.book_new();
     window.XLSX.utils.book_append_sheet(wb, window.XLSX.utils.aoa_to_sheet([header, ...rows]), `Rekap-${wfState.repTab}`);
-    window.XLSX.writeFile(wb, `Workforce-${wfState.repTab}-${wfState.repMonth}.xlsx`);
+    window.XLSX.writeFile(wb, `Workforce-${wfState.repTab}-CutOff-${wfState.repMonth}.xlsx`);
   });
   root.querySelector('#wf-rp-csv')?.addEventListener('click', () => {
     const { header, rows } = getRows();
     const csv = '\uFEFF' + [header, ...rows].map((row) => row.map(csvSafeCell).join(',')).join('\r\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
-    const a = document.createElement('a'); a.href = url; a.download = `Workforce-${wfState.repTab}-${wfState.repMonth}.csv`; a.click(); URL.revokeObjectURL(url);
+    const a = document.createElement('a'); a.href = url; a.download = `Workforce-${wfState.repTab}-CutOff-${wfState.repMonth}.csv`; a.click(); URL.revokeObjectURL(url);
   });
   root.querySelector('#wf-rp-print')?.addEventListener('click', () => {
     document.body.classList.add('printing-overtime');

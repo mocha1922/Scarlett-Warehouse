@@ -26,6 +26,7 @@ import {
   type OvertimeTeam,
   type OvertimeTeamRecapDTO,
 } from '../src/app/core/overtime.ts';
+import { getCutoffPeriodBounds, getCutoffPeriodMonthForDate } from '../src/app/core/workforce.ts';
 import { ensureRelationalSchema } from './_dbSchema.js';
 import { directDatabaseUrl, getPool, hasPostgresConfig, redactPgErrorMessage } from './_postgres.js';
 import { AppHttpError, formatServerWibDateTime } from './_storageCore.js';
@@ -181,8 +182,8 @@ async function assertOvertimePeriodUnlocked(
   isoDate: string,
   checkedMonths?: Set<string>
 ): Promise<void> {
-  const ym = String(isoDate || '').slice(0, 7);
-  if (!/^\d{4}-\d{2}$/.test(ym)) return;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(isoDate || ''))) return;
+  const ym = getCutoffPeriodMonthForDate(String(isoDate));
   if (checkedMonths && checkedMonths.has(ym)) return;
   // Safe table existence check using to_regclass() so missing table NEVER aborts the PG transaction (25P02).
   const existsRes = await client.query<{ tbl: string | null }>(
@@ -197,9 +198,10 @@ async function assertOvertimePeriodUnlocked(
     [ym]
   );
   if (res.rows[0]?.is_locked) {
+    const b = getCutoffPeriodBounds(ym);
     throw new AppHttpError(
       409,
-      `Periode ${ym} sudah dikunci (Monthly Closing). Buka kunci dengan alasan di Rekap & Laporan -> Pengaturan terlebih dahulu.`
+      `Periode cut-off ${b.label} (${b.rangeLabel}) sudah ditutup. Buka kembali dengan alasan di Pengaturan Workforce terlebih dahulu.`
     );
   }
   checkedMonths?.add(ym);

@@ -4,10 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import {
   OVERTIME_TEAMS,
-  computeDateRangePreset,
   getCurrentWibIsoDate,
-  getCurrentWibYearMonth,
-  getDaysInMonth,
   isValidIsoDate,
   isValidYearMonth,
   normalizeIsoDateInput,
@@ -24,6 +21,9 @@ import {
   addDaysToIso,
   evaluateAttendanceStatus,
   formatTimeHHMM,
+  getCurrentCutoffPeriodMonth,
+  getCutoffPeriodBounds,
+  getCutoffPeriodMonthForDate,
   recommendDisciplineStage,
   type AttendanceMatrixDTO,
   type AttendanceRecordDTO,
@@ -299,15 +299,16 @@ async function insertWfAuditInTx(
 }
 
 async function assertPeriodUnlocked(client: PoolClient, isoDate: string): Promise<void> {
-  const ym = isoDate.slice(0, 7);
+  const ym = getCutoffPeriodMonthForDate(isoDate);
   const res = await client.query<{ is_locked: boolean }>(
     `SELECT is_locked FROM workforce_period_locks WHERE period_month = $1 LIMIT 1`,
     [ym]
   );
   if (res.rows[0]?.is_locked) {
+    const b = getCutoffPeriodBounds(ym);
     throw new AppHttpError(
       409,
-      `Periode ${ym} sudah dikunci (Monthly Closing). Buka kunci dengan alasan di Pengaturan Workforce terlebih dahulu.`
+      `Periode cut-off ${b.label} (${b.rangeLabel}) sudah ditutup. Buka kembali dengan alasan terlebih dahulu untuk melakukan koreksi.`
     );
   }
 }
@@ -447,8 +448,9 @@ async function computeDisciplineRecommendations(
   pool: Pool,
   month: string
 ): Promise<DisciplineRecommendationDTO[]> {
-  const from = `${month}-01`;
-  const to = `${month}-${String(getDaysInMonth(month)).padStart(2, '0')}`;
+  const bounds = getCutoffPeriodBounds(month);
+  const from = bounds.from;
+  const to = bounds.to;
   const [polRes, lateRes, discRes] = await Promise.all([
     pool.query<Record<string, unknown>>(`SELECT * FROM workforce_policies WHERE id = 1`),
     pool.query<Record<string, unknown>>(
@@ -521,8 +523,8 @@ async function computeDisciplineRecommendations(
       activeStage: active?.stage || null,
       recommendedStage: rec,
       reasonSummary: active
-        ? `${lateAfterSp}x terlambat setelah ${active.stage} aktif (total ${lateCount}x bulan ini, ${totalLateMinutes} menit)`
-        : `${lateCount}x terlambat pada bulan ${month} (total ${totalLateMinutes} menit)`,
+        ? `${lateAfterSp}x terlambat setelah ${active.stage} aktif (total ${lateCount}x periode ${bounds.label}, ${totalLateMinutes} menit)`
+        : `${lateCount}x terlambat pada periode ${bounds.label} (${bounds.rangeLabel}, total ${totalLateMinutes} menit)`,
     });
   }
   return out.sort((a, b) => b.lateCount - a.lateCount || b.totalLateMinutes - a.totalLateMinutes);
@@ -648,8 +650,8 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
       res.setHeader('Cache-Control', 'no-store');
       const { pool } = await requireSuperAdmin(req);
       const today = getCurrentWibIsoDate();
-      const month = getCurrentWibYearMonth();
-      const monthRange = computeDateRangePreset('month', today);
+      const month = getCurrentCutoffPeriodMonth();
+      const monthRange = getCutoffPeriodBounds(month);
 
       const [empRes, attTodayRes, holidayRes, otMonthRes, otTeamRes, polRes, highOtRes, recs] =
         await Promise.all([
@@ -726,6 +728,9 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
       res.json({
         today,
         month,
+        periodLabel: monthRange.label,
+        periodFrom: monthRange.from,
+        periodTo: monthRange.to,
         isHolidayToday,
         summary: {
           totalActiveEmployees: empRes.rows.length,
@@ -750,17 +755,18 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
     })
   );
 
-  // 2A. Matrix Attendance Spreadsheet (loads ONLY active month range!)
+  // 2A. Matrix Attendance Spreadsheet (cut-off 21–20, loads ONLY active cut-off range!)
   app.get(
     '/api/workforce/attendance/matrix',
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const { pool } = await requireSuperAdmin(req);
       const monthRaw = String(req.query.month || '').trim();
-      const month = isValidYearMonth(monthRaw) ? monthRaw : getCurrentWibYearMonth();
-      const daysInMonth = getDaysInMonth(month);
-      const from = `${month}-01`;
-      const to = `${month}-${String(daysInMonth).padStart(2, '0')}`;
+      const month = isValidYearMonth(monthRaw) ? monthRaw : getCurrentCutoffPeriodMonth();
+      const bounds = getCutoffPeriodBounds(month);
+      const from = bounds.from;
+      const to = bounds.to;
+      const daysInMonth = bounds.dates.length;
       const team = normalizeOvertimeTeam(req.query.team);
       const job = String(req.query.job || '').trim();
       const site = String(req.query.site || '').trim();
@@ -808,8 +814,8 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
            ORDER BY holiday_date ASC`,
           [from, to]
         ),
-        pool.query<{ is_locked: boolean }>(
-          `SELECT is_locked FROM workforce_period_locks WHERE period_month = $1 LIMIT 1`,
+        pool.query<Record<string, unknown>>(
+          `SELECT period_month, is_locked, locked_by, locked_at, unlock_reason FROM workforce_period_locks WHERE period_month = $1 LIMIT 1`,
           [month]
         ),
         pool.query<{ position: string }>(`SELECT DISTINCT position FROM employees WHERE status = 'active' AND position <> '' ORDER BY position ASC`),
@@ -835,10 +841,9 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
         const row = rowMap.get(String(a.employee_pk));
         if (!row) continue;
         const dt = fmtDate(a.attendance_date);
-        const dayNum = Number(dt.slice(8, 10));
-        if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > daysInMonth) continue;
+        if (!dt || dt < from || dt > to) continue;
         const st = String(a.status || 'HADIR') as AttendanceStatus;
-        row.cells[dayNum] = {
+        row.cells[dt] = {
           id: String(a.id),
           status: st,
           code: ATTENDANCE_STATUS_META[st]?.code || st,
@@ -849,10 +854,26 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
         };
       }
 
+      const lockRow = lockRes.rows[0];
+      const lockInfo: WorkforcePeriodLockDTO | null = lockRow
+        ? {
+            periodMonth: String(lockRow.period_month),
+            isLocked: Boolean(lockRow.is_locked),
+            lockedBy: String(lockRow.locked_by || ''),
+            lockedAt: lockRow.locked_at ? new Date(String(lockRow.locked_at)).toISOString() : null,
+            unlockReason: String(lockRow.unlock_reason || ''),
+          }
+        : null;
+
       const payload: AttendanceMatrixDTO = {
         month,
+        periodLabel: bounds.label,
+        from,
+        to,
+        dates: bounds.dates,
         daysInMonth,
-        isLocked: Boolean(lockRes.rows[0]?.is_locked),
+        isLocked: Boolean(lockInfo?.isLocked),
+        lockInfo,
         holidays: holRes.rows.map((h) => ({ holidayDate: fmtDate(h.holiday_date), description: String(h.description || '') })),
         filterOptions: {
           jobs: jobsRes.rows.map((j) => String(j.position)),
@@ -1002,9 +1023,12 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
       }
       const d = parsed.data;
       const summary = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
-        const months = Array.from(new Set(d.dates.map((dt) => dt.slice(0, 7))));
-        for (const ym of months) {
-          await assertPeriodUnlocked(client, `${ym}-01`);
+        const checkedCutoff = new Set<string>();
+        for (const dt of d.dates) {
+          const cm = getCutoffPeriodMonthForDate(dt);
+          if (checkedCutoff.has(cm)) continue;
+          checkedCutoff.add(cm);
+          await assertPeriodUnlocked(client, dt);
         }
         const uniqueEmpPks = Array.from(new Set(d.employeePks));
         const empRes = await client.query<Record<string, unknown>>(
@@ -1285,7 +1309,8 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const { pool } = await requireSuperAdmin(req);
-      const month = isValidYearMonth(String(req.query.month || '')) ? String(req.query.month) : getCurrentWibYearMonth();
+      const month = isValidYearMonth(String(req.query.month || '')) ? String(req.query.month) : getCurrentCutoffPeriodMonth();
+      const bounds = getCutoffPeriodBounds(month);
       const [recs, recordsRes, polRes] = await Promise.all([
         computeDisciplineRecommendations(pool, month),
         pool.query<Record<string, unknown>>(`SELECT * FROM disciplinary_records ORDER BY issued_date DESC, created_at DESC LIMIT 100`),
@@ -1293,6 +1318,9 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
       ]);
       res.json({
         month,
+        periodLabel: bounds.label,
+        periodFrom: bounds.from,
+        periodTo: bounds.to,
         policy: mapPolicy(polRes.rows[0]),
         recommendations: recs,
         records: recordsRes.rows.map(mapDiscipline),
@@ -1395,11 +1423,10 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const { pool } = await requireSuperAdmin(req);
-      const month = isValidYearMonth(String(req.query.month || '')) ? String(req.query.month) : getCurrentWibYearMonth();
-      const from = isValidIsoDate(String(req.query.from || '')) ? String(req.query.from) : `${month}-01`;
-      const to = isValidIsoDate(String(req.query.to || ''))
-        ? String(req.query.to)
-        : `${month}-${String(getDaysInMonth(month)).padStart(2, '0')}`;
+      const month = isValidYearMonth(String(req.query.month || '')) ? String(req.query.month) : getCurrentCutoffPeriodMonth();
+      const bounds = getCutoffPeriodBounds(month);
+      const from = isValidIsoDate(String(req.query.from || '')) ? String(req.query.from) : bounds.from;
+      const to = isValidIsoDate(String(req.query.to || '')) ? String(req.query.to) : bounds.to;
       const team = normalizeOvertimeTeam(req.query.team);
       const type = String(req.query.type || 'attendance').toLowerCase();
 
@@ -1422,7 +1449,7 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
            ORDER BY team_snapshot ASC, MAX(employee_name_snapshot) ASC`,
           vals
         );
-        res.json({ type, from, to, items: r.rows });
+        res.json({ type, periodMonth: month, periodLabel: bounds.label, from, to, items: r.rows });
         return;
       }
 
@@ -1444,13 +1471,13 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
             vals
           ),
         ]);
-        res.json({ type, from, to, employees: empR.rows, teams: teamR.rows });
+        res.json({ type, periodMonth: month, periodLabel: bounds.label, from, to, employees: empR.rows, teams: teamR.rows });
         return;
       }
 
       if (type === 'discipline') {
-        const recs = await computeDisciplineRecommendations(pool, from.slice(0, 7));
-        res.json({ type, from, to, items: team ? recs.filter((x) => x.team === team) : recs });
+        const recs = await computeDisciplineRecommendations(pool, month);
+        res.json({ type, periodMonth: month, periodLabel: bounds.label, from, to, items: team ? recs.filter((x) => x.team === team) : recs });
         return;
       }
 
@@ -1462,7 +1489,7 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
         `SELECT * FROM disciplinary_records WHERE ${conds.join(' AND ')} ORDER BY issued_date DESC`,
         vals
       );
-      res.json({ type: 'sp', from, to, items: r.rows.map(mapDiscipline) });
+      res.json({ type: 'sp', periodMonth: month, periodLabel: bounds.label, from, to, items: r.rows.map(mapDiscipline) });
     })
   );
 
@@ -1472,11 +1499,18 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
     wrap(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const { pool } = await requireSuperAdmin(req);
-      const [shiftsRes, holRes, polRes, lockRes, otRateRes] = await Promise.all([
+      const [shiftsRes, holRes, polRes, lockRes, histRes, otRateRes] = await Promise.all([
         pool.query<Record<string, unknown>>(`SELECT * FROM workforce_shifts ORDER BY is_default DESC, name ASC`),
         pool.query<Record<string, unknown>>(`SELECT holiday_date, description FROM workforce_holidays ORDER BY holiday_date DESC LIMIT 100`),
         pool.query<Record<string, unknown>>(`SELECT * FROM workforce_policies WHERE id = 1`),
         pool.query<Record<string, unknown>>(`SELECT * FROM workforce_period_locks ORDER BY period_month DESC LIMIT 24`),
+        pool.query<Record<string, unknown>>(
+          `SELECT id, entity_id, action, actor_name, summary, override_reason, timestamp_wib
+           FROM audit_logs
+           WHERE module = $1 AND action IN ('PERIOD_LOCK', 'PERIOD_UNLOCK')
+           ORDER BY created_at DESC LIMIT 20`,
+          [WORKFORCE_MODULE]
+        ),
         pool.query<Record<string, unknown>>(`SELECT hourly_rate FROM overtime_settings WHERE id = 1`),
       ]);
       const shifts: WorkforceShiftDTO[] = shiftsRes.rows.map(mapShift);
@@ -1491,11 +1525,21 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
         lockedAt: r.locked_at ? new Date(String(r.locked_at)).toISOString() : null,
         unlockReason: String(r.unlock_reason || ''),
       }));
+      const periodHistory = histRes.rows.map((r) => ({
+        id: String(r.id),
+        periodMonth: String(r.entity_id || ''),
+        action: String(r.action || ''),
+        actorName: String(r.actor_name || ''),
+        summary: String(r.summary || ''),
+        reason: String(r.override_reason || ''),
+        timestampWib: String(r.timestamp_wib || ''),
+      }));
       res.json({
         shifts,
         holidays,
         policy: mapPolicy(polRes.rows[0]),
         locks,
+        periodHistory,
         overtimeHourlyRate: Number(otRateRes.rows[0]?.hourly_rate || 15000),
       });
     })
@@ -1632,6 +1676,7 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
       const reason = String(req.body?.reason || '').trim();
       if (!isValidYearMonth(ym)) { res.status(400).json({ error: 'Format periode harus YYYY-MM.' }); return; }
       if (!lock && reason.length < 3) { res.status(400).json({ error: 'Wajib isi alasan saat membuka kunci periode.' }); return; }
+      const bounds = getCutoffPeriodBounds(ym);
       await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         await client.query(
           `INSERT INTO workforce_period_locks (period_month, is_locked, locked_by, locked_at, unlock_reason, updated_at)
@@ -1647,8 +1692,10 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
         await insertWfAuditInTx(client, {
           action: lock ? 'PERIOD_LOCK' : 'PERIOD_UNLOCK',
           entityId: ym,
-          entityLabel: `Periode ${ym}`,
-          summary: lock ? `Kunci periode bulanan ${ym} (Monthly Closing)` : `Buka kunci periode ${ym}: ${reason}`,
+          entityLabel: `Periode Cut-Off ${bounds.label} (${bounds.rangeLabel})`,
+          summary: lock
+            ? `Tutup periode absensi & lembur ${bounds.label} (${bounds.rangeLabel})`
+            : `Buka kembali periode ${bounds.label} (${bounds.rangeLabel}): ${reason}`,
           actorName: actor,
           reason: reason || undefined,
         });

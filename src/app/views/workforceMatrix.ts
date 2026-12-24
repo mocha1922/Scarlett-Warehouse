@@ -1,0 +1,728 @@
+import {
+  OVERTIME_TEAMS,
+  csvSafeCell,
+  formatMonthYearId,
+  getCurrentWibIsoDate,
+  getCurrentWibYearMonth,
+  getDaysInMonth,
+  type OvertimeTeam,
+} from '../core/overtime.ts';
+import {
+  ATTENDANCE_STATUSES,
+  ATTENDANCE_STATUS_META,
+  computeMatrixRowTotals,
+  type AttendanceMatrixDTO,
+  type AttendanceStatus,
+  type MatrixEmployeeRowDTO,
+} from '../core/workforce.ts';
+import {
+  bulkSetAttendance,
+  fetchAttendanceMatrix,
+  setAttendanceCell,
+} from '../services/workforceApi.ts';
+import { showToast } from '../ui/feedback.ts';
+import { esc } from '../utils/format.ts';
+import './workforceMatrix.css';
+
+const DOW_ID = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+const MON_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+
+interface MatrixState {
+  month: string;
+  activeDay: number;
+  team: string;
+  job: string;
+  site: string;
+  q: string;
+  sortBy: 'name' | 'id' | 'team' | 'site';
+  sortDir: 'asc' | 'desc';
+  selectedIds: Set<string>;
+  data: AttendanceMatrixDTO | null;
+  loading: boolean;
+  errorMsg: string;
+}
+
+const initToday = getCurrentWibIsoDate();
+const mxState: MatrixState = {
+  month: getCurrentWibYearMonth(),
+  activeDay: Number(initToday.slice(8, 10)) || 1,
+  team: 'ALL',
+  job: 'ALL',
+  site: 'ALL',
+  q: '',
+  sortBy: 'name',
+  sortDir: 'asc',
+  selectedIds: new Set<string>(),
+  data: null,
+  loading: false,
+  errorMsg: '',
+};
+
+let abortCtrl: AbortController | null = null;
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+let activePopover: HTMLElement | null = null;
+let docClickCleanup: (() => void) | null = null;
+
+function shiftMonth(ym: string, delta: number): string {
+  const [y, m] = ym.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function getDowLabel(month: string, day: number): { label: string; isWeekend: boolean } {
+  const [y, m] = month.split('-').map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, day)).getUTCDay();
+  return { label: DOW_ID[dow], isWeekend: dow === 0 || dow === 6 };
+}
+
+function getShortDateHeader(month: string, day: number): string {
+  const m = Number(month.slice(5, 7));
+  return `${day}-${MON_SHORT_ID[m - 1] || month.slice(5, 7)}`;
+}
+
+function closePopover(): void {
+  if (activePopover && activePopover.parentNode) {
+    activePopover.parentNode.removeChild(activePopover);
+  }
+  activePopover = null;
+  if (docClickCleanup) {
+    docClickCleanup();
+    docClickCleanup = null;
+  }
+}
+
+export function cleanupAttendanceMatrix(): void {
+  closePopover();
+  if (abortCtrl) { abortCtrl.abort(); abortCtrl = null; }
+  if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+}
+
+function computeActiveDayKpis(data: AttendanceMatrixDTO, activeDay: number): {
+  totalEmployees: number;
+  hadir: number;
+  terlambat: number;
+  tidakHadir: number;
+  belumDiinput: number;
+} {
+  let hadir = 0;
+  let terlambat = 0;
+  let tidakHadir = 0;
+  let belumDiinput = 0;
+  for (const r of data.rows) {
+    const cell = r.cells[activeDay];
+    if (!cell) {
+      belumDiinput += 1;
+      continue;
+    }
+    if (cell.status === 'HADIR' || cell.status === 'PULANG_AWAL') hadir += 1;
+    else if (cell.status === 'TERLAMBAT' || cell.status === 'KESIANGAN') {
+      hadir += 1;
+      terlambat += 1;
+    } else if (cell.status === 'ALPHA' || cell.status === 'SAKIT' || cell.status === 'IZIN' || cell.status === 'CUTI') {
+      tidakHadir += 1;
+    }
+    // OFF and LIBUR do NOT count as Alpha or tidak hadir.
+  }
+  return {
+    totalEmployees: data.rows.length,
+    hadir,
+    terlambat,
+    tidakHadir,
+    belumDiinput,
+  };
+}
+
+function renderKpiStripHtml(): string {
+  const data = mxState.data;
+  if (!data) return '';
+  const kpi = computeActiveDayKpis(data, Math.min(mxState.activeDay, data.daysInMonth));
+  const dayLabel = getShortDateHeader(data.month, Math.min(mxState.activeDay, data.daysInMonth));
+  return `<div class="mx-kpi-grid" id="mx-kpi-grid">
+    <div class="mx-kpi"><span class="mx-kpi-label">Total Karyawan</span><div class="mx-kpi-val">${kpi.totalEmployees}</div></div>
+    <div class="mx-kpi"><span class="mx-kpi-label">Hadir (${esc(dayLabel)})</span><div class="mx-kpi-val" style="color:var(--ok-text)">${kpi.hadir}</div></div>
+    <div class="mx-kpi"><span class="mx-kpi-label">Terlambat / Kesiangan</span><div class="mx-kpi-val" style="color:var(--warn-text)">${kpi.terlambat}</div></div>
+    <div class="mx-kpi"><span class="mx-kpi-label">Tidak Hadir (A/S/I/C)</span><div class="mx-kpi-val" style="color:var(--err-text)">${kpi.tidakHadir}</div></div>
+    <div class="mx-kpi"><span class="mx-kpi-label">Belum Diinput</span><div class="mx-kpi-val">${kpi.belumDiinput}</div></div>
+  </div>`;
+}
+
+function renderRowHtml(r: MatrixEmployeeRowDTO, data: AttendanceMatrixDTO, days: number[], holidaySet: Set<string>): string {
+  const totals = computeMatrixRowTotals(r.cells);
+  const checked = mxState.selectedIds.has(r.id);
+  const dayCells = days
+    .map((d) => {
+      const iso = `${data.month}-${String(d).padStart(2, '0')}`;
+      const isHol = holidaySet.has(iso);
+      const cell = r.cells[d];
+      const meta = cell ? ATTENDANCE_STATUS_META[cell.status] : null;
+      const cls = `mx-cell-btn${meta ? ' ' + meta.cellClass : ''}${!meta && isHol ? ' mx-is-holiday' : ''}`;
+      const title = cell
+        ? `${r.fullName} · ${iso}: ${meta?.label || cell.status}${cell.lateMinutes ? ` (+${cell.lateMinutes}m)` : ''}${cell.notes ? ` · ${cell.notes}` : ''}`
+        : `${r.fullName} · ${iso}: Belum diinput (klik untuk isi)`;
+      return `<td><button type="button" class="${cls}" data-mx-cell="${esc(r.id)}|${d}" title="${esc(title)}">${meta ? esc(meta.code) : ''}</button></td>`;
+    })
+    .join('');
+
+  return `<tr data-mx-row="${esc(r.id)}">
+    <td class="mx-sticky mx-col-chk"><input type="checkbox" data-mx-chk="${esc(r.id)}"${checked ? ' checked' : ''} aria-label="Pilih ${esc(r.fullName)}" /></td>
+    <td class="mx-sticky mx-col-id mono" style="font-size:11.5px">${esc(r.employeeId)}</td>
+    <td class="mx-sticky mx-col-pic"><button type="button" class="mx-pic-btn" data-mx-hist="${esc(r.id)}" title="Lihat riwayat ${esc(r.fullName)}">${esc(r.fullName)}</button></td>
+    <td class="mx-sticky mx-col-regu" style="font-weight:700">${esc(r.team)}</td>
+    <td class="mx-sticky mx-col-job"><div class="mx-ellipsis" title="${esc(r.position)}">${esc(r.position || '-')}</div></td>
+    <td class="mx-sticky mx-col-site"><div class="mx-ellipsis" title="${esc(r.site)}">${esc(r.site || '-')}</div></td>
+    ${dayCells}
+    <td class="mx-recap-td" data-rc="${esc(r.id)}|H">${totals.H}</td>
+    <td class="mx-recap-td" data-rc="${esc(r.id)}|TK">${totals.T + totals.K}</td>
+    <td class="mx-recap-td" data-rc="${esc(r.id)}|S">${totals.S}</td>
+    <td class="mx-recap-td" data-rc="${esc(r.id)}|I">${totals.I}</td>
+    <td class="mx-recap-td" data-rc="${esc(r.id)}|C">${totals.C}</td>
+    <td class="mx-recap-td" data-rc="${esc(r.id)}|A">${totals.A}</td>
+    <td class="mx-recap-td" data-rc="${esc(r.id)}|PA">${totals.PA}</td>
+    <td class="mx-recap-td" data-rc="${esc(r.id)}|OFF">${totals.OFF + totals.L}</td>
+  </tr>`;
+}
+
+export interface MatrixHostCallbacks {
+  onOpenHistory: (employeePk: string) => void;
+  onOpenModal: (html: string, wide?: boolean) => HTMLElement;
+  onCloseModal: () => void;
+}
+
+export function mountAttendanceMatrix(
+  container: HTMLElement,
+  callbacks: MatrixHostCallbacks,
+  silent = false
+): void {
+  if (silent && activePopover) return;
+  if (!silent) closePopover();
+  if (abortCtrl) abortCtrl.abort();
+  const ctrl = new AbortController();
+  abortCtrl = ctrl;
+
+  if (!silent) {
+    mxState.loading = true;
+    mxState.errorMsg = '';
+    renderMatrixView(container, callbacks);
+  }
+
+  void fetchAttendanceMatrix(
+    {
+      month: mxState.month,
+      team: mxState.team,
+      job: mxState.job,
+      site: mxState.site,
+      q: mxState.q,
+      sortBy: mxState.sortBy,
+      sortDir: mxState.sortDir,
+    },
+    ctrl.signal
+  )
+    .then((data) => {
+      mxState.data = data;
+      mxState.loading = false;
+      mxState.errorMsg = '';
+      if (mxState.activeDay > data.daysInMonth) mxState.activeDay = data.daysInMonth;
+      // Clean selections that are no longer visible
+      const visibleIds = new Set(data.rows.map((r) => r.id));
+      for (const id of Array.from(mxState.selectedIds)) {
+        if (!visibleIds.has(id)) mxState.selectedIds.delete(id);
+      }
+      renderMatrixView(container, callbacks);
+    })
+    .catch((err: any) => {
+      if (err?.name === 'AbortError') return;
+      mxState.loading = false;
+      mxState.errorMsg = err?.message || 'Gagal memuat tabel absensi bulanan.';
+      renderMatrixView(container, callbacks);
+    });
+}
+
+function renderMatrixView(container: HTMLElement, callbacks: MatrixHostCallbacks): void {
+  const prevScrollEl = container.querySelector('.mx-scroll') as HTMLElement | null;
+  const prevScrollLeft = prevScrollEl ? prevScrollEl.scrollLeft : 0;
+  const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+  const data = mxState.data;
+  const days = data ? Array.from({ length: data.daysInMonth }, (_, i) => i + 1) : [];
+  const holidayMap = new Map<string, string>();
+  if (data) for (const h of data.holidays) holidayMap.set(h.holidayDate, h.description);
+  const holidaySet = new Set(holidayMap.keys());
+  const allChecked = Boolean(data && data.rows.length > 0 && data.rows.every((r) => mxState.selectedIds.has(r.id)));
+
+  const jobOpts = (data?.filterOptions.jobs || [])
+    .map((j) => `<option value="${esc(j)}"${mxState.job === j ? ' selected' : ''}>${esc(j)}</option>`)
+    .join('');
+  const siteOpts = (data?.filterOptions.sites || [])
+    .map((s) => `<option value="${esc(s)}"${mxState.site === s ? ' selected' : ''}>${esc(s)}</option>`)
+    .join('');
+
+  container.innerHTML = `
+    <div class="ot-panel ot-no-print" style="display:flex;flex-direction:column;gap:12px">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px">
+        <div class="mx-month-nav">
+          <button type="button" class="ot-btn ot-btn-sm" id="mx-prev-mo" title="Bulan sebelumnya">‹ Sebelumnya</button>
+          <input type="month" class="ot-input" id="mx-month" value="${esc(mxState.month)}" style="width:155px;height:32px" />
+          <button type="button" class="ot-btn ot-btn-sm" id="mx-next-mo" title="Bulan berikutnya">Berikutnya ›</button>
+          ${data?.isLocked ? `<span class="ot-status-badge ot-status-warn">Periode Terkunci</span>` : ''}
+        </div>
+        <div class="ot-btn-group">
+          <button type="button" class="ot-btn ot-btn-sm ot-btn-primary" id="mx-bulk-btn">Isi Massal${mxState.selectedIds.size ? ` (${mxState.selectedIds.size})` : ''}</button>
+          <button type="button" class="ot-btn ot-btn-sm" id="mx-xlsx-btn">Export Excel</button>
+          <button type="button" class="ot-btn ot-btn-sm" id="mx-csv-btn">Export CSV</button>
+          <button type="button" class="ot-btn ot-btn-sm" id="mx-print-btn">Print</button>
+        </div>
+      </div>
+
+      <div class="ot-toolbar">
+        <div class="ot-field grow"><label>Cari Nama / No Employee</label><input type="search" class="ot-input" id="mx-q" value="${esc(mxState.q)}" placeholder="Ketik nama atau ID karyawan…" /></div>
+        <div class="ot-field compact"><label>Regu</label><select class="ot-select" id="mx-team">
+          <option value="ALL"${mxState.team === 'ALL' ? ' selected' : ''}>Semua Regu</option>
+          ${OVERTIME_TEAMS.map((t) => `<option value="${t}"${mxState.team === t ? ' selected' : ''}>Regu ${t}</option>`).join('')}
+        </select></div>
+        <div class="ot-field compact"><label>Job</label><select class="ot-select" id="mx-job"><option value="ALL">Semua Job</option>${jobOpts}</select></div>
+        <div class="ot-field compact"><label>Site</label><select class="ot-select" id="mx-site"><option value="ALL">Semua Site</option>${siteOpts}</select></div>
+        <div class="ot-field compact"><label>Urutkan</label><select class="ot-select" id="mx-sort">
+          <option value="name:asc"${mxState.sortBy === 'name' && mxState.sortDir === 'asc' ? ' selected' : ''}>Nama (A–Z)</option>
+          <option value="name:desc"${mxState.sortBy === 'name' && mxState.sortDir === 'desc' ? ' selected' : ''}>Nama (Z–A)</option>
+          <option value="id:asc"${mxState.sortBy === 'id' ? ' selected' : ''}>No Employee</option>
+          <option value="team:asc"${mxState.sortBy === 'team' ? ' selected' : ''}>Regu</option>
+          <option value="site:asc"${mxState.sortBy === 'site' ? ' selected' : ''}>Site</option>
+        </select></div>
+        <div class="ot-field compact"><label>Ringkasan Tanggal</label><select class="ot-select" id="mx-active-day">
+          ${(days.length ? days : [1]).map((d) => `<option value="${d}"${d === mxState.activeDay ? ' selected' : ''}>${esc(getShortDateHeader(mxState.month, d))}</option>`).join('')}
+        </select></div>
+      </div>
+    </div>
+
+    ${renderKpiStripHtml()}
+
+    <div class="ot-panel" style="padding:12px">
+      ${
+        mxState.loading
+          ? `<div class="ot-skeleton" style="height:260px"></div>`
+          : mxState.errorMsg
+            ? `<div class="ot-state-box is-error"><h3>Gagal Memuat Matriks Absensi</h3><p>${esc(mxState.errorMsg)}</p><div style="margin-top:10px"><button type="button" class="ot-btn ot-btn-sm" id="mx-retry">Coba Lagi</button></div></div>`
+            : !data || !data.rows.length
+              ? `<div class="ot-state-box"><h3>Belum Ada Karyawan Sesuai Filter</h3><p>Pastikan Master Employee sudah diisi di menu Lemburan Inventory atau ubah filter.</p></div>`
+              : `
+        <div style="margin-bottom:8px;font-size:12px;color:var(--text-subtle);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">
+          <span><strong>Absensi Bulanan — ${esc(formatMonthYearId(data.month))}</strong> · Klik sel tanggal untuk mengisi atau mengubah status secara langsung.</span>
+          <span>Klik nama karyawan untuk melihat riwayat absensi, lembur & SP.</span>
+        </div>
+        <div class="mx-scroll">
+          <table class="mx-table">
+            <thead>
+              <tr>
+                <th class="mx-sticky mx-col-chk"><input type="checkbox" id="mx-chk-all"${allChecked ? ' checked' : ''} aria-label="Pilih semua karyawan" /></th>
+                <th class="mx-sticky mx-col-id">NO EMPLOYEE</th>
+                <th class="mx-sticky mx-col-pic">PIC INVENTORY</th>
+                <th class="mx-sticky mx-col-regu">REGU</th>
+                <th class="mx-sticky mx-col-job">JOB</th>
+                <th class="mx-sticky mx-col-site">SITE</th>
+                ${days
+                  .map((d) => {
+                    const iso = `${data.month}-${String(d).padStart(2, '0')}`;
+                    const dow = getDowLabel(data.month, d);
+                    const holDesc = holidayMap.get(iso);
+                    const cls = [
+                      dow.isWeekend ? 'mx-is-weekend' : '',
+                      holDesc ? 'mx-is-holiday' : '',
+                      d === mxState.activeDay ? 'mx-is-active-day' : '',
+                    ].filter(Boolean).join(' ');
+                    return `<th class="${cls}" title="${esc(holDesc || `${d} ${formatMonthYearId(data.month)}`)}" data-mx-th-day="${d}" style="cursor:pointer">${esc(getShortDateHeader(data.month, d))}<span class="mx-day-dow">${esc(dow.label)}</span></th>`;
+                  })
+                  .join('')}
+                <th class="mx-recap-th" title="Total Hadir">H</th>
+                <th class="mx-recap-th" title="Total Terlambat + Kesiangan">T/K</th>
+                <th class="mx-recap-th" title="Total Sakit">S</th>
+                <th class="mx-recap-th" title="Total Izin">I</th>
+                <th class="mx-recap-th" title="Total Cuti">C</th>
+                <th class="mx-recap-th" title="Total Alpha">A</th>
+                <th class="mx-recap-th" title="Total Pulang Awal">PA</th>
+                <th class="mx-recap-th" title="Total OFF + Libur Nasional">OFF</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${data.rows.map((r) => renderRowHtml(r, data, days, holidaySet)).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div class="mx-legend ot-no-print">
+          ${ATTENDANCE_STATUSES.map((st) => {
+            const m = ATTENDANCE_STATUS_META[st];
+            return `<span class="mx-legend-item ${m.cellClass}">${esc(m.code)} = ${esc(m.label)}</span>`;
+          }).join('')}
+        </div>`
+      }
+    </div>
+  `;
+
+  bindMatrixEvents(container, callbacks);
+  if (prevScrollLeft || prevScrollTop) {
+    const nextScrollEl = container.querySelector('.mx-scroll') as HTMLElement | null;
+    if (nextScrollEl) {
+      nextScrollEl.scrollLeft = prevScrollLeft;
+      nextScrollEl.scrollTop = prevScrollTop;
+    }
+  }
+}
+
+function updateRowRecapAndKpis(container: HTMLElement, row: MatrixEmployeeRowDTO): void {
+  const totals = computeMatrixRowTotals(row.cells);
+  const setText = (key: string, val: number) => {
+    const el = container.querySelector(`[data-rc="${row.id}|${key}"]`);
+    if (el) el.textContent = String(val);
+  };
+  setText('H', totals.H);
+  setText('TK', totals.T + totals.K);
+  setText('S', totals.S);
+  setText('I', totals.I);
+  setText('C', totals.C);
+  setText('A', totals.A);
+  setText('PA', totals.PA);
+  setText('OFF', totals.OFF + totals.L);
+
+  const kpiWrap = container.querySelector('#mx-kpi-grid');
+  if (kpiWrap) kpiWrap.outerHTML = renderKpiStripHtml();
+}
+
+function openCellPopover(
+  anchorBtn: HTMLButtonElement,
+  row: MatrixEmployeeRowDTO,
+  day: number,
+  container: HTMLElement,
+  callbacks: MatrixHostCallbacks
+): void {
+  closePopover();
+  const data = mxState.data;
+  if (!data) return;
+  if (data.isLocked) {
+    showToast(`Periode ${data.month} sedang dikunci. Buka kunci di Pengaturan Workforce terlebih dahulu.`, 'warn');
+    return;
+  }
+
+  const iso = `${data.month}-${String(day).padStart(2, '0')}`;
+  const existing = row.cells[day] || null;
+  const pop = document.createElement('div');
+  pop.className = 'mx-popover';
+  pop.innerHTML = `
+    <div class="mx-popover-head">
+      <strong>${esc(row.fullName)}</strong>
+      ${esc(row.employeeId)} · ${esc(getShortDateHeader(data.month, day))} (${esc(getDowLabel(data.month, day).label)})${existing ? ` · Saat ini: <b>${esc(existing.code)}</b>` : ''}
+    </div>
+    <div class="mx-popover-grid">
+      ${ATTENDANCE_STATUSES.map((st) => {
+        const m = ATTENDANCE_STATUS_META[st];
+        return `<button type="button" class="mx-pick-btn ${m.cellClass}" data-pick-st="${st}"><span class="mx-pick-code">${esc(m.code)}</span><span>${esc(m.label)}</span></button>`;
+      }).join('')}
+      <button type="button" class="mx-pick-btn mx-pick-clear" data-pick-st="__CLEAR__">Kosongkan Status</button>
+    </div>
+  `;
+
+  document.body.appendChild(pop);
+  activePopover = pop;
+
+  // Smart positioning within viewport
+  const rect = anchorBtn.getBoundingClientRect();
+  const popW = 248;
+  const popH = 260;
+  let left = rect.left;
+  let top = rect.bottom + 4;
+  if (left + popW > window.innerWidth - 8) left = Math.max(8, window.innerWidth - popW - 8);
+  if (top + popH > window.innerHeight - 8) top = Math.max(8, rect.top - popH - 4);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+
+  pop.querySelectorAll('[data-pick-st]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const pickedRaw = btn.getAttribute('data-pick-st') || '';
+      const nextStatus: AttendanceStatus | null = pickedRaw === '__CLEAR__' ? null : (pickedRaw as AttendanceStatus);
+      closePopover();
+
+      // Optimistic cell update (saves ONLY this single cell to server!)
+      const prevCell = row.cells[day] ? { ...row.cells[day] } : null;
+      anchorBtn.classList.add('saving');
+      if (nextStatus === null) {
+        delete row.cells[day];
+        anchorBtn.className = 'mx-cell-btn saving';
+        anchorBtn.textContent = '';
+      } else {
+        const meta = ATTENDANCE_STATUS_META[nextStatus];
+        row.cells[day] = {
+          id: prevCell?.id || 'pending',
+          status: nextStatus,
+          code: meta.code,
+          checkInTime: prevCell?.checkInTime || null,
+          checkOutTime: prevCell?.checkOutTime || null,
+          lateMinutes: prevCell?.lateMinutes || 0,
+          notes: prevCell?.notes || '',
+        };
+        anchorBtn.className = `mx-cell-btn ${meta.cellClass} saving`;
+        anchorBtn.textContent = meta.code;
+      }
+      updateRowRecapAndKpis(container, row);
+
+      try {
+        const res = await setAttendanceCell({
+          employeePk: row.id,
+          attendanceDate: iso,
+          status: nextStatus,
+        });
+        if (res.cleared || !res.cell) delete row.cells[day];
+        else row.cells[day] = res.cell;
+        anchorBtn.classList.remove('saving');
+        updateRowRecapAndKpis(container, row);
+      } catch (err: any) {
+        // Revert cell on error
+        if (prevCell) {
+          row.cells[day] = prevCell;
+          const pm = ATTENDANCE_STATUS_META[prevCell.status];
+          anchorBtn.className = `mx-cell-btn ${pm.cellClass}`;
+          anchorBtn.textContent = pm.code;
+        } else {
+          delete row.cells[day];
+          anchorBtn.className = 'mx-cell-btn';
+          anchorBtn.textContent = '';
+        }
+        updateRowRecapAndKpis(container, row);
+        showToast(err?.message || 'Gagal menyimpan status absensi.', 'err');
+      }
+    });
+  });
+
+  const onOutside = (ev: MouseEvent) => {
+    const t = ev.target as Node;
+    if (activePopover && !activePopover.contains(t) && t !== anchorBtn) closePopover();
+  };
+  const onKey = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape') closePopover();
+  };
+  setTimeout(() => {
+    document.addEventListener('click', onOutside);
+    document.addEventListener('keydown', onKey);
+  }, 0);
+  docClickCleanup = () => {
+    document.removeEventListener('click', onOutside);
+    document.removeEventListener('keydown', onKey);
+  };
+}
+
+function openBulkFillModal(container: HTMLElement, callbacks: MatrixHostCallbacks): void {
+  const data = mxState.data;
+  if (!data || !data.rows.length) {
+    showToast('Tidak ada karyawan untuk diisi massal.', 'warn');
+    return;
+  }
+  if (data.isLocked) {
+    showToast(`Periode ${data.month} sedang dikunci.`, 'warn');
+    return;
+  }
+  const hasSelected = mxState.selectedIds.size > 0;
+  const maxDay = data.daysInMonth;
+  const defDay = String(Math.min(mxState.activeDay, maxDay)).padStart(2, '0');
+  const defIso = `${data.month}-${defDay}`;
+
+  const modal = callbacks.onOpenModal(
+    `<div class="ot-modal-head"><h3>Isi Massal Absensi Bulanan</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
+     <form id="mx-bulk-form"><div class="ot-modal-body">
+       <div class="ot-field"><label>Target Karyawan</label><select class="ot-select" id="mx-bf-scope">
+         ${hasSelected ? `<option value="selected">Karyawan Tercentang (${mxState.selectedIds.size} orang)</option>` : ''}
+         <option value="filtered">Semua Karyawan Sesuai Filter Aktif (${data.rows.length} orang)</option>
+       </select></div>
+       <div class="ot-form-grid-2">
+         <div class="ot-field"><label>Dari Tanggal</label><input type="date" class="ot-input" id="mx-bf-from" value="${esc(defIso)}" required /></div>
+         <div class="ot-field"><label>Sampai Tanggal</label><input type="date" class="ot-input" id="mx-bf-to" value="${esc(defIso)}" required /></div>
+       </div>
+       <div class="ot-field"><label>Status yang Diterapkan</label><select class="ot-select" id="mx-bf-status">
+         ${ATTENDANCE_STATUSES.map((st) => `<option value="${st}">${esc(ATTENDANCE_STATUS_META[st].code)} — ${esc(ATTENDANCE_STATUS_META[st].label)}</option>`).join('')}
+         <option value="__CLEAR__">Kosongkan Status</option>
+       </select></div>
+       <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+         <input type="checkbox" id="mx-bf-overwrite" />
+         <span>Timpa sel yang <strong>sudah memiliki status</strong> (kosongkan agar hanya mengisi sel kosong)</span>
+       </label>
+       <div class="ot-field"><label>Alasan / Catatan (Opsional)</label><input class="ot-input" id="mx-bf-reason" placeholder="Mis. Jadwal OFF Regu C" /></div>
+     </div>
+     <div class="ot-modal-foot"><button type="button" class="ot-btn" data-ot-close>Batal</button><button type="submit" class="ot-btn ot-btn-primary">Terapkan Massal</button></div></form>`
+  );
+
+  modal.querySelector('#mx-bulk-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const scope = (modal.querySelector('#mx-bf-scope') as HTMLSelectElement).value;
+    const fromIso = (modal.querySelector('#mx-bf-from') as HTMLInputElement).value;
+    const toIso = (modal.querySelector('#mx-bf-to') as HTMLInputElement).value;
+    const stRaw = (modal.querySelector('#mx-bf-status') as HTMLSelectElement).value;
+    const overwriteExisting = (modal.querySelector('#mx-bf-overwrite') as HTMLInputElement).checked;
+    const reason = (modal.querySelector('#mx-bf-reason') as HTMLInputElement).value.trim();
+
+    if (!fromIso || !toIso || fromIso > toIso) {
+      showToast('Rentang tanggal tidak valid.', 'warn');
+      return;
+    }
+    const dates: string[] = [];
+    const start = new Date(`${fromIso}T00:00:00Z`);
+    const end = new Date(`${toIso}T00:00:00Z`);
+    for (let dt = new Date(start); dt <= end && dates.length < 31; dt.setUTCDate(dt.getUTCDate() + 1)) {
+      dates.push(dt.toISOString().slice(0, 10));
+    }
+    const targetIds = scope === 'selected' ? Array.from(mxState.selectedIds) : data.rows.map((r) => r.id);
+    const confirmMsg = `Terapkan status ${stRaw === '__CLEAR__' ? 'KOSONG' : stRaw} untuk ${targetIds.length} karyawan pada ${dates.length} tanggal?${overwriteExisting ? '\n\nPERINGATAN: Status yang sudah ada AKAN DITIMPA.' : '\n\nSel yang sudah terisi tidak akan diubah.'}`;
+    if (!window.confirm(confirmMsg)) return;
+
+    try {
+      const res = await bulkSetAttendance({
+        employeePks: targetIds,
+        dates,
+        status: stRaw === '__CLEAR__' ? null : (stRaw as AttendanceStatus),
+        overwriteExisting,
+        reason,
+      });
+      callbacks.onCloseModal();
+      showToast(`Input massal selesai: ${res.updatedCount} disimpan, ${res.skippedCount} dilewati.`, 'ok');
+      mountAttendanceMatrix(container, callbacks, true);
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal menerapkan input massal.', 'err');
+    }
+  });
+}
+
+function buildMatrixExportAoA(data: AttendanceMatrixDTO): Array<Array<string | number>> {
+  const days = Array.from({ length: data.daysInMonth }, (_, i) => i + 1);
+  const header = [
+    'NO EMPLOYEE', 'PIC INVENTORY', 'REGU', 'JOB', 'SITE',
+    ...days.map((d) => getShortDateHeader(data.month, d)),
+    'H', 'T/K', 'S', 'I', 'C', 'A', 'PA', 'OFF/L',
+  ];
+  const rows: Array<Array<string | number>> = [header];
+  for (const r of data.rows) {
+    const totals = computeMatrixRowTotals(r.cells);
+    rows.push([
+      r.employeeId, r.fullName, r.team, r.position, r.site,
+      ...days.map((d) => r.cells[d]?.code || ''),
+      totals.H, totals.T + totals.K, totals.S, totals.I, totals.C, totals.A, totals.PA, totals.OFF + totals.L,
+    ]);
+  }
+  return rows;
+}
+
+function bindMatrixEvents(container: HTMLElement, callbacks: MatrixHostCallbacks): void {
+  container.querySelector('#mx-retry')?.addEventListener('click', () => mountAttendanceMatrix(container, callbacks));
+  container.querySelector('#mx-prev-mo')?.addEventListener('click', () => {
+    mxState.month = shiftMonth(mxState.month, -1);
+    mountAttendanceMatrix(container, callbacks);
+  });
+  container.querySelector('#mx-next-mo')?.addEventListener('click', () => {
+    mxState.month = shiftMonth(mxState.month, 1);
+    mountAttendanceMatrix(container, callbacks);
+  });
+  container.querySelector('#mx-month')?.addEventListener('change', (e) => {
+    const val = (e.target as HTMLInputElement).value;
+    if (/^\d{4}-\d{2}$/.test(val)) {
+      mxState.month = val;
+      mxState.activeDay = Math.min(mxState.activeDay, getDaysInMonth(val));
+      mountAttendanceMatrix(container, callbacks);
+    }
+  });
+  container.querySelector('#mx-team')?.addEventListener('change', (e) => {
+    mxState.team = (e.target as HTMLSelectElement).value;
+    mountAttendanceMatrix(container, callbacks);
+  });
+  container.querySelector('#mx-job')?.addEventListener('change', (e) => {
+    mxState.job = (e.target as HTMLSelectElement).value;
+    mountAttendanceMatrix(container, callbacks);
+  });
+  container.querySelector('#mx-site')?.addEventListener('change', (e) => {
+    mxState.site = (e.target as HTMLSelectElement).value;
+    mountAttendanceMatrix(container, callbacks);
+  });
+  container.querySelector('#mx-sort')?.addEventListener('change', (e) => {
+    const [by, dir] = (e.target as HTMLSelectElement).value.split(':');
+    mxState.sortBy = by as MatrixState['sortBy'];
+    mxState.sortDir = (dir === 'desc' ? 'desc' : 'asc');
+    mountAttendanceMatrix(container, callbacks);
+  });
+  container.querySelector('#mx-active-day')?.addEventListener('change', (e) => {
+    mxState.activeDay = Number((e.target as HTMLSelectElement).value) || 1;
+    renderMatrixView(container, callbacks);
+  });
+  container.querySelector('#mx-q')?.addEventListener('input', (e) => {
+    mxState.q = (e.target as HTMLInputElement).value.trim();
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => mountAttendanceMatrix(container, callbacks), 300);
+  });
+  container.querySelectorAll('[data-mx-th-day]').forEach((th) => {
+    th.addEventListener('click', () => {
+      mxState.activeDay = Number(th.getAttribute('data-mx-th-day')) || 1;
+      renderMatrixView(container, callbacks);
+    });
+  });
+
+  // Checkboxes for bulk selection
+  container.querySelector('#mx-chk-all')?.addEventListener('change', (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    if (mxState.data) {
+      for (const r of mxState.data.rows) {
+        if (checked) mxState.selectedIds.add(r.id);
+        else mxState.selectedIds.delete(r.id);
+      }
+    }
+    renderMatrixView(container, callbacks);
+  });
+  container.querySelectorAll('[data-mx-chk]').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      const id = chk.getAttribute('data-mx-chk') || '';
+      if ((chk as HTMLInputElement).checked) mxState.selectedIds.add(id);
+      else mxState.selectedIds.delete(id);
+      const bulkBtn = container.querySelector('#mx-bulk-btn');
+      if (bulkBtn) bulkBtn.textContent = `Isi Massal${mxState.selectedIds.size ? ` (${mxState.selectedIds.size})` : ''}`;
+    });
+  });
+
+  // Direct cell click -> Status Picker Popover
+  container.querySelectorAll('[data-mx-cell]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [empId, dayStr] = (btn.getAttribute('data-mx-cell') || '').split('|');
+      const row = mxState.data?.rows.find((r) => r.id === empId);
+      const day = Number(dayStr);
+      if (row && day >= 1) openCellPopover(btn as HTMLButtonElement, row, day, container, callbacks);
+    });
+  });
+
+  // Employee History drawer click
+  container.querySelectorAll('[data-mx-hist]').forEach((btn) => {
+    btn.addEventListener('click', () => callbacks.onOpenHistory(btn.getAttribute('data-mx-hist') || ''));
+  });
+
+  // Bulk Fill, Exports & Print
+  container.querySelector('#mx-bulk-btn')?.addEventListener('click', () => openBulkFillModal(container, callbacks));
+  container.querySelector('#mx-xlsx-btn')?.addEventListener('click', () => {
+    if (!mxState.data || typeof window.XLSX === 'undefined') {
+      showToast('Pustaka Excel (SheetJS) belum termuat.', 'err');
+      return;
+    }
+    const wb = window.XLSX.utils.book_new();
+    const ws = window.XLSX.utils.aoa_to_sheet(buildMatrixExportAoA(mxState.data));
+    window.XLSX.utils.book_append_sheet(wb, ws, `Absensi-${mxState.data.month}`);
+    window.XLSX.writeFile(wb, `Absensi-Matrix-${mxState.data.month}.xlsx`);
+    showToast(`Excel Absensi ${mxState.data.month} diunduh.`, 'ok');
+  });
+  container.querySelector('#mx-csv-btn')?.addEventListener('click', () => {
+    if (!mxState.data) return;
+    const csv = '\uFEFF' + buildMatrixExportAoA(mxState.data).map((row) => row.map(csvSafeCell).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Absensi-Matrix-${mxState.data.month}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`CSV Absensi ${mxState.data.month} diunduh.`, 'ok');
+  });
+  container.querySelector('#mx-print-btn')?.addEventListener('click', () => {
+    document.body.classList.add('printing-overtime');
+    const clean = () => {
+      document.body.classList.remove('printing-overtime');
+      window.removeEventListener('afterprint', clean);
+    };
+    window.addEventListener('afterprint', clean);
+    window.print();
+  });
+}

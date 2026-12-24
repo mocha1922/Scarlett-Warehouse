@@ -23,6 +23,7 @@ import {
   type DisciplineStage,
 } from '../core/workforce.ts';
 import { fetchOvertimeAccess, fetchOvertimeEmployees, startOvertimeLiveWatcher } from '../services/overtimeApi.ts';
+import { cleanupAttendanceMatrix, mountAttendanceMatrix } from './workforceMatrix.ts';
 import {
   correctAttendance,
   createAttendance,
@@ -81,6 +82,7 @@ let stopWfWatcher: (() => void) | null = null;
 let seq = 0;
 
 function clearRuntime(): void {
+  cleanupAttendanceMatrix();
   if (abortCtrl) { abortCtrl.abort(); abortCtrl = null; }
   if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
   if (stopWfWatcher) { stopWfWatcher(); stopWfWatcher = null; }
@@ -137,6 +139,14 @@ function emptyHtml(title: string, desc: string): string {
   return `<div class="ot-state-box"><h3>${esc(title)}</h3><p>${esc(desc)}</p></div>`;
 }
 
+function getMatrixCallbacks() {
+  return {
+    onOpenHistory: (empId: string) => void openEmployeeHistoryModal(empId),
+    onOpenModal: (html: string, wide?: boolean) => openWfModal(html, wide),
+    onCloseModal: () => closeWfModal(),
+  };
+}
+
 export function renderWorkforceSection(root: HTMLElement, section: WorkforceSection): void {
   wfState.section = section;
   clearRuntime();
@@ -160,6 +170,13 @@ export function renderWorkforceSection(root: HTMLElement, section: WorkforceSect
             clearRuntime();
             return;
           }
+          if (wfState.section === 'absensi') {
+            const host = root.querySelector('#wf-matrix-host') as HTMLElement | null;
+            if (host) {
+              mountAttendanceMatrix(host, getMatrixCallbacks(), true);
+              return;
+            }
+          }
           void loadSection(root);
         },
       });
@@ -168,6 +185,21 @@ export function renderWorkforceSection(root: HTMLElement, section: WorkforceSect
 }
 
 async function loadSection(root: HTMLElement): Promise<void> {
+  if (wfState.section === 'absensi') {
+    root.innerHTML = `<div class="ot-shell">
+      <div class="ot-header">
+        <div>
+          <h2 class="ot-header-title">Absensi Karyawan</h2>
+          <div class="ot-header-meta"><span>Tabel absensi bulanan interaktif — klik sel tanggal untuk mengisi atau mengubah status langsung</span></div>
+        </div>
+      </div>
+      <div id="wf-matrix-host"></div>
+    </div>`;
+    const host = root.querySelector('#wf-matrix-host') as HTMLElement;
+    mountAttendanceMatrix(host, getMatrixCallbacks());
+    return;
+  }
+
   const mySeq = ++seq;
   if (abortCtrl) abortCtrl.abort();
   const ctrl = new AbortController();
@@ -178,26 +210,6 @@ async function loadSection(root: HTMLElement): Promise<void> {
   try {
     if (wfState.section === 'dashboard') {
       wfState.dashboard = await fetchWorkforceDashboard(ctrl.signal);
-    } else if (wfState.section === 'absensi') {
-      const [attRes, empRes] = await Promise.all([
-        fetchAttendance(
-          {
-            from: wfState.attFrom,
-            to: wfState.attTo,
-            team: wfState.attTeam,
-            status: wfState.attStatus,
-            q: wfState.attQ,
-            page: wfState.attPage,
-            limit: 25,
-          },
-          ctrl.signal
-        ),
-        wfState.employees.length
-          ? Promise.resolve({ revision: 0, items: wfState.employees })
-          : fetchOvertimeEmployees({ status: 'active' }, ctrl.signal),
-      ]);
-      wfState.attData = attRes;
-      wfState.employees = empRes.items;
     } else if (wfState.section === 'sp') {
       const [spRes, empRes] = await Promise.all([
         fetchDiscipline(wfState.spMonth, ctrl.signal),

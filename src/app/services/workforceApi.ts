@@ -1,10 +1,12 @@
 import type { OvertimeTeam } from '../core/overtime.ts';
 import type {
+  AttendanceMatrixDTO,
   AttendanceRecordDTO,
   AttendanceStatus,
   DisciplineRecommendationDTO,
   DisciplineRecordDTO,
   DisciplineStage,
+  MatrixCellDTO,
   WorkforceHolidayDTO,
   WorkforcePeriodLockDTO,
   WorkforcePolicyDTO,
@@ -75,6 +77,35 @@ export interface WorkforceDashboardDTO {
 
 export function fetchWorkforceDashboard(signal?: AbortSignal): Promise<WorkforceDashboardDTO> {
   return reqJson('/api/workforce/dashboard', { signal });
+}
+
+export function fetchAttendanceMatrix(
+  params: { month: string; team?: string; job?: string; site?: string; q?: string; sortBy?: string; sortDir?: string },
+  signal?: AbortSignal
+): Promise<AttendanceMatrixDTO> {
+  return reqJson('/api/workforce/attendance/matrix' + qs(params), { signal });
+}
+
+export function setAttendanceCell(payload: {
+  employeePk: string;
+  attendanceDate: string;
+  status: AttendanceStatus | null;
+  checkInTime?: string | null;
+  checkOutTime?: string | null;
+  notes?: string;
+  reason?: string;
+}): Promise<{ ok: boolean; cleared: boolean; cell: MatrixCellDTO | null }> {
+  return reqJson('/api/workforce/attendance/cell', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export function bulkSetAttendance(payload: {
+  employeePks: string[];
+  dates: string[];
+  status: AttendanceStatus | null;
+  overwriteExisting: boolean;
+  reason?: string;
+}): Promise<{ ok: boolean; updatedCount: number; skippedCount: number }> {
+  return reqJson('/api/workforce/attendance/bulk', { method: 'POST', body: JSON.stringify(payload) });
 }
 
 export function fetchAttendance(

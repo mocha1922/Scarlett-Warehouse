@@ -4,6 +4,7 @@ import {
   DEFAULT_WORKFORCE_POLICY,
   calculateEarlyDepartureMinutes,
   calculateLatenessMinutes,
+  computeMatrixRowTotals,
   evaluateAttendanceStatus,
   formatTimeHHMM,
   recommendDisciplineStage,
@@ -110,4 +111,29 @@ test('discipline recommendation ladder follows policy thresholds without auto-is
     }),
     'SP3'
   );
+});
+
+test('matrix monthly totals include KESIANGAN and never count OFF/LIBUR as Alpha', () => {
+  const totals = computeMatrixRowTotals({
+    1: { status: 'HADIR' },
+    2: { status: 'TERLAMBAT' },
+    3: { status: 'KESIANGAN' },
+    4: { status: 'SAKIT' },
+    5: { status: 'IZIN' },
+    6: { status: 'CUTI' },
+    7: { status: 'PULANG_AWAL' },
+    8: { status: 'OFF' },
+    9: { status: 'LIBUR' },
+  });
+  assert.equal(totals.H, 1);
+  assert.equal(totals.T, 1);
+  assert.equal(totals.K, 1);
+  assert.equal(totals.S, 1);
+  assert.equal(totals.I, 1);
+  assert.equal(totals.C, 1);
+  assert.equal(totals.PA, 1);
+  assert.equal(totals.OFF, 1);
+  assert.equal(totals.L, 1);
+  assert.equal(totals.A, 0);
+  assert.equal(totals.filled, 9);
 });

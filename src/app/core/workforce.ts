@@ -3,6 +3,7 @@ import type { OvertimeTeam } from './overtime.ts';
 export type AttendanceStatus =
   | 'HADIR'
   | 'TERLAMBAT'
+  | 'KESIANGAN'
   | 'IZIN'
   | 'SAKIT'
   | 'CUTI'
@@ -14,8 +15,9 @@ export type AttendanceStatus =
 export const ATTENDANCE_STATUSES: readonly AttendanceStatus[] = [
   'HADIR',
   'TERLAMBAT',
-  'IZIN',
+  'KESIANGAN',
   'SAKIT',
+  'IZIN',
   'CUTI',
   'ALPHA',
   'PULANG_AWAL',
@@ -25,18 +27,93 @@ export const ATTENDANCE_STATUSES: readonly AttendanceStatus[] = [
 
 export const ATTENDANCE_STATUS_META: Record<
   AttendanceStatus,
-  { label: string; badgeClass: string; countsAsPresent: boolean; countsAsViolationBase: boolean }
+  {
+    code: string;
+    label: string;
+    badgeClass: string;
+    cellClass: string;
+    countsAsPresent: boolean;
+    countsAsViolationBase: boolean;
+  }
 > = {
-  HADIR: { label: 'Hadir', badgeClass: 'ot-status-ok', countsAsPresent: true, countsAsViolationBase: true },
-  TERLAMBAT: { label: 'Terlambat', badgeClass: 'ot-status-warn', countsAsPresent: true, countsAsViolationBase: true },
-  PULANG_AWAL: { label: 'Pulang Awal', badgeClass: 'ot-status-warn', countsAsPresent: true, countsAsViolationBase: true },
-  IZIN: { label: 'Izin', badgeClass: 'ot-status-info', countsAsPresent: false, countsAsViolationBase: false },
-  SAKIT: { label: 'Sakit', badgeClass: 'ot-status-info', countsAsPresent: false, countsAsViolationBase: false },
-  CUTI: { label: 'Cuti', badgeClass: 'ot-status-neutral', countsAsPresent: false, countsAsViolationBase: false },
-  ALPHA: { label: 'Alpha', badgeClass: 'ot-status-err', countsAsPresent: false, countsAsViolationBase: true },
-  OFF: { label: 'OFF', badgeClass: 'ot-status-neutral', countsAsPresent: false, countsAsViolationBase: false },
-  LIBUR: { label: 'Libur', badgeClass: 'ot-status-neutral', countsAsPresent: false, countsAsViolationBase: false },
+  HADIR: { code: 'H', label: 'Hadir', badgeClass: 'ot-status-ok', cellClass: 'mx-c-h', countsAsPresent: true, countsAsViolationBase: true },
+  TERLAMBAT: { code: 'T', label: 'Terlambat', badgeClass: 'ot-status-warn', cellClass: 'mx-c-t', countsAsPresent: true, countsAsViolationBase: true },
+  KESIANGAN: { code: 'K', label: 'Kesiangan', badgeClass: 'ot-status-warn', cellClass: 'mx-c-k', countsAsPresent: true, countsAsViolationBase: true },
+  SAKIT: { code: 'S', label: 'Sakit', badgeClass: 'ot-status-info', cellClass: 'mx-c-s', countsAsPresent: false, countsAsViolationBase: false },
+  IZIN: { code: 'I', label: 'Izin', badgeClass: 'ot-status-info', cellClass: 'mx-c-i', countsAsPresent: false, countsAsViolationBase: false },
+  CUTI: { code: 'C', label: 'Cuti', badgeClass: 'ot-status-neutral', cellClass: 'mx-c-c', countsAsPresent: false, countsAsViolationBase: false },
+  ALPHA: { code: 'A', label: 'Alpha', badgeClass: 'ot-status-err', cellClass: 'mx-c-a', countsAsPresent: false, countsAsViolationBase: true },
+  PULANG_AWAL: { code: 'PA', label: 'Pulang Awal', badgeClass: 'ot-status-warn', cellClass: 'mx-c-pa', countsAsPresent: true, countsAsViolationBase: true },
+  OFF: { code: 'OFF', label: 'Jadwal Libur', badgeClass: 'ot-status-neutral', cellClass: 'mx-c-off', countsAsPresent: false, countsAsViolationBase: false },
+  LIBUR: { code: 'L', label: 'Libur Nasional', badgeClass: 'ot-status-neutral', cellClass: 'mx-c-l', countsAsPresent: false, countsAsViolationBase: false },
 };
+
+export interface MatrixCellDTO {
+  id: string;
+  status: AttendanceStatus;
+  code: string;
+  checkInTime: string | null;
+  checkOutTime: string | null;
+  lateMinutes: number;
+  notes: string;
+}
+
+export interface MatrixEmployeeRowDTO {
+  id: string;
+  employeeId: string;
+  fullName: string;
+  team: OvertimeTeam;
+  position: string;
+  site: string;
+  status: string;
+  cells: Record<number, MatrixCellDTO>; // day 1..31 -> cell
+}
+
+export interface AttendanceMatrixDTO {
+  month: string;
+  daysInMonth: number;
+  isLocked: boolean;
+  holidays: Array<{ holidayDate: string; description: string }>;
+  filterOptions: { jobs: string[]; sites: string[] };
+  rows: MatrixEmployeeRowDTO[];
+}
+
+export interface AttendanceRowTotals {
+  H: number;
+  T: number;
+  K: number;
+  S: number;
+  I: number;
+  C: number;
+  A: number;
+  PA: number;
+  OFF: number;
+  L: number;
+  filled: number;
+}
+
+export function computeMatrixRowTotals(
+  cells: Record<number, Pick<MatrixCellDTO, 'status'>>
+): AttendanceRowTotals {
+  const out: AttendanceRowTotals = { H: 0, T: 0, K: 0, S: 0, I: 0, C: 0, A: 0, PA: 0, OFF: 0, L: 0, filled: 0 };
+  for (const cell of Object.values(cells || {})) {
+    if (!cell?.status) continue;
+    out.filled += 1;
+    switch (cell.status) {
+      case 'HADIR': out.H += 1; break;
+      case 'TERLAMBAT': out.T += 1; break;
+      case 'KESIANGAN': out.K += 1; break;
+      case 'SAKIT': out.S += 1; break;
+      case 'IZIN': out.I += 1; break;
+      case 'CUTI': out.C += 1; break;
+      case 'ALPHA': out.A += 1; break;
+      case 'PULANG_AWAL': out.PA += 1; break;
+      case 'OFF': out.OFF += 1; break;
+      case 'LIBUR': out.L += 1; break;
+    }
+  }
+  return out;
+}
 
 export type DisciplineStage =
   | 'PERINGATAN_AWAL'
@@ -240,7 +317,7 @@ export function evaluateAttendanceStatus(params: {
   earlyLeaveMinutes: number;
   isIncomplete: boolean;
 } {
-  const nonWorkingStatuses: AttendanceStatus[] = ['IZIN', 'SAKIT', 'CUTI', 'OFF', 'LIBUR', 'ALPHA'];
+  const nonWorkingStatuses: AttendanceStatus[] = ['IZIN', 'SAKIT', 'CUTI', 'OFF', 'LIBUR', 'ALPHA', 'KESIANGAN'];
   if (params.explicitStatus && nonWorkingStatuses.includes(params.explicitStatus)) {
     return {
       status: params.explicitStatus,

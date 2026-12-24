@@ -18,17 +18,20 @@ import {
 } from '../src/app/core/overtime.ts';
 import {
   ATTENDANCE_STATUSES,
+  ATTENDANCE_STATUS_META,
   DEFAULT_WORKFORCE_POLICY,
   DISCIPLINE_STAGES,
   addDaysToIso,
   evaluateAttendanceStatus,
   formatTimeHHMM,
   recommendDisciplineStage,
+  type AttendanceMatrixDTO,
   type AttendanceRecordDTO,
   type AttendanceStatus,
   type DisciplineRecommendationDTO,
   type DisciplineRecordDTO,
   type DisciplineStage,
+  type MatrixEmployeeRowDTO,
   type WorkforceHolidayDTO,
   type WorkforcePeriodLockDTO,
   type WorkforcePolicyDTO,
@@ -106,7 +109,7 @@ const WORKFORCE_DDL_STATEMENTS: readonly string[] = [
     tolerance_minutes INTEGER NOT NULL DEFAULT 5,
     check_in_time VARCHAR(5) NULL,
     check_out_time VARCHAR(5) NULL,
-    status VARCHAR(20) NOT NULL CHECK (status IN ('HADIR','TERLAMBAT','IZIN','SAKIT','CUTI','ALPHA','PULANG_AWAL','OFF','LIBUR')),
+    status VARCHAR(20) NOT NULL CHECK (status IN ('HADIR','TERLAMBAT','KESIANGAN','IZIN','SAKIT','CUTI','ALPHA','PULANG_AWAL','OFF','LIBUR')),
     late_minutes INTEGER NOT NULL DEFAULT 0,
     early_leave_minutes INTEGER NOT NULL DEFAULT 0,
     is_incomplete BOOLEAN NOT NULL DEFAULT FALSE,
@@ -169,6 +172,8 @@ const WORKFORCE_DDL_STATEMENTS: readonly string[] = [
   `CREATE TRIGGER trg_guard_wf_shifts_super_admin BEFORE INSERT OR UPDATE OR DELETE ON workforce_shifts FOR EACH ROW EXECUTE FUNCTION sgp_guard_workforce_super_admin()`,
   `DROP TRIGGER IF EXISTS trg_guard_wf_holidays_super_admin ON workforce_holidays`,
   `CREATE TRIGGER trg_guard_wf_holidays_super_admin BEFORE INSERT OR UPDATE OR DELETE ON workforce_holidays FOR EACH ROW EXECUTE FUNCTION sgp_guard_workforce_super_admin()`,
+  `ALTER TABLE attendance_records DROP CONSTRAINT IF EXISTS attendance_records_status_check`,
+  `ALTER TABLE attendance_records ADD CONSTRAINT attendance_records_status_check CHECK (status IN ('HADIR','TERLAMBAT','KESIANGAN','IZIN','SAKIT','CUTI','ALPHA','PULANG_AWAL','OFF','LIBUR'))`,
 ];
 
 async function runWorkforceSchemaInit(pool: Pool): Promise<void> {
@@ -457,7 +462,7 @@ async function computeDisciplineRecommendations(
               ARRAY_AGG(attendance_date ORDER BY attendance_date ASC) AS late_dates
        FROM attendance_records
        WHERE attendance_date >= $1::date AND attendance_date <= $2::date
-         AND late_minutes > 0
+         AND (late_minutes > 0 OR status IN ('TERLAMBAT','KESIANGAN'))
          AND status NOT IN ('OFF','LIBUR','CUTI','IZIN','SAKIT')
        GROUP BY employee_pk`,
       [from, to]
@@ -682,8 +687,8 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
       const attByEmp = new Map<string, AttendanceRecordDTO>();
       for (const a of attToday) attByEmp.set(a.employeePk, a);
 
-      const presentToday = attToday.filter((a) => ['HADIR', 'TERLAMBAT', 'PULANG_AWAL'].includes(a.status)).length;
-      const lateToday = attToday.filter((a) => a.lateMinutes > 0 || a.status === 'TERLAMBAT');
+      const presentToday = attToday.filter((a) => ['HADIR', 'TERLAMBAT', 'KESIANGAN', 'PULANG_AWAL'].includes(a.status)).length;
+      const lateToday = attToday.filter((a) => a.lateMinutes > 0 || a.status === 'TERLAMBAT' || a.status === 'KESIANGAN');
       const incompleteToday = attToday.filter((a) => a.isIncomplete);
       const potentialAlpha = isHolidayToday
         ? []
@@ -745,7 +750,335 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
     })
   );
 
-  // 2. Attendance CRUD
+  // 2A. Matrix Attendance Spreadsheet (loads ONLY active month range!)
+  app.get(
+    '/api/workforce/attendance/matrix',
+    wrap(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { pool } = await requireSuperAdmin(req);
+      const monthRaw = String(req.query.month || '').trim();
+      const month = isValidYearMonth(monthRaw) ? monthRaw : getCurrentWibYearMonth();
+      const daysInMonth = getDaysInMonth(month);
+      const from = `${month}-01`;
+      const to = `${month}-${String(daysInMonth).padStart(2, '0')}`;
+      const team = normalizeOvertimeTeam(req.query.team);
+      const job = String(req.query.job || '').trim();
+      const site = String(req.query.site || '').trim();
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const sortByRaw = String(req.query.sortBy || 'name').trim().toLowerCase();
+      const sortDir = String(req.query.sortDir || 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC';
+
+      const sortExpr =
+        sortByRaw === 'id'
+          ? 'employee_id'
+          : sortByRaw === 'team'
+            ? 'team'
+            : sortByRaw === 'site'
+              ? 'site'
+              : 'full_name';
+
+      const empConds: string[] = [`status = 'active'`];
+      const empVals: unknown[] = [];
+      if (team) { empVals.push(team); empConds.push(`team = $${empVals.length}`); }
+      if (job && job !== 'ALL') { empVals.push(job); empConds.push(`position = $${empVals.length}`); }
+      if (site && site !== 'ALL') { empVals.push(site); empConds.push(`site = $${empVals.length}`); }
+      if (q) {
+        empVals.push(`%${q}%`);
+        empConds.push(`(LOWER(full_name) LIKE $${empVals.length} OR LOWER(employee_id) LIKE $${empVals.length})`);
+      }
+
+      const [empRes, attRes, holRes, lockRes, jobsRes, sitesRes] = await Promise.all([
+        pool.query<Record<string, unknown>>(
+          `SELECT id, employee_id, full_name, team, position, site, status
+           FROM employees
+           WHERE ${empConds.join(' AND ')}
+           ORDER BY ${sortExpr} ${sortDir}, full_name ASC
+           LIMIT 500`,
+          empVals
+        ),
+        pool.query<Record<string, unknown>>(
+          `SELECT id, employee_pk, attendance_date, status, check_in_time, check_out_time, late_minutes, notes
+           FROM attendance_records
+           WHERE attendance_date >= $1::date AND attendance_date <= $2::date`,
+          [from, to]
+        ),
+        pool.query<Record<string, unknown>>(
+          `SELECT holiday_date, description FROM workforce_holidays
+           WHERE holiday_date >= $1::date AND holiday_date <= $2::date
+           ORDER BY holiday_date ASC`,
+          [from, to]
+        ),
+        pool.query<{ is_locked: boolean }>(
+          `SELECT is_locked FROM workforce_period_locks WHERE period_month = $1 LIMIT 1`,
+          [month]
+        ),
+        pool.query<{ position: string }>(`SELECT DISTINCT position FROM employees WHERE status = 'active' AND position <> '' ORDER BY position ASC`),
+        pool.query<{ site: string }>(`SELECT DISTINCT site FROM employees WHERE status = 'active' AND site <> '' ORDER BY site ASC`),
+      ]);
+
+      const rowMap = new Map<string, MatrixEmployeeRowDTO>();
+      for (const e of empRes.rows) {
+        const pk = String(e.id);
+        rowMap.set(pk, {
+          id: pk,
+          employeeId: String(e.employee_id),
+          fullName: String(e.full_name),
+          team: normalizeOvertimeTeam(e.team) || 'A',
+          position: String(e.position || ''),
+          site: String(e.site || ''),
+          status: String(e.status || 'active'),
+          cells: {},
+        });
+      }
+
+      for (const a of attRes.rows) {
+        const row = rowMap.get(String(a.employee_pk));
+        if (!row) continue;
+        const dt = fmtDate(a.attendance_date);
+        const dayNum = Number(dt.slice(8, 10));
+        if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > daysInMonth) continue;
+        const st = String(a.status || 'HADIR') as AttendanceStatus;
+        row.cells[dayNum] = {
+          id: String(a.id),
+          status: st,
+          code: ATTENDANCE_STATUS_META[st]?.code || st,
+          checkInTime: a.check_in_time ? String(a.check_in_time) : null,
+          checkOutTime: a.check_out_time ? String(a.check_out_time) : null,
+          lateMinutes: Number(a.late_minutes || 0),
+          notes: String(a.notes || ''),
+        };
+      }
+
+      const payload: AttendanceMatrixDTO = {
+        month,
+        daysInMonth,
+        isLocked: Boolean(lockRes.rows[0]?.is_locked),
+        holidays: holRes.rows.map((h) => ({ holidayDate: fmtDate(h.holiday_date), description: String(h.description || '') })),
+        filterOptions: {
+          jobs: jobsRes.rows.map((j) => String(j.position)),
+          sites: sitesRes.rows.map((s) => String(s.site)),
+        },
+        rows: Array.from(rowMap.values()),
+      };
+      res.json(payload);
+    })
+  );
+
+  // 2B. Single-cell instant upsert / clear (saves ONLY the clicked cell!)
+  app.post(
+    '/api/workforce/attendance/cell',
+    wrap(async (req, res) => {
+      const { auth, pool, actor } = await requireSuperAdmin(req);
+      const cellSchema = z.object({
+        employeePk: z.string().trim().min(1).max(64),
+        attendanceDate: isoDateSchema,
+        status: z.enum(ATTENDANCE_STATUSES as unknown as [AttendanceStatus, ...AttendanceStatus[]]).nullable(),
+        checkInTime: z.string().trim().nullable().optional(),
+        checkOutTime: z.string().trim().nullable().optional(),
+        notes: z.string().trim().max(500).optional(),
+        reason: z.string().trim().max(500).optional(),
+      });
+      const parsed = cellSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data sel absensi tidak valid.' });
+        return;
+      }
+      const d = parsed.data;
+      const result = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
+        await assertPeriodUnlocked(client, d.attendanceDate);
+        const empRes = await client.query<Record<string, unknown>>(`SELECT * FROM employees WHERE id = $1 LIMIT 1`, [d.employeePk]);
+        if (!empRes.rows.length) throw new AppHttpError(404, 'Karyawan tidak ditemukan.');
+        const emp = empRes.rows[0];
+        const exRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM attendance_records WHERE employee_pk = $1 AND attendance_date = $2::date FOR UPDATE`,
+          [d.employeePk, d.attendanceDate]
+        );
+        const before = exRes.rows.length ? mapAttendance(exRes.rows[0]) : null;
+
+        if (d.status === null) {
+          if (before) {
+            await client.query(`DELETE FROM attendance_records WHERE id = $1`, [before.id]);
+            await insertWfAuditInTx(client, {
+              action: 'ATTENDANCE_CLEAR',
+              entityId: before.id,
+              entityLabel: `${before.employeeId} · ${before.employeeName}`,
+              summary: `Kosongkan absensi ${d.attendanceDate}: ${before.status} -> KOSONG`,
+              actorName: actor,
+              before,
+              after: null,
+              reason: d.reason || undefined,
+            });
+          }
+          return { cleared: true, cell: null };
+        }
+
+        const empTeam = normalizeOvertimeTeam(emp.team) || 'A';
+        const shift = await resolveShiftForEmployee(client, emp.shift_id ? String(emp.shift_id) : null, empTeam);
+        const checkIn = d.checkInTime !== undefined ? formatTimeHHMM(d.checkInTime) : before?.checkInTime || null;
+        const checkOut = d.checkOutTime !== undefined ? formatTimeHHMM(d.checkOutTime) : before?.checkOutTime || null;
+        const evalRes = evaluateAttendanceStatus({
+          explicitStatus: d.status,
+          scheduledIn: shift.checkInTime,
+          scheduledOut: shift.checkOutTime,
+          toleranceMinutes: shift.toleranceMinutes,
+          checkInTime: checkIn,
+          checkOutTime: checkOut,
+        });
+        const finalStatus: AttendanceStatus = d.status;
+        const finalNotes = d.notes !== undefined ? d.notes : before?.notes || '';
+        const id = before?.id || `att_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+
+        const up = await client.query<Record<string, unknown>>(
+          `INSERT INTO attendance_records (
+             id, employee_pk, employee_id_snapshot, employee_name_snapshot, position_snapshot, site_snapshot, team_snapshot,
+             attendance_date, shift_id, scheduled_in, scheduled_out, tolerance_minutes,
+             check_in_time, check_out_time, status, late_minutes, early_leave_minutes, is_incomplete,
+             notes, correction_reason, created_by, updated_by
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$21)
+           ON CONFLICT (employee_pk, attendance_date) DO UPDATE
+             SET check_in_time = EXCLUDED.check_in_time,
+                 check_out_time = EXCLUDED.check_out_time,
+                 status = EXCLUDED.status,
+                 late_minutes = EXCLUDED.late_minutes,
+                 early_leave_minutes = EXCLUDED.early_leave_minutes,
+                 is_incomplete = EXCLUDED.is_incomplete,
+                 notes = EXCLUDED.notes,
+                 correction_reason = EXCLUDED.correction_reason,
+                 updated_by = EXCLUDED.updated_by,
+                 updated_at = NOW()
+           RETURNING *`,
+          [
+            id, String(emp.id), String(emp.employee_id), String(emp.full_name), String(emp.position || ''), String(emp.site || ''), empTeam,
+            d.attendanceDate, shift.id, shift.checkInTime, shift.checkOutTime, shift.toleranceMinutes,
+            checkIn, checkOut, finalStatus, evalRes.lateMinutes, evalRes.earlyLeaveMinutes, evalRes.isIncomplete,
+            finalNotes, d.reason || '', actor,
+          ]
+        );
+        const dto = mapAttendance(up.rows[0]);
+        await insertWfAuditInTx(client, {
+          action: before ? 'ATTENDANCE_MATRIX_UPDATE' : 'ATTENDANCE_MATRIX_SET',
+          entityId: dto.id,
+          entityLabel: `${dto.employeeId} · ${dto.employeeName}`,
+          summary: `Absensi ${d.attendanceDate}: ${before?.status || 'KOSONG'} -> ${dto.status}${d.reason ? ' (' + d.reason + ')' : ''}`,
+          actorName: actor,
+          before,
+          after: dto,
+          reason: d.reason || undefined,
+        });
+        return {
+          cleared: false,
+          cell: {
+            id: dto.id,
+            status: dto.status,
+            code: ATTENDANCE_STATUS_META[dto.status]?.code || dto.status,
+            checkInTime: dto.checkInTime,
+            checkOutTime: dto.checkOutTime,
+            lateMinutes: dto.lateMinutes,
+            notes: dto.notes,
+          },
+        };
+      });
+      await notifyWorkforceRevision(pool);
+      res.json({ ok: true, ...result });
+    })
+  );
+
+  // 2C. Transactional Bulk Fill (respects overwriteExisting = false by default!)
+  app.post(
+    '/api/workforce/attendance/bulk',
+    wrap(async (req, res) => {
+      const { auth, pool, actor } = await requireSuperAdmin(req);
+      const bulkSchema = z.object({
+        employeePks: z.array(z.string().trim().min(1).max(64)).min(1, 'Pilih minimal 1 karyawan.').max(500),
+        dates: z.array(isoDateSchema).min(1, 'Pilih minimal 1 tanggal.').max(31),
+        status: z.enum(ATTENDANCE_STATUSES as unknown as [AttendanceStatus, ...AttendanceStatus[]]).nullable(),
+        overwriteExisting: z.boolean().optional().default(false),
+        reason: z.string().trim().max(500).optional().default(''),
+      });
+      const parsed = bulkSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Payload input massal tidak valid.' });
+        return;
+      }
+      const d = parsed.data;
+      const summary = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
+        const months = Array.from(new Set(d.dates.map((dt) => dt.slice(0, 7))));
+        for (const ym of months) {
+          await assertPeriodUnlocked(client, `${ym}-01`);
+        }
+        const uniqueEmpPks = Array.from(new Set(d.employeePks));
+        const empRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM employees WHERE id = ANY($1::text[]) AND status = 'active'`,
+          [uniqueEmpPks]
+        );
+        const shiftCache = new Map<string, WorkforceShiftDTO>();
+        let updatedCount = 0;
+        let skippedCount = 0;
+
+        for (const emp of empRes.rows) {
+          const pk = String(emp.id);
+          const empTeam = normalizeOvertimeTeam(emp.team) || 'A';
+          const sKey = `${emp.shift_id || ''}:${empTeam}`;
+          let shift = shiftCache.get(sKey);
+          if (!shift) {
+            shift = await resolveShiftForEmployee(client, emp.shift_id ? String(emp.shift_id) : null, empTeam);
+            shiftCache.set(sKey, shift);
+          }
+          for (const dt of d.dates) {
+            const ex = await client.query<{ id: string; status: string }>(
+              `SELECT id, status FROM attendance_records WHERE employee_pk = $1 AND attendance_date = $2::date LIMIT 1`,
+              [pk, dt]
+            );
+            if (ex.rows.length && !d.overwriteExisting) {
+              skippedCount += 1;
+              continue;
+            }
+            if (d.status === null) {
+              if (ex.rows.length) {
+                await client.query(`DELETE FROM attendance_records WHERE id = $1`, [ex.rows[0].id]);
+                updatedCount += 1;
+              }
+              continue;
+            }
+            const id = ex.rows[0]?.id || `att_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+            await client.query(
+              `INSERT INTO attendance_records (
+                 id, employee_pk, employee_id_snapshot, employee_name_snapshot, position_snapshot, site_snapshot, team_snapshot,
+                 attendance_date, shift_id, scheduled_in, scheduled_out, tolerance_minutes,
+                 status, late_minutes, early_leave_minutes, is_incomplete, notes, correction_reason, created_by, updated_by
+               ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9,$10,$11,$12,$13,0,0,FALSE,'',$14,$15,$15)
+               ON CONFLICT (employee_pk, attendance_date) DO UPDATE
+                 SET status = EXCLUDED.status,
+                     correction_reason = EXCLUDED.correction_reason,
+                     updated_by = EXCLUDED.updated_by,
+                     updated_at = NOW()`,
+              [
+                id, pk, String(emp.employee_id), String(emp.full_name), String(emp.position || ''), String(emp.site || ''), empTeam,
+                dt, shift.id, shift.checkInTime, shift.checkOutTime, shift.toleranceMinutes,
+                d.status, d.reason || 'Input massal matriks', actor,
+              ]
+            );
+            updatedCount += 1;
+          }
+        }
+
+        await insertWfAuditInTx(client, {
+          action: 'ATTENDANCE_BULK_SET',
+          entityId: `bulk_${d.dates[0]}`,
+          entityLabel: `${uniqueEmpPks.length} karyawan · ${d.dates.length} tanggal`,
+          summary: `Input massal absensi -> ${d.status || 'KOSONG'}: ${updatedCount} disimpan, ${skippedCount} dilewati (overwrite=${d.overwriteExisting})`,
+          actorName: actor,
+          after: { status: d.status, updatedCount, skippedCount, dates: d.dates, overwriteExisting: d.overwriteExisting },
+          reason: d.reason || undefined,
+        });
+        return { updatedCount, skippedCount };
+      });
+      await notifyWorkforceRevision(pool);
+      res.json({ ok: true, ...summary });
+    })
+  );
+
+  // 2. Attendance CRUD (legacy paginated list kept for compatibility)
   app.get(
     '/api/workforce/attendance',
     wrap(async (req, res) => {
@@ -1076,8 +1409,8 @@ export function mountWorkforceModule(app: Express, deps: MountWorkforceOptions):
         if (team) { vals.push(team); conds.push(`team_snapshot = $${vals.length}`); }
         const r = await pool.query<Record<string, unknown>>(
           `SELECT employee_pk, MAX(employee_id_snapshot) AS emp_id, MAX(employee_name_snapshot) AS emp_name, team_snapshot AS team,
-                  COUNT(*) FILTER (WHERE status IN ('HADIR','TERLAMBAT','PULANG_AWAL'))::int AS total_hadir,
-                  COUNT(*) FILTER (WHERE late_minutes > 0 OR status = 'TERLAMBAT')::int AS total_terlambat,
+                  COUNT(*) FILTER (WHERE status IN ('HADIR','TERLAMBAT','KESIANGAN','PULANG_AWAL'))::int AS total_hadir,
+                  COUNT(*) FILTER (WHERE late_minutes > 0 OR status IN ('TERLAMBAT','KESIANGAN'))::int AS total_terlambat,
                   COALESCE(SUM(late_minutes), 0)::int AS total_menit_terlambat,
                   COUNT(*) FILTER (WHERE status = 'IZIN')::int AS total_izin,
                   COUNT(*) FILTER (WHERE status = 'SAKIT')::int AS total_sakit,

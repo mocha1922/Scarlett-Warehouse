@@ -571,6 +571,7 @@ async function bumpRevisionInTx(client: PoolClient, actor: string): Promise<numb
 }
 
 async function notifyRevision(pool: Pool, revision: number): Promise<void> {
+  if (process.env.WAREHOUSE_LIVE !== 'pg') return;
   if (!Number.isSafeInteger(revision) || revision <= 0) return;
   await pool.query(`SELECT pg_notify($1, $2)`, [OVERTIME_PG_CHANNEL, String(revision)]).catch(() => {});
 }
@@ -910,7 +911,8 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       const { pool, secret } = await requireSuperAdmin(req);
       const settings = await readSettingsRow(pool);
       const liveChannel = overtimeRevisionChannel(secret, Math.floor(Date.now() / 86400000));
-      const liveEnabled = Boolean(directDatabaseUrl() && process.env.WAREHOUSE_LIVE !== 'off');
+      // Keep PG SSE opt-in (WAREHOUSE_LIVE=pg) so idle tabs do not hold 2GB Fluid Compute instances open for 250s.
+      const liveEnabled = Boolean(process.env.WAREHOUSE_LIVE === 'pg' && directDatabaseUrl());
       res.json({
         allowed: true,
         role: 'super_admin',
@@ -923,7 +925,24 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
     })
   );
 
-  // 2. Revision check & SSE live sync (Super Admin channel only)
+  // 2. Revision check (CDN-cached read-only channel + authenticated fallback) & opt-in SSE stream
+  app.get(
+    '/api/overtime/revision/:channel',
+    wrap(async (req, res) => {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const secret = await deps.getSessionSecret();
+      const day = Math.floor(Date.now() / 86400000);
+      if (![day, day - 1].some((d) => req.params.channel === overtimeRevisionChannel(secret, d))) {
+        res.sendStatus(404);
+        return;
+      }
+      const pool = await ensureOvertimePool();
+      const settings = await readSettingsRow(pool);
+      res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=10, stale-while-revalidate=5');
+      res.json({ revision: settings.revision });
+    })
+  );
+
   app.get(
     '/api/overtime/revision',
     wrap(async (req, res) => {

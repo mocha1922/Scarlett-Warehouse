@@ -22,6 +22,7 @@ import {
   type DisciplineRecordDTO,
   type DisciplineStage,
 } from '../core/workforce.ts';
+import { registerUiCacheClearer } from '../../cloudBridge.ts';
 import { fetchOvertimeAccess, fetchOvertimeEmployees, startOvertimeLiveWatcher } from '../services/overtimeApi.ts';
 import { cleanupAttendanceMatrix, mountAttendanceMatrix } from './workforceMatrix.ts';
 import {
@@ -80,6 +81,42 @@ let abortCtrl: AbortController | null = null;
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 let stopWfWatcher: (() => void) | null = null;
 let seq = 0;
+
+// Revision-aware short section cache so switching between Workforce tabs when data is unchanged costs 0 API requests.
+const WF_CACHE_TTL_MS = 60 * 1000;
+let wfDataRev = 0;
+const wfSectionLoadedAt = new Map<string, { rev: number; at: number }>();
+
+function invalidateWfSectionCache(): void {
+  wfSectionLoadedAt.clear();
+}
+
+registerUiCacheClearer(() => {
+  wfSectionLoadedAt.clear();
+  wfState.dashboard = null;
+  wfState.spData = null;
+  wfState.repResult = null;
+  wfState.settingsData = null;
+  wfState.employees = [];
+});
+
+function wfSectionCacheKey(): string {
+  if (wfState.section === 'dashboard') return 'dashboard';
+  if (wfState.section === 'sp') return `sp:${wfState.spMonth}`;
+  if (wfState.section === 'laporan') return `laporan:${wfState.repTab}:${wfState.repMonth}:${wfState.repTeam}`;
+  return wfState.section;
+}
+
+function hasFreshWfCache(key: string): boolean {
+  const hit = wfSectionLoadedAt.get(key);
+  if (!hit || hit.rev !== wfDataRev || Date.now() - hit.at > WF_CACHE_TTL_MS) return false;
+  if (wfState.section === 'dashboard') return Boolean(wfState.dashboard);
+  if (wfState.section === 'sp') return Boolean(wfState.spData);
+  if (wfState.section === 'laporan') {
+    return wfState.repTab === 'settings' ? Boolean(wfState.settingsData) : Boolean(wfState.repResult);
+  }
+  return false;
+}
 
 function clearRuntime(): void {
   cleanupAttendanceMatrix();
@@ -155,17 +192,23 @@ export function renderWorkforceSection(root: HTMLElement, section: WorkforceSect
     root.innerHTML = errorHtml('Modul Workforce Management hanya dapat diakses oleh Super Admin.');
     return;
   }
-  void loadSection(root);
-  // Reuse existing Lemburan SSE revision stream for live cross-device Workforce sync (zero new polling).
+  void loadSection(root, false);
+  // Reuse cached access + zero-SSE revision watcher (piggybacks on CDN-cached /api/warehouse/revision).
   void fetchOvertimeAccess()
     .then((acc) => {
+      if (acc.revision > wfDataRev) {
+        wfDataRev = acc.revision;
+        invalidateWfSectionCache();
+      }
       if (appState.currentTab !== `wf_${section}` && !(section === 'dashboard' && appState.currentTab === 'wf_dashboard')) return;
       if (stopWfWatcher) stopWfWatcher();
       stopWfWatcher = startOvertimeLiveWatcher({
         liveChannel: acc.liveChannel,
         liveEnabled: acc.liveEnabled,
         currentRevision: acc.revision,
-        onRevision: () => {
+        onRevision: (rev) => {
+          wfDataRev = Math.max(wfDataRev, rev);
+          invalidateWfSectionCache();
           if (!String(appState.currentTab || '').startsWith('wf_')) {
             clearRuntime();
             return;
@@ -177,14 +220,14 @@ export function renderWorkforceSection(root: HTMLElement, section: WorkforceSect
               return;
             }
           }
-          void loadSection(root);
+          void loadSection(root, true);
         },
       });
     })
     .catch(() => {});
 }
 
-async function loadSection(root: HTMLElement): Promise<void> {
+async function loadSection(root: HTMLElement, forceRefresh = true): Promise<void> {
   if (wfState.section === 'absensi') {
     root.innerHTML = `<div class="ot-shell">
       <div class="ot-header">
@@ -197,6 +240,16 @@ async function loadSection(root: HTMLElement): Promise<void> {
     </div>`;
     const host = root.querySelector('#wf-matrix-host') as HTMLElement;
     mountAttendanceMatrix(host, getMatrixCallbacks());
+    return;
+  }
+
+  if (forceRefresh) {
+    invalidateWfSectionCache();
+  }
+  const cacheKey = wfSectionCacheKey();
+  if (!forceRefresh && hasFreshWfCache(cacheKey)) {
+    wfState.errorMsg = '';
+    renderFrame(root, false);
     return;
   }
 
@@ -229,6 +282,7 @@ async function loadSection(root: HTMLElement): Promise<void> {
         );
       }
     }
+    wfSectionLoadedAt.set(cacheKey, { rev: wfDataRev, at: Date.now() });
   } catch (err: any) {
     if (err?.name === 'AbortError' || mySeq !== seq) return;
     wfState.errorMsg = err?.message || 'Gagal memuat data Workforce.';

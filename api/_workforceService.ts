@@ -318,8 +318,10 @@ async function notifyWorkforceRevision(pool: Pool): Promise<void> {
     const res = await pool.query<{ revision: string | number }>(
       `UPDATE overtime_settings SET revision = revision + 1 WHERE id = 1 RETURNING revision`
     );
-    const rev = Number(res.rows[0]?.revision || 0);
-    if (rev > 0) await pool.query(`SELECT pg_notify($1, $2)`, [WORKFORCE_PG_CHANNEL, String(rev)]).catch(() => {});
+    if (process.env.WAREHOUSE_LIVE === 'pg') {
+      const rev = Number(res.rows[0]?.revision || 0);
+      if (rev > 0) await pool.query(`SELECT pg_notify($1, $2)`, [WORKFORCE_PG_CHANNEL, String(rev)]).catch(() => {});
+    }
   } catch {
     // non-fatal live notification error
   }

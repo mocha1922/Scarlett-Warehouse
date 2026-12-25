@@ -1,3 +1,9 @@
+import { registerUiCacheClearer } from '../../cloudBridge.ts';
+import {
+  broadcastLocalOvertimeRevision,
+  hasRevisionChannel,
+  subscribeSharedOvertimeRevision,
+} from '../../warehouseRevision.ts';
 import type {
   EmployeeDTO,
   MonthlyPivotReport,
@@ -93,8 +99,41 @@ function toQuery(params: Record<string, string | number | boolean | undefined | 
   return s ? `?${s}` : '';
 }
 
-export function fetchOvertimeAccess(signal?: AbortSignal): Promise<OvertimeAccessDTO> {
-  return requestJson<OvertimeAccessDTO>('/api/overtime/access', { signal });
+// Session-scoped cache & in-flight deduplication for /api/overtime/access (prevents 19+ redundant calls on tab switching).
+const ACCESS_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedAccess: { scope: string; expiresAt: number; data: OvertimeAccessDTO } | null = null;
+let inflightAccess: { scope: string; promise: Promise<OvertimeAccessDTO> } | null = null;
+
+function currentAccessScope(): string {
+  return `${appState.appAuthToken || 'cookie'}|${appState.pinSessionToken || 'nopin'}`;
+}
+
+export function clearOvertimeAccessCache(): void {
+  cachedAccess = null;
+  inflightAccess = null;
+}
+
+registerUiCacheClearer(clearOvertimeAccessCache);
+
+export function fetchOvertimeAccess(signal?: AbortSignal, forceRefresh = false): Promise<OvertimeAccessDTO> {
+  const scope = currentAccessScope();
+  if (!forceRefresh && cachedAccess && cachedAccess.scope === scope && Date.now() < cachedAccess.expiresAt) {
+    return Promise.resolve({ ...cachedAccess.data });
+  }
+  if (!forceRefresh && inflightAccess && inflightAccess.scope === scope) {
+    return inflightAccess.promise;
+  }
+  const p = requestJson<OvertimeAccessDTO>('/api/overtime/access', { signal })
+    .then((data) => {
+      cachedAccess = { scope, expiresAt: Date.now() + ACCESS_CACHE_TTL_MS, data };
+      if (data.revision) broadcastLocalOvertimeRevision(data.revision);
+      return data;
+    })
+    .finally(() => {
+      if (inflightAccess?.promise === p) inflightAccess = null;
+    });
+  inflightAccess = { scope, promise: p };
+  return p;
 }
 
 export function fetchOvertimeDashboard(
@@ -317,7 +356,7 @@ export function fetchOvertimeAudit(
   return requestJson('/api/overtime/audit' + toQuery(params), { signal });
 }
 
-// === Lightweight live sync watcher (SSE + hidden-aware fallback) ===
+// === Resource-efficient live sync watcher (zero-SSE default: piggybacks CDN-cached warehouse revision + cross-tab broadcast) ===
 export function startOvertimeLiveWatcher(opts: {
   liveChannel: string | null | undefined;
   liveEnabled: boolean | undefined;
@@ -336,11 +375,15 @@ export function startOvertimeLiveWatcher(opts: {
   const notify = (rev: number) => {
     if (stopped || rev <= lastRev) return;
     lastRev = rev;
+    if (cachedAccess) cachedAccess.data.revision = Math.max(cachedAccess.data.revision, rev);
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       if (!stopped) opts.onRevision(rev);
     }, 300);
   };
+
+  // Piggyback on the shared CDN-cached /api/warehouse/revision/:channel (zero extra Function invocations!).
+  const unsubShared = subscribeSharedOvertimeRevision((rev) => notify(rev));
 
   const stopFallback = () => {
     if (fallbackTimer) {
@@ -349,14 +392,29 @@ export function startOvertimeLiveWatcher(opts: {
     }
   };
 
+  const pollOnce = () => {
+    if (stopped || document.hidden || navigator.onLine === false) return;
+    // Skip redundant call when shared warehouse revision loop already polls overtimeRevision every 15-45s!
+    if (hasRevisionChannel()) return;
+    const url = opts.liveChannel
+      ? `/api/overtime/revision/${encodeURIComponent(opts.liveChannel)}`
+      : '/api/overtime/revision';
+    const reqInit: RequestInit = opts.liveChannel
+      ? { credentials: 'omit', signal: AbortSignal.timeout(8000) }
+      : {};
+    void (opts.liveChannel
+      ? fetch(url, reqInit).then((r) => (r.ok ? r.json() : null))
+      : requestJson<{ revision: number }>(url)
+    )
+      .then((r) => {
+        if (r && Number.isSafeInteger(Number(r.revision))) notify(Number(r.revision));
+      })
+      .catch(() => {});
+  };
+
   const startFallback = () => {
     if (stopped || fallbackTimer) return;
-    fallbackTimer = setInterval(() => {
-      if (stopped || document.hidden || navigator.onLine === false) return;
-      void requestJson<{ revision: number }>('/api/overtime/revision')
-        .then((r) => notify(Number(r.revision || 0)))
-        .catch(() => {});
-    }, 30000);
+    fallbackTimer = setInterval(pollOnce, 30000);
   };
 
   const closeSource = () => {
@@ -408,6 +466,7 @@ export function startOvertimeLiveWatcher(opts: {
       stopFallback();
     } else {
       connect();
+      pollOnce();
     }
   };
 
@@ -417,6 +476,7 @@ export function startOvertimeLiveWatcher(opts: {
 
   return () => {
     stopped = true;
+    unsubShared();
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('online', connect);
     if (retryTimer) clearTimeout(retryTimer);

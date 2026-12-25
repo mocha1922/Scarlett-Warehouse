@@ -259,6 +259,37 @@ export async function pgGetWarehouseDeltaRange(
   }
 }
 
+export async function pgGetCombinedRevisions(warehouseKey: string): Promise<{
+  hit: boolean;
+  revision: number;
+  overtimeRevision: number;
+}> {
+  const pool = getPool();
+  if (!pool) return { hit: false, revision: 0, overtimeRevision: 0 };
+  try {
+    await ensureStoreTable(pool);
+    const result = await pool.query<{ revision: number; ot_revision: number }>(
+      `SELECT
+        COALESCE((SELECT (value->>'revision')::integer FROM sgp_store WHERE key = $1 LIMIT 1), 0) AS revision,
+        CASE
+          WHEN to_regclass('public.overtime_settings') IS NOT NULL
+          THEN COALESCE((SELECT revision::integer FROM overtime_settings WHERE id = 1 LIMIT 1), 0)
+          ELSE 0
+        END AS ot_revision`,
+      [warehouseKey]
+    );
+    const row = result.rows[0];
+    return {
+      hit: true,
+      revision: Number(row?.revision || 0),
+      overtimeRevision: Number(row?.ot_revision || 0),
+    };
+  } catch (err) {
+    console.error('PostgreSQL combined revision read error:', redactPgErrorMessage(err));
+    return { hit: false, revision: 0, overtimeRevision: 0 };
+  }
+}
+
 export async function pgGetWarehouseMeta(key: string): Promise<{
   hit: boolean;
   exists: boolean;
@@ -497,8 +528,8 @@ export async function pgCasWarehouseStateWithDelta<
     }
 
     if(beforeCommit) await beforeCommit(client);
-    if (process.env.WAREHOUSE_LIVE !== 'off' &&
-        directDatabaseUrl()) {
+    // Only emit PG LISTEN/NOTIFY when PG SSE streaming is explicitly opted in (saves Neon/Vercel Fluid compute).
+    if (process.env.WAREHOUSE_LIVE === 'pg' && directDatabaseUrl()) {
       await client.query("SELECT pg_notify('scarlett_revision', $1)", [String(nextState.revision)]);
     }
     await client.query('COMMIT');

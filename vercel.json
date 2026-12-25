@@ -4,6 +4,12 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "cleanUrls": true,
+  "functions": {
+    "api/index.ts": {
+      "maxDuration": 60,
+      "excludeFiles": "{tests/**,public/**,dist/**,src/styles/**,src/app/views/**}"
+    }
+  },
   "headers": [
     {
       "source": "/assets/(.*)",

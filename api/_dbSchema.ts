@@ -283,6 +283,24 @@ CREATE INDEX IF NOT EXISTS idx_stock_tx_sku ON stock_transactions(sku);
 `;
 
 async function seedRolesAndPermissions(client: PoolClient): Promise<void> {
+  // Fast-path: avoid 70+ individual INSERT round-trips to Neon on every cold start once seeded.
+  const expectedRpCount = Object.values(ROLE_PERMISSION_DEFAULTS).reduce((sum, arr) => sum + arr.length, 0);
+  const counts = await client.query<{ rc: number; pc: number; rpc: number }>(
+    `SELECT
+       (SELECT COUNT(*)::int FROM roles) AS rc,
+       (SELECT COUNT(*)::int FROM permissions) AS pc,
+       (SELECT COUNT(*)::int FROM role_permissions) AS rpc`
+  );
+  const c = counts.rows[0];
+  if (
+    c &&
+    c.rc >= 3 &&
+    c.pc >= DEFAULT_PERMISSIONS.length &&
+    c.rpc >= expectedRpCount
+  ) {
+    return;
+  }
+
   const rolesData: Array<{ name: UserRoleKey; display: string; desc: string }> = [
     { name: 'super_admin', display: 'Super Admin', desc: 'Akses penuh sistem, master data, user & audit.' },
     { name: 'admin', display: 'Admin Gudang', desc: 'Kelola stockkeeper, surat jalan, dan pemantauan stok.' },

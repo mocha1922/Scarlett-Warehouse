@@ -24,6 +24,7 @@ import {
   getPostgresFallbackSeed,
   hasPostgresConfig,
   pgCasWarehouseStateWithDelta,
+  pgGetCombinedRevisions,
   pgGetJson,
   pgGetWarehouseDeltaRange,
   pgGetWarehouseMeta,
@@ -115,6 +116,62 @@ let memoryPinStore: StoredPinRecord | null = null;
 let memoryAuthStore: StoredAuthRecord | null = null;
 let memoryOperatorUsers: StoredOperatorUser[] | null = null;
 let memoryWarehouseState: SharedWarehouseState | null = null;
+interface CachedAuditView {
+  key: string;
+  allSorted: Record<string, unknown>[];
+  todayCount: number;
+  deleteCount: number;
+  modules: string[];
+  actions: string[];
+  actors: string[];
+}
+const auditIndexCache = new Map<string, CachedAuditView>();
+
+function getOrBuildAuditView(
+  revision: number,
+  warehouseId: string,
+  todayWib: string,
+  wh: Record<string, unknown>
+): CachedAuditView {
+  const key = `${revision}:${warehouseId}:${todayWib}`;
+  const hit = auditIndexCache.get(key);
+  if (hit) return hit;
+
+  const rawLogs = Array.isArray(wh.auditLogs) ? (wh.auditLogs as unknown[]).filter(isPlainObject) : [];
+  const allSorted = rawLogs.slice().sort((a, b) => getAuditEntryMs(b) - getAuditEntryMs(a));
+  const moduleSet = new Set<string>();
+  const actionSet = new Set<string>();
+  const actorSet = new Set<string>();
+  let todayCount = 0;
+  let deleteCount = 0;
+
+  for (const l of allSorted) {
+    const m = typeof l.module === 'string' ? l.module.trim() : '';
+    const a = typeof l.action === 'string' ? l.action.trim() : '';
+    const u = typeof l.actor === 'string' ? l.actor.trim() : '';
+    if (m) moduleSet.add(m);
+    if (a) actionSet.add(a);
+    if (u) actorSet.add(u);
+    if (typeof l.timestamp_wib === 'string' && l.timestamp_wib.startsWith(todayWib)) todayCount += 1;
+    if (a === 'SOFT_DELETE' || a === 'DELETE') deleteCount += 1;
+  }
+
+  const built: CachedAuditView = {
+    key,
+    allSorted,
+    todayCount,
+    deleteCount,
+    modules: Array.from(moduleSet).sort(),
+    actions: Array.from(actionSet).sort(),
+    actors: Array.from(actorSet).sort(),
+  };
+  if (auditIndexCache.size >= 4) {
+    const oldest = auditIndexCache.keys().next().value;
+    if (oldest !== undefined) auditIndexCache.delete(oldest);
+  }
+  auditIndexCache.set(key, built);
+  return built;
+}
 let memoryWarehouseDeltas: DeltaLogEntry[] | null = null;
 const failedAttempts = new Map<string, { count: number; resetAt: number }>();
 
@@ -827,9 +884,18 @@ async function readSharedWarehouseMeta(): Promise<{ revision: number; updatedAt:
   return null;
 }
 
-async function readSharedWarehouseState(skipMetaCheck = false): Promise<SharedWarehouseState> {
+async function readSharedWarehouseState(knownRevisionOrSkip: number | boolean = false): Promise<SharedWarehouseState> {
   if (hasPostgresConfig()) {
-    if (!skipMetaCheck) {
+    // Reuse warm in-memory state immediately when caller already fetched fastMeta with matching revision!
+    if (
+      typeof knownRevisionOrSkip === 'number' &&
+      knownRevisionOrSkip > 0 &&
+      memoryWarehouseState &&
+      memoryWarehouseState.revision === knownRevisionOrSkip
+    ) {
+      return memoryWarehouseState;
+    }
+    if (knownRevisionOrSkip === false) {
       const pgMeta = await pgGetWarehouseMeta('sgp:warehouse:state');
       if (
         pgMeta.hit &&
@@ -872,6 +938,7 @@ async function writeSharedWarehouseState(state: SharedWarehouseState): Promise<v
       throw new AppHttpError(503, 'Gagal menyimpan data gudang ke database PostgreSQL.');
     }
     memoryWarehouseState = state;
+    auditIndexCache.clear();
     invalidateServerStockIndexCache();
     return;
   }
@@ -881,10 +948,12 @@ async function writeSharedWarehouseState(state: SharedWarehouseState): Promise<v
       throw new AppHttpError(503, 'Gagal menyimpan data gudang ke Redis / KV.');
     }
     memoryWarehouseState = state;
+    auditIndexCache.clear();
     invalidateServerStockIndexCache();
     return;
   }
   memoryWarehouseState = state;
+  auditIndexCache.clear();
   invalidateServerStockIndexCache();
   writeJsonToPaths('warehouse-state.json', 'sgp-warehouse-state.json', state);
 }
@@ -2286,10 +2355,11 @@ export function createApp(options?: CreateAppOptions) {
         } else if (Buffer.isBuffer(body)) {
           buf = body;
         }
-        if (!buf || buf.length < 1024) {
+        if (!buf || buf.length < 2048) {
           return origSend(body);
         }
-        const gz = zlib.gzipSync(buf, { level: 6 });
+        // Level 2 gzip cuts Fluid Active CPU ~4x vs level 6 while preserving ~95% JSON compression ratio for FOT.
+        const gz = zlib.gzipSync(buf, { level: 2 });
         if (gz.length >= buf.length) {
           return origSend(body);
         }
@@ -2895,20 +2965,25 @@ export function createApp(options?: CreateAppOptions) {
   }));
 
   app.get('/api/warehouse/revision/:channel', asyncHandler(async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store');
     const day = Math.floor(Date.now() / 86400000);
     const secret = await getSessionSecretAsync();
     if (![day, day - 1].some(d => req.params.channel === revisionChannel(secret, d))) {
       res.sendStatus(404);
       return;
     }
-    const meta = await readSharedWarehouseMeta();
-    if (!meta || !hasPostgresConfig()) {
+    if (!hasPostgresConfig()) {
       res.sendStatus(503);
       return;
     }
-    res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=4');
-    res.json({ revision: meta.revision });
+    const combined = await pgGetCombinedRevisions('sgp:warehouse:state');
+    if (!combined.hit) {
+      res.sendStatus(503);
+      return;
+    }
+    // Edge-cached 10s (+5s SWR): absorbs multi-device polling at Vercel CDN with zero Function invocations or Neon queries.
+    res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=10, stale-while-revalidate=5');
+    res.json({ revision: combined.revision, overtimeRevision: combined.overtimeRevision });
   }));
 
   function attachSyncHeaders(res: Response, secret: Buffer) {
@@ -2917,7 +2992,8 @@ export function createApp(options?: CreateAppOptions) {
     res.setHeader('X-Warehouse-Channel', channel);
     const liveToken = createWarehouseLiveToken();
     if (liveToken) res.setHeader('X-Warehouse-Live', liveToken);
-    else if (directDatabaseUrl() && process.env.WAREHOUSE_LIVE !== 'off') {
+    // PG-backed SSE holds a 2GB Fluid Function open for 250s; keep opt-in (WAREHOUSE_LIVE=pg) to protect Fluid Provisioned Memory.
+    else if (process.env.WAREHOUSE_LIVE === 'pg' && directDatabaseUrl()) {
       res.setHeader('X-Warehouse-Live', 'pg-' + channel);
     }
   }
@@ -2945,7 +3021,7 @@ export function createApp(options?: CreateAppOptions) {
         return;
       }
       if (req.get('X-Sync-Device') && getStorageMode()==='postgres')
-        await recordDevice(req.get('X-Sync-Device'),authState.session?.sub || 'operator',effectiveRole).catch(()=>{});
+        void recordDevice(req.get('X-Sync-Device'),authState.session?.sub || 'operator',effectiveRole).catch(()=>{});
       const sinceRaw = typeof req.query.since === 'string' && req.query.since !== '' ? Number(req.query.since) : NaN;
       const compact = req.query.compact === '1' || req.query.compact === 'true';
       const requestedWarehouseId =
@@ -3016,7 +3092,7 @@ export function createApp(options?: CreateAppOptions) {
 
       if (fastMeta && await sendDelta(fastMeta)) return;
 
-      const state = await readSharedWarehouseState(Boolean(fastMeta));
+      const state = await readSharedWarehouseState(fastMeta ? fastMeta.revision : false);
       const etag = `W/"wh-rev-${state.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}-w${requestedWarehouseId || 'all'}-${roleScope}"`;
       res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'private, no-cache');
@@ -3148,7 +3224,7 @@ export function createApp(options?: CreateAppOptions) {
         }
       }
 
-      const state = await readSharedWarehouseState(Boolean(fastMeta));
+      const state = await readSharedWarehouseState(fastMeta ? fastMeta.revision : false);
       const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
       const warehouseId = qParams.warehouseId || defaultWid;
       const etag = makeStockActiveEtag(state.revision, warehouseId);
@@ -3235,7 +3311,7 @@ export function createApp(options?: CreateAppOptions) {
         }
       }
 
-      const state = await readSharedWarehouseState(Boolean(fastMeta));
+      const state = await readSharedWarehouseState(fastMeta ? fastMeta.revision : false);
       const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
       const warehouseId = qParams.warehouseId || defaultWid;
       const etag = makeAllStockEtag(state.revision, warehouseId);
@@ -3304,7 +3380,8 @@ export function createApp(options?: CreateAppOptions) {
         return;
       }
 
-      const state = await readSharedWarehouseState();
+      const fastMeta = await readSharedWarehouseMeta();
+      const state = await readSharedWarehouseState(fastMeta ? fastMeta.revision : false);
       const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
       const warehouseId = parsed.data.warehouseId || defaultWid;
       const wh = isPlainObject(state.warehouses[warehouseId]) ? state.warehouses[warehouseId] : {};
@@ -3405,7 +3482,7 @@ export function createApp(options?: CreateAppOptions) {
         }
       }
 
-      const state = await readSharedWarehouseState(Boolean(fastMeta));
+      const state = await readSharedWarehouseState(fastMeta ? fastMeta.revision : false);
       const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
       const warehouseId = queryParams.warehouseId || defaultWid;
       const etag = makeAuditEtag(state.revision, warehouseId);
@@ -3417,26 +3494,9 @@ export function createApp(options?: CreateAppOptions) {
       }
 
       const wh = isPlainObject(state.warehouses[warehouseId]) ? state.warehouses[warehouseId] : {};
-      const rawLogs = Array.isArray(wh.auditLogs) ? (wh.auditLogs as unknown[]).filter(isPlainObject) : [];
-      const allSorted = rawLogs.slice().sort((a, b) => getAuditEntryMs(b) - getAuditEntryMs(a));
-
       const todayWib = formatServerWibDateTime(nowMs).slice(0, 10);
-      const moduleSet = new Set<string>();
-      const actionSet = new Set<string>();
-      const actorSet = new Set<string>();
-      let todayCount = 0;
-      let deleteCount = 0;
-
-      for (const l of allSorted) {
-        const m = typeof l.module === 'string' ? l.module.trim() : '';
-        const a = typeof l.action === 'string' ? l.action.trim() : '';
-        const u = typeof l.actor === 'string' ? l.actor.trim() : '';
-        if (m) moduleSet.add(m);
-        if (a) actionSet.add(a);
-        if (u) actorSet.add(u);
-        if (typeof l.timestamp_wib === 'string' && l.timestamp_wib.startsWith(todayWib)) todayCount += 1;
-        if (a === 'SOFT_DELETE' || a === 'DELETE') deleteCount += 1;
-      }
+      const auditView = getOrBuildAuditView(state.revision, warehouseId, todayWib, wh);
+      const { allSorted, todayCount, deleteCount, modules, actions, actors } = auditView;
 
       const qLower = (queryParams.q || '').toLowerCase();
       const filtered = allSorted.filter((l) => {
@@ -3473,9 +3533,9 @@ export function createApp(options?: CreateAppOptions) {
         totalFiltered: filtered.length,
         todayCount,
         deleteCount,
-        modules: Array.from(moduleSet).sort(),
-        actions: Array.from(actionSet).sort(),
-        actors: Array.from(actorSet).sort(),
+        modules,
+        actions,
+        actors,
         offset: queryParams.offset,
         limit: queryParams.limit,
         hasMore: queryParams.offset + items.length < filtered.length,
@@ -3854,7 +3914,7 @@ export function createApp(options?: CreateAppOptions) {
         return;
       }
       if (req.get('X-Sync-Device') && getStorageMode()==='postgres')
-        await recordDevice(req.get('X-Sync-Device'),authState.session?.sub || 'operator',effectiveRole).catch(()=>{});
+        void recordDevice(req.get('X-Sync-Device'),authState.session?.sub || 'operator',effectiveRole).catch(()=>{});
 
       const parsed = saveWarehouseStateBodySchema.safeParse(req.body);
       if (!parsed.success) {
@@ -3943,6 +4003,7 @@ export function createApp(options?: CreateAppOptions) {
         }
 
         memoryWarehouseState = casOutcome.nextState;
+        auditIndexCache.clear();
         invalidateServerStockIndexCache();
         await publishWarehouseRevision(casOutcome.nextState.revision);
         res.json({
@@ -4125,6 +4186,7 @@ export function createApp(options?: CreateAppOptions) {
       );
       if(!outcome.ok||!outcome.nextState)throw new AppHttpError(outcome.conflict?409:503,error||'Adjustment dibatalkan. Muat ulang sesi dan stok sebelum mencoba lagi.');
       memoryWarehouseState=outcome.nextState;
+      auditIndexCache.clear();
       invalidateServerStockIndexCache();
       await publishWarehouseRevision(outcome.nextState.revision);
     },

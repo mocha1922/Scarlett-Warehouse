@@ -118,6 +118,93 @@ function findLineInArrival(arrival: VehicleArrivalSummary | null, lineId: string
   return null;
 }
 
+function openEditPicModal(root: HTMLElement, rowId: string, isSkRole: boolean): void {
+  const warehouse = appState.W.cur;
+  const current = curData();
+  const target = filterActiveRecords(current.masuk).find((r: any) => String(r.id) === String(rowId));
+  if (!target) {
+    showToast('Baris barang masuk tidak ditemukan.', 'warn');
+    return;
+  }
+  if (isSkRole && isMasukAncanthoDone(target)) {
+    showToast('Transaksi sudah disetujui Admin dan terkunci.', 'warn');
+    return;
+  }
+  const currentPic = String(target.by || getRecordCreator(target) || '').trim();
+  const dialog = document.createElement('dialog');
+  dialog.className = 'card';
+  dialog.style.cssText = 'width:min(94vw,440px);background:var(--surface);color:var(--text);border:1px solid var(--border-strong);border-radius:var(--radius)';
+  dialog.innerHTML =
+    '<h3 style="margin:0 0 6px">Ubah PIC Stockkeeper / Nama Penginput</h3>' +
+    '<p class="muted" style="margin:0 0 12px;font-size:12.5px">' +
+    esc((target.nama || target.sku || '-') + ' · Qty +' + fmtNum(target.qty)) +
+    (target.vehicle_plate_number || target.noPlat
+      ? ' · Plat ' + esc(normalizeVehiclePlate(target.vehicle_plate_number || target.noPlat))
+      : '') +
+    '</p>' +
+    '<form id="va-edit-pic-form">' +
+    '<label class="field">Nama PIC Stockkeeper *' +
+    '<input class="input" name="pic" type="text" maxlength="120" required value="' + esc(currentPic) + '" placeholder="Ketik nama PIC Stockkeeper…" />' +
+    '</label>' +
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">' +
+    '<button type="button" class="btn" data-cancel>Batal</button>' +
+    '<button type="submit" class="btn btn-primary">Simpan PIC</button>' +
+    '</div>' +
+    '</form>';
+  root.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove());
+  dialog.querySelector('[data-cancel]')!.addEventListener('click', () => dialog.close());
+  const inp = dialog.querySelector<HTMLInputElement>('input[name="pic"]')!;
+  dialog.querySelector('form')!.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (warehouse !== appState.W.cur) return;
+    const nextPic = inp.value.trim().slice(0, 120);
+    if (!nextPic) {
+      showToast('Nama PIC Stockkeeper wajib diisi.', 'warn');
+      inp.focus();
+      return;
+    }
+    const latest = curData();
+    const row = filterActiveRecords(latest.masuk).find((r: any) => String(r.id) === String(rowId));
+    if (!row) {
+      showToast('Data sudah berubah. Coba ulangi.', 'warn');
+      dialog.close();
+      renderApp();
+      return;
+    }
+    if (isSkRole && isMasukAncanthoDone(row)) {
+      showToast('Transaksi sudah disetujui Admin dan terkunci.', 'warn');
+      dialog.close();
+      renderApp();
+      return;
+    }
+    const prevPic = String(row.by || getRecordCreator(row) || '').trim();
+    if (nextPic === prevPic) {
+      dialog.close();
+      return;
+    }
+    const before = { ...row };
+    row.by = nextPic;
+    stampUpdateMetadata(row, before, { actor: nextPic });
+    recordAuditEvent(latest, {
+      module: 'BARANG_MASUK',
+      action: 'UPDATE_PIC',
+      entityId: row.id,
+      entityLabel: (row.sku || '') + ' · ' + (row.nama || ''),
+      actor: nextPic,
+      summary: 'Ubah PIC Stockkeeper: ' + (prevPic || '-') + ' → ' + nextPic,
+      before,
+      after: row,
+    });
+    writeWarehouseData(warehouse, latest);
+    dialog.close();
+    showToast('PIC Stockkeeper diperbarui menjadi ' + nextPic, 'ok');
+    renderApp();
+  });
+  dialog.showModal();
+  setTimeout(() => { inp.focus(); inp.select(); }, 20);
+}
+
 // =========================================================================
 // TAMPILAN SEDERHANA KHUSUS STOCKKEEPER
 // =========================================================================
@@ -137,7 +224,9 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
   if (appState.masukEditId && !editItem) appState.masukEditId = '';
 
   const loggedInPic = resolveLoggedInAccountPic();
-  const defaultPic = editItem ? (editItem.by || loggedInPic) : loggedInPic;
+  const defaultPic = editItem
+    ? (editItem.by || loggedInPic)
+    : (appState.masukStockkeeperName || loggedInPic);
   const defaultPlate = editItem
     ? normalizeVehiclePlate(editItem.vehicle_plate_number || editItem.noPlat || '')
     : sessionVehiclePlate;
@@ -175,9 +264,9 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
     '</div>' +
     '</div>' +
     '<form id="form-masuk-sk" class="form-grid" autocomplete="off">' +
-    // 1. PIC Stockkeeper (otomatis mengikuti akun yang login)
-    '<div class="field"><label for="sk-pic">PIC Stockkeeper</label>' +
-    '<input id="sk-pic" type="text" class="input" value="' + esc(defaultPic) + '" readonly /></div>' +
+    // 1. PIC Stockkeeper (dapat diketik sendiri / diubah, default akun yang login)
+    '<div class="field"><label for="sk-pic">PIC Stockkeeper *</label>' +
+    '<input id="sk-pic" type="text" class="input" maxlength="120" value="' + esc(defaultPic) + '" placeholder="Ketik nama PIC Stockkeeper" required /></div>' +
     // 2. Nomor Plat Mobil (wajib, dipertahankan selama sesi)
     '<div class="field"><label for="sk-plate">Nomor Plat Mobil *</label>' +
     '<input id="sk-plate" type="text" class="input mono" maxlength="64" autocapitalize="characters" enterkeyhint="next" placeholder="Mis. B 1234 ABC" value="' +
@@ -320,7 +409,11 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
       html +=
         '<tr' + (isEditingRow ? ' class="tr-highlight"' : '') + '>' +
         '<td>' + (plateStr ? '<span class="va-plate-badge">' + esc(plateStr) + '</span>' : '<span class="muted">—</span>') + '</td>' +
-        '<td><strong>' + esc(creator) + '</strong></td>' +
+        '<td><div class="va-pic-cell"><strong>' + esc(creator) + '</strong>' +
+        (!isDone
+          ? '<button type="button" class="btn btn-sm va-pic-edit-btn" data-edit-pic="' + esc(r.id) + '" title="Ubah nama PIC Stockkeeper">Ubah PIC</button>'
+          : '') +
+        '</div></td>' +
         '<td class="mono"><div style="font-weight:700;font-size:12px">' + esc(r.sku || '-') + '</div>' +
         (r.barcode ? '<div class="muted" style="font-size:11.5px">' + esc(r.barcode) + '</div>' : '') + '</td>' +
         '<td>' + esc(r.nama || '-') + '</td>' +
@@ -355,6 +448,7 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
   root.innerHTML = html;
 
   // Bind Stockkeeper form controls
+  const picEl = byId<HTMLInputElement>('sk-pic')!;
   const plateEl = byId<HTMLInputElement>('sk-plate')!;
   const bcEl = byId<HTMLInputElement>('sk-bc')!;
   const skuEl = byId<HTMLInputElement>('sk-sku')!;
@@ -366,6 +460,10 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
   const warnEl = byId<HTMLElement>('sk-warn')!;
   const expWarnEl = byId<HTMLElement>('sk-exp-warn')!;
   const submitBtn = byId<HTMLButtonElement>('sk-submit-btn')!;
+
+  picEl.addEventListener('input', () => {
+    if (!editItem) appState.masukStockkeeperName = picEl.value;
+  });
 
   plateEl.addEventListener('blur', () => {
     const norm = normalizeVehiclePlate(plateEl.value);
@@ -472,7 +570,7 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
     e.preventDefault();
     if (isSubmitting) return;
 
-    const picName = resolveLoggedInAccountPic();
+    const picName = picEl.value.trim().slice(0, 120);
     const plate = normalizeVehiclePlate(plateEl.value);
     const bc = normBarcode(bcEl.value);
     const sku = normSku(skuEl.value);
@@ -481,6 +579,13 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
     const exp = expEl.value ? parseExpDate(expEl.value) : '';
     const qty = parseQty(qtyEl.value);
     const ket = ketEl.value.trim().slice(0, 500);
+
+    if (!picName) {
+      playBeep(false);
+      showToast('Nama PIC Stockkeeper wajib diisi', 'warn');
+      picEl.focus();
+      return;
+    }
 
     if (!isValidVehiclePlateInput(plate)) {
       playBeep(false);
@@ -541,9 +646,10 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
         }
         const beforeSnap = Object.assign({}, target);
         if (target.inboundLineId) {
-          Object.assign(target, { lok, exp, qty, ket });
+          Object.assign(target, { by: picName, lok, exp, qty, ket });
         } else {
           Object.assign(target, {
+            by: picName,
             vehicle_plate_number: plate,
             noPlat: plate,
             barcode: bc || sku,
@@ -675,6 +781,13 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
       writeWarehouseData(appState.W.cur, current);
       showToast('Lokasi tersimpan: ' + lokasi, 'ok');
       renderApp();
+    });
+  });
+
+  root.querySelectorAll('[data-edit-pic]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = b.getAttribute('data-edit-pic');
+      if (id) openEditPicModal(root, id, true);
     });
   });
 
@@ -1207,7 +1320,9 @@ export function renderMasuk(root, d) {
         esc(txTime) +
         (sjTag ? '<div>' + esc(sjTag) + (poTag ? ' · PO ' + esc(poTag) : '') + '</div>' : '') +
         '</td>' +
-        '<td><strong>' + esc(creator) + '</strong></td>' +
+        '<td><div class="va-pic-cell"><strong>' + esc(creator) + '</strong>' +
+        '<button type="button" class="btn btn-sm va-pic-edit-btn" data-edit-pic-admin="' + esc(r.id) + '" title="Ubah nama PIC Stockkeeper">Ubah PIC</button>' +
+        '</div></td>' +
         '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div></td>' +
         '<td>' + (r.lok ? '<span class="masuk-loc-pill">' + esc(r.lok) + '</span>' :
           '<form data-assign-lokasi="' + esc(r.id) + '"><input class="input" name="lokasi" list="dl-lokasi" aria-label="Lokasi barang" placeholder="Pilih lokasi" required />' +
@@ -1525,8 +1640,9 @@ export function renderMasuk(root, d) {
       '<td><input class="input" style="min-width:8rem" aria-label="' + name + '" name="' + name +
       '" value="' + esc(value ?? '') + '" ' + attrs + '>' + prior + '</td>';
     dialog.innerHTML = '<h2>Bulk Edit Barang Masuk</h2><form><div class="table-wrap"><table><thead><tr>' +
-      '<th>Barang</th><th>Plat Mobil</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
+      '<th>Barang</th><th>PIC Stockkeeper</th><th>Plat Mobil</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
       rows.map((r) => '<tr><td>' + esc(r.nama) + '<br>' + esc(r.sku) + '</td>' +
+        input('PIC', r.by || getRecordCreator(r), 'maxlength="120"') +
         input('Plat', r.vehicle_plate_number || r.noPlat || '', 'maxlength="64"') +
         input('Dokumen', r.noDoc || r.po_delivery_number, 'maxlength="128"' + (r.inboundLineId ? ' disabled title="Terhubung ke Surat Jalan"' : '')) +
         input('Tanggal', r.tgl, 'type="date"') +
@@ -1548,8 +1664,9 @@ export function renderMasuk(root, d) {
       const current = curData();
       const active = new Map(filterActiveRecords(current.masuk).map((r) => [r.id, r]));
       const edits = Array.from(dialog.querySelectorAll('tbody tr')).map((tr, i) => {
-        const keys = ['vehicle_plate_number', 'noDoc', 'tgl', 'lok', 'exp', 'qty', 'ket'];
+        const keys = ['by', 'vehicle_plate_number', 'noDoc', 'tgl', 'lok', 'exp', 'qty', 'ket'];
         const convert = [
+          (v) => v.trim().slice(0, 120),
           normalizeVehiclePlate,
           (v) => v.trim(),
           (v) => v,
@@ -1571,8 +1688,8 @@ export function renderMasuk(root, d) {
         return;
       }
       if (edits.some(({ patch }) => ('qty' in patch && (!(patch.qty > 0) || !Number.isFinite(patch.qty))) ||
-        ['tgl'].some((key) => key in patch && !patch[key]))) {
-        showToast('Qty harus lebih dari 0 dan tanggal tidak boleh kosong.', 'warn');
+        ['tgl', 'by'].some((key) => key in patch && !patch[key]))) {
+        showToast('Qty harus lebih dari 0, serta PIC dan tanggal tidak boleh kosong.', 'warn');
         return;
       }
       let count = 0;
@@ -1868,6 +1985,13 @@ export function renderMasuk(root, d) {
       writeWarehouseData(appState.W.cur, current);
       showToast('Lokasi tersimpan: ' + lokasi, 'ok');
       renderApp();
+    });
+  });
+
+  root.querySelectorAll('[data-edit-pic-admin]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var id = b.getAttribute('data-edit-pic-admin');
+      if (id) openEditPicModal(root, id, false);
     });
   });
 

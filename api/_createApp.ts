@@ -1,4 +1,5 @@
 import { datedKey, receiptKeyFor, label as documentLabel } from '../src/app/core/documentDates.js';
+import { applyBulkKlopSubmission } from '../src/app/core/bulkKlop.js';
 import {recordDevice,deviceReport} from './_deviceHealth.js';
 import { directDatabaseUrl, streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
@@ -4190,6 +4191,15 @@ export function createApp(options?: CreateAppOptions) {
     })
   );
 
+  // Bounded in-memory idempotency cache for Bulk Klop submissions (prevents duplicate processing on retry)
+  const bulkKlopIdemCache = new Map<string, Record<string, unknown>>();
+  const bulkKlopSubmitSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    documents: z.array(z.string().trim().min(1).max(256)).min(1).max(500),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+
   // Strict backend RBAC guard for Surat Jalan endpoints: Stockkeeper is ALWAYS denied (403).
   app.use(
     '/api/surat-jalan',
@@ -4210,6 +4220,256 @@ export function createApp(options?: CreateAppOptions) {
         });
         return;
       }
+
+      if (req.method === 'POST' && req.path === '/bulk-klop') {
+        const parsed = bulkKlopSubmitSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({
+            error: 'Payload Bulk Klop tidak valid. Pilih minimal 1 dan maksimal 500 dokumen Surat Jalan.',
+          });
+          return;
+        }
+        const { warehouseId, documents, actorName, idempotencyKey } = parsed.data;
+        const idemCacheKey = `${warehouseId}:${idempotencyKey}`;
+        const cachedResp = bulkKlopIdemCache.get(idemCacheKey);
+        if (cachedResp) {
+          res.json({ ...cachedResp, idempotentReplay: true });
+          return;
+        }
+
+        const actorEmail = authState.session?.sub || 'admin';
+        const effectiveActor = actorName || actorEmail;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        const todayIso = todayServerWibISO(nowMs);
+        const storageMode = hasPostgresConfig() ? 'postgres' : getKvConfig() ? 'kv' : 'file';
+
+        const runBulkOnState = (state: SharedWarehouseState) => {
+          const prevWh = isPlainObject(state.warehouses?.[warehouseId]) ? state.warehouses[warehouseId] : null;
+          if (!prevWh) {
+            return { ok: false as const, status: 404, error: `Gudang ${warehouseId} tidak ditemukan.` };
+          }
+          // Persistent idempotency check inside warehouse auditLogs (survives serverless cold starts!)
+          const existingAudit = (Array.isArray(prevWh.auditLogs) ? prevWh.auditLogs : []).find(
+            (log) =>
+              isPlainObject(log) &&
+              log.action === 'BULK_KLOP_SUBMIT' &&
+              (log.entity_id === idempotencyKey ||
+                (isPlainObject(log.after) && log.after.idempotencyKey === idempotencyKey))
+          );
+          if (isPlainObject(existingAudit)) {
+            const afterObj = isPlainObject(existingAudit.after) ? existingAudit.after : {};
+            const replayPayload = {
+              ok: true,
+              idempotentReplay: true,
+              warehouseId,
+              revision: state.revision,
+              idempotencyKey,
+              submittedAt: String(afterObj.submittedAt || existingAudit.timestamp_wib || nowWib),
+              actor: String(afterObj.actor || existingAudit.actor || effectiveActor),
+              succeeded: [],
+              skipped: documents.map((dk) => ({
+                docKey: dk,
+                sjNumber: dk,
+                poNumbers: [],
+                tgl: '',
+                reason: 'Permintaan Bulk Klop dengan idempotencyKey ini sudah diproses sebelumnya.',
+              })),
+              failed: [],
+              totalSubmittedQty: Number(afterObj.totalSubmittedQty || 0),
+              totalSubmittedReceipts: Number(afterObj.totalSubmittedReceipts || 0),
+            };
+            return { ok: true as const, noop: true as const, responseBody: replayPayload };
+          }
+
+          // Deep-clone only the touched warehouse arrays (masuk + auditLogs) for atomic mutation
+          const nextWh: Record<string, unknown> = {
+            ...prevWh,
+            masuk: (Array.isArray(prevWh.masuk) ? prevWh.masuk : []).map((row) =>
+              isPlainObject(row) ? { ...row } : row
+            ),
+            auditLogs: Array.isArray(prevWh.auditLogs) ? [...prevWh.auditLogs] : [],
+          };
+
+          const applyRes = applyBulkKlopSubmission(nextWh, documents, {
+            actor: effectiveActor,
+            idempotencyKey,
+            nowWib,
+            nowMs,
+            todayIso,
+          });
+
+          if (!applyRes.mutated) {
+            const responseBody = {
+              ok: true,
+              warehouseId,
+              revision: state.revision,
+              idempotencyKey,
+              submittedAt: nowWib,
+              actor: effectiveActor,
+              succeeded: applyRes.succeeded,
+              skipped: applyRes.skipped,
+              failed: applyRes.failed,
+              totalSubmittedQty: 0,
+              totalSubmittedReceipts: 0,
+            };
+            return { ok: true as const, noop: true as const, responseBody };
+          }
+
+          const nextWarehouses = {
+            ...state.warehouses,
+            [warehouseId]: nextWh,
+          };
+          const deltaForClients = computeSnapshotDelta(
+            state.warehousesMeta,
+            state.warehouses,
+            state.warehousesMeta,
+            nextWarehouses,
+            { preserveAuditLogs: false }
+          );
+          if (!deltaForClients) {
+            const responseBody = {
+              ok: true,
+              warehouseId,
+              revision: state.revision,
+              idempotencyKey,
+              submittedAt: nowWib,
+              actor: effectiveActor,
+              succeeded: applyRes.succeeded,
+              skipped: applyRes.skipped,
+              failed: applyRes.failed,
+              totalSubmittedQty: applyRes.totalSubmittedQty,
+              totalSubmittedReceipts: applyRes.totalSubmittedReceipts,
+            };
+            return { ok: true as const, noop: true as const, responseBody };
+          }
+
+          // Run server-side Surat Jalan integrity guard as final safety invariant
+          const sjInvariantErr = checkSuratJalanApprovals(state.warehouses, nextWarehouses, deltaForClients);
+          if (sjInvariantErr) {
+            return { ok: false as const, status: 422, error: sjInvariantErr };
+          }
+
+          const nextState: SharedWarehouseState = {
+            revision: state.revision + 1,
+            updatedAt: nowMs,
+            updatedBy: actorEmail,
+            warehousesMeta: state.warehousesMeta,
+            warehouses: nextWarehouses,
+          };
+          const deltaEntry: DeltaLogEntry = {
+            revision: nextState.revision,
+            updatedAt: nextState.updatedAt,
+            updatedBy: nextState.updatedBy,
+            delta: deltaForClients,
+          };
+          const responseBody = {
+            ok: true,
+            warehouseId,
+            revision: nextState.revision,
+            idempotencyKey,
+            submittedAt: nowWib,
+            actor: effectiveActor,
+            succeeded: applyRes.succeeded,
+            skipped: applyRes.skipped,
+            failed: applyRes.failed,
+            totalSubmittedQty: applyRes.totalSubmittedQty,
+            totalSubmittedReceipts: applyRes.totalSubmittedReceipts,
+          };
+          return { ok: true as const, noop: false as const, nextState, deltaEntry, responseBody };
+        };
+
+        if (storageMode === 'postgres') {
+          let lastError: { status: number; error: string } | null = null;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const currentState = await readSharedWarehouseState(true);
+            const outcome = runBulkOnState(currentState);
+            if (!outcome.ok) {
+              res.status(outcome.status).json({ error: outcome.error });
+              return;
+            }
+            if (outcome.noop) {
+              res.json(outcome.responseBody);
+              return;
+            }
+            let committedBody = outcome.responseBody;
+            const cas = await pgCasWarehouseStateWithDelta(
+              currentState.revision,
+              false,
+              (lockedRaw) => {
+                const lockedState = sanitizeWarehouseState(lockedRaw);
+                const lockedOutcome = runBulkOnState(lockedState);
+                if (!lockedOutcome.ok) {
+                  return {
+                    ok: false as const,
+                    status: lockedOutcome.status,
+                    error: lockedOutcome.error,
+                  };
+                }
+                committedBody = lockedOutcome.responseBody;
+                if (lockedOutcome.noop) {
+                  return { ok: true as const, noop: true as const };
+                }
+                return {
+                  ok: true as const,
+                  noop: false as const,
+                  nextState: lockedOutcome.nextState,
+                  deltaEntry: lockedOutcome.deltaEntry,
+                };
+              },
+              MAX_DELTA_ENTRIES,
+              () => getPostgresFallbackSeed()
+            );
+
+            if (cas.kind === 'conflict') {
+              lastError = { status: 409, error: 'Konflik sinkronisasi concurrent saat Bulk Klop. Silakan coba lagi.' };
+              continue;
+            }
+            if (cas.kind === 'error') {
+              res.status(cas.status).json({ error: cas.error });
+              return;
+            }
+            if (cas.kind === 'noop') {
+              res.json(committedBody);
+              return;
+            }
+            memoryWarehouseState = cas.nextState;
+            auditIndexCache.clear();
+            invalidateServerStockIndexCache();
+            await publishWarehouseRevision(cas.nextState.revision);
+            const finalResp = { ...committedBody, revision: cas.nextState.revision };
+            if (bulkKlopIdemCache.size >= 200) {
+              const firstKey = bulkKlopIdemCache.keys().next().value;
+              if (firstKey) bulkKlopIdemCache.delete(firstKey);
+            }
+            bulkKlopIdemCache.set(idemCacheKey, finalResp);
+            res.json(finalResp);
+            return;
+          }
+          res.status(lastError?.status || 409).json({
+            error: lastError?.error || 'Konflik concurrent saat Bulk Klop. Silakan coba ulang.',
+          });
+          return;
+        }
+
+        const serialized = await runWarehouseMutationSerialized(async () => {
+          const currentState = await readSharedWarehouseState();
+          const outcome = runBulkOnState(currentState);
+          if (!outcome.ok) return { status: outcome.status, body: { error: outcome.error } };
+          if (outcome.noop) return { status: 200, body: outcome.responseBody };
+          await writeSharedWarehouseState(outcome.nextState);
+          await appendWarehouseDeltaUnsafe(outcome.deltaEntry);
+          if (bulkKlopIdemCache.size >= 200) {
+            const firstKey = bulkKlopIdemCache.keys().next().value;
+            if (firstKey) bulkKlopIdemCache.delete(firstKey);
+          }
+          bulkKlopIdemCache.set(idemCacheKey, outcome.responseBody);
+          return { status: 200, body: outcome.responseBody };
+        });
+        res.status(serialized.status).json(serialized.body);
+        return;
+      }
+
       if (req.method === 'GET' && (req.path === '/' || req.path === '' || req.path === '/arrivals')) {
         const warehouseId = typeof req.query.warehouseId === 'string' && req.query.warehouseId.trim()
           ? req.query.warehouseId.trim()

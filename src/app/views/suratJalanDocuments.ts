@@ -25,6 +25,7 @@ import {
   type VehicleArrivalDraftInput,
   type VehicleArrivalSummary,
 } from '../core/vehicleArrival.ts';
+import { getBulkKlopPendingCount, renderBulkKlopPanel } from './bulkKlopPanel.ts';
 import { curData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { confirmDialog, iconSvg, pageHeaderHtml, showToast } from '../ui/feedback.ts';
@@ -59,7 +60,7 @@ function hasSupplierMismatch(registerRows, receiptRows) {
   return new Set(suppliers).size > 1;
 }
 
-type SuratJalanViewTab = 'arrivals' | 'builder' | 'list';
+type SuratJalanViewTab = 'arrivals' | 'bulk_klop' | 'builder' | 'list';
 
 let suratJalanTab: SuratJalanViewTab = 'arrivals';
 let documentStatusFilter = 'review';
@@ -195,6 +196,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   const suppliers = getAllSuppliers(d);
   const arrivals = buildVehicleArrivals(d.inboundRegister, d.masuk);
   const unregisteredPlates = buildUnregisteredPlateRecaps(d.inboundRegister, d.masuk);
+  const bulkKlopPendingCount = getBulkKlopPendingCount(d);
   const docs = compareDocuments(d);
   const receiptKey = receiptKeyFor(register);
 
@@ -296,6 +298,11 @@ export function renderDocumentComparison(root, d, _legacy) {
     '" data-sj-tab="arrivals">Monitoring Kedatangan Mobil (' +
     fmtNum(arrivals.length) +
     ')</button>' +
+    '<button type="button" class="btn' +
+    (suratJalanTab === 'bulk_klop' ? ' btn-primary' : '') +
+    '" data-sj-tab="bulk_klop">Bulk Klop Surat Jalan (' +
+    fmtNum(bulkKlopPendingCount) +
+    ' Belum Submit)</button>' +
     '<button type="button" class="btn' +
     (suratJalanTab === 'builder' ? ' btn-primary' : '') +
     '" data-sj-tab="builder">' +
@@ -764,6 +771,11 @@ export function renderDocumentComparison(root, d, _legacy) {
   html += '</div>';
 
   // =========================================================================
+  // TAB 1B: BULK KLOP SURAT JALAN (MOUNTED DYNAMICALLY BELOW)
+  // =========================================================================
+  html += '<div id="va-bulk-klop-mount" data-sj-panel="bulk_klop"' + (suratJalanTab !== 'bulk_klop' ? ' hidden' : '') + '></div>';
+
+  // =========================================================================
   // TAB 2: BUAT / EDIT KEDATANGAN MOBIL (MULTI-SJ & MULTI-PO BUILDER)
   // =========================================================================
   html += '<div data-sj-panel="builder"' + (suratJalanTab !== 'builder' ? ' hidden' : '') + '>';
@@ -1145,6 +1157,11 @@ export function renderDocumentComparison(root, d, _legacy) {
   html += '</tbody></table></div></div>';
 
   root.innerHTML = html;
+
+  const bulkKlopMount = root.querySelector<HTMLElement>('#va-bulk-klop-mount');
+  if (bulkKlopMount && suratJalanTab === 'bulk_klop') {
+    renderBulkKlopPanel(bulkKlopMount, d, warehouse);
+  }
 
   // =========================================================================
   // TAB SWITCHING & SHARED ACTIONS

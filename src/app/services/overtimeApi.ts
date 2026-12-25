@@ -288,6 +288,22 @@ export function updateOvertimeSettings(
   });
 }
 
+export function recalculateAllOvertimeEntries(reason?: string): Promise<{
+  ok: boolean;
+  totalChecked: number;
+  updatedCount: number;
+  backedUpCount: number;
+  oldGrandTotal: number;
+  newGrandTotal: number;
+  revision: number;
+  backupTable: string;
+}> {
+  return requestJson('/api/overtime/recalculate-all', {
+    method: 'POST',
+    body: JSON.stringify({ reason: reason || '' }),
+  });
+}
+
 export function fetchOvertimeAudit(
   params: { page?: number; limit?: number; action?: string },
   signal?: AbortSignal

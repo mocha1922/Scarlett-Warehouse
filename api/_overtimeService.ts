@@ -86,6 +86,7 @@ const OVERTIME_DDL_STATEMENTS: readonly string[] = [
   )`,
   `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS hourly_rate NUMERIC(12,2) NOT NULL DEFAULT 15000`,
   `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS half_hour_rate NUMERIC(12,2) NOT NULL DEFAULT 10000`,
+  `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS tiered_v2_migrated_at TIMESTAMPTZ NULL`,
   `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS admin_access_enabled BOOLEAN NOT NULL DEFAULT FALSE`,
   `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS admin_allowed_teams JSONB NOT NULL DEFAULT '[]'::jsonb`,
   `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1`,
@@ -146,11 +147,149 @@ const OVERTIME_DDL_STATEMENTS: readonly string[] = [
   `CREATE TRIGGER trg_guard_ot_settings_super_admin
      BEFORE INSERT OR UPDATE OR DELETE ON overtime_settings
      FOR EACH ROW EXECUTE FUNCTION sgp_guard_overtime_super_admin()`,
+  `CREATE TABLE IF NOT EXISTS overtime_entries_backup_tiered_v1 (
+    backup_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    id VARCHAR(64) PRIMARY KEY,
+    employee_pk VARCHAR(64) NOT NULL,
+    employee_id_snapshot VARCHAR(64) NOT NULL,
+    employee_name_snapshot VARCHAR(160) NOT NULL,
+    overtime_date DATE NOT NULL,
+    hours NUMERIC(5,2) NOT NULL,
+    old_rate_per_hour NUMERIC(12,2) NOT NULL,
+    old_half_hour_rate NUMERIC(12,2) NULL,
+    old_total_amount NUMERIC(14,2) NOT NULL,
+    new_total_amount NUMERIC(14,2) NOT NULL
+  )`,
+  `DROP TRIGGER IF EXISTS trg_guard_ot_backup_super_admin ON overtime_entries_backup_tiered_v1`,
+  `CREATE TRIGGER trg_guard_ot_backup_super_admin
+     BEFORE INSERT OR UPDATE OR DELETE ON overtime_entries_backup_tiered_v1
+     FOR EACH ROW EXECUTE FUNCTION sgp_guard_overtime_super_admin()`,
 ];
+
+async function recalculateAllOvertimeEntriesInTx(
+  client: PoolClient,
+  opts: { rate: number; halfRate: number; actor: string; reason: string; isAutoMigration?: boolean }
+): Promise<{
+  totalChecked: number;
+  updatedCount: number;
+  backedUpCount: number;
+  oldGrandTotal: number;
+  newGrandTotal: number;
+  revision: number;
+}> {
+  const rowsRes = await client.query<{
+    id: string;
+    employee_pk: string;
+    employee_id_snapshot: string;
+    employee_name_snapshot: string;
+    overtime_date: Date | string;
+    hours: string | number;
+    rate_per_hour: string | number;
+    half_hour_rate_snapshot: string | number | null;
+    total_amount: string | number;
+  }>(
+    `SELECT id, employee_pk, employee_id_snapshot, employee_name_snapshot, overtime_date,
+            hours, rate_per_hour, half_hour_rate_snapshot, total_amount
+     FROM overtime_entries
+     WHERE deleted_at IS NULL
+     ORDER BY overtime_date ASC, created_at ASC`
+  );
+
+  let updatedCount = 0;
+  let backedUpCount = 0;
+  let oldGrandTotal = 0;
+  let newGrandTotal = 0;
+
+  for (const r of rowsRes.rows) {
+    const hrs = roundHours(r.hours);
+    const oldRate = roundMoney(Number(r.rate_per_hour || 0));
+    const oldHalf =
+      r.half_hour_rate_snapshot !== null && r.half_hour_rate_snapshot !== undefined
+        ? roundMoney(Number(r.half_hour_rate_snapshot))
+        : null;
+    const oldTotal = roundMoney(Number(r.total_amount || 0));
+    const newTotal = calculateOvertimeTotal(hrs, opts.rate, opts.halfRate);
+
+    oldGrandTotal = roundMoney(oldGrandTotal + oldTotal);
+    newGrandTotal = roundMoney(newGrandTotal + newTotal);
+
+    const needsUpdate =
+      Math.abs(newTotal - oldTotal) > 0.001 ||
+      Math.abs(oldRate - opts.rate) > 0.001 ||
+      oldHalf === null ||
+      Math.abs(oldHalf - opts.halfRate) > 0.001;
+
+    if (!needsUpdate) continue;
+
+    // Backup original row once before modifying (ON CONFLICT DO NOTHING prevents duplicate backups).
+    const bk = await client.query(
+      `INSERT INTO overtime_entries_backup_tiered_v1 (
+         id, employee_pk, employee_id_snapshot, employee_name_snapshot, overtime_date,
+         hours, old_rate_per_hour, old_half_hour_rate, old_total_amount, new_total_amount
+       ) VALUES ($1, $2, $3, $4, $5::date, $6, $7, $8, $9, $10)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        r.id,
+        r.employee_pk,
+        r.employee_id_snapshot,
+        r.employee_name_snapshot,
+        formatDateCol(r.overtime_date),
+        hrs,
+        oldRate,
+        oldHalf,
+        oldTotal,
+        newTotal,
+      ]
+    );
+    if (bk.rowCount && bk.rowCount > 0) backedUpCount += 1;
+
+    await client.query(
+      `UPDATE overtime_entries
+       SET rate_per_hour = $2,
+           half_hour_rate_snapshot = $3,
+           total_amount = $4,
+           updated_by = $5,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [r.id, opts.rate, opts.halfRate, newTotal, opts.actor]
+    );
+    updatedCount += 1;
+  }
+
+  const rev = await bumpRevisionInTx(client, opts.actor);
+  await insertAuditLogInTx(client, {
+    action: opts.isAutoMigration ? 'RATE_RECALCULATE_MIGRATION' : 'RATE_RECALCULATE_MANUAL',
+    entityId: 'overtime_entries_recalc',
+    entityLabel: 'Recalculation Tarif Lembur',
+    summary: `Recalculate tarif bertingkat (1j=${opts.rate}, 30m=${opts.halfRate}, floor 30m): ${updatedCount}/${rowsRes.rows.length} transaksi diperbarui (Total ${oldGrandTotal} -> ${newGrandTotal}; backup=${backedUpCount})`,
+    actorName: opts.actor,
+    before: { totalEntries: rowsRes.rows.length, grandTotalAmount: oldGrandTotal },
+    after: {
+      totalEntries: rowsRes.rows.length,
+      updatedCount,
+      backedUpCount,
+      grandTotalAmount: newGrandTotal,
+      backupTable: 'overtime_entries_backup_tiered_v1',
+      ratePerHour: opts.rate,
+      halfHourRate: opts.halfRate,
+    },
+    overrideReason: opts.reason,
+  });
+
+  return {
+    totalChecked: rowsRes.rows.length,
+    updatedCount,
+    backedUpCount,
+    oldGrandTotal,
+    newGrandTotal,
+    revision: rev,
+  };
+}
 
 async function runOvertimeSchemaInit(pool: Pool): Promise<void> {
   await ensureRelationalSchema();
   const client = await pool.connect();
+  let migratedRev: number | null = null;
   try {
     await client.query('BEGIN');
     await client.query(`SELECT set_config('app.overtime_actor_role', 'super_admin', true)`);
@@ -159,15 +298,50 @@ async function runOvertimeSchemaInit(pool: Pool): Promise<void> {
     }
     // Force legacy admin_access_enabled off for strict Super Admin isolation.
     await client.query(
-      `INSERT INTO overtime_settings (id, hourly_rate, admin_access_enabled, admin_allowed_teams, revision, updated_by)
-       VALUES (1, $1, FALSE, '[]'::jsonb, 1, 'system')
+      `INSERT INTO overtime_settings (id, hourly_rate, half_hour_rate, admin_access_enabled, admin_allowed_teams, revision, updated_by)
+       VALUES (1, $1, $2, FALSE, '[]'::jsonb, 1, 'system')
        ON CONFLICT (id) DO UPDATE
          SET admin_access_enabled = FALSE,
              admin_allowed_teams = '[]'::jsonb
        WHERE overtime_settings.admin_access_enabled = TRUE`,
-      [DEFAULT_OVERTIME_RATE]
+      [DEFAULT_OVERTIME_RATE, DEFAULT_OVERTIME_HALF_HOUR_RATE]
     );
+
+    // One-time atomic migration: backup + recalculate ALL existing overtime entries to the new tiered 30m-floor standard.
+    const migCheck = await client.query<{ tiered_v2_migrated_at: Date | null }>(
+      `SELECT tiered_v2_migrated_at FROM overtime_settings WHERE id = 1 FOR UPDATE`
+    );
+    if (!migCheck.rows[0]?.tiered_v2_migrated_at) {
+      await client.query(
+        `UPDATE overtime_settings
+         SET hourly_rate = $1, half_hour_rate = $2
+         WHERE id = 1`,
+        [DEFAULT_OVERTIME_RATE, DEFAULT_OVERTIME_HALF_HOUR_RATE]
+      );
+      const res = await recalculateAllOvertimeEntriesInTx(client, {
+        rate: DEFAULT_OVERTIME_RATE,
+        halfRate: DEFAULT_OVERTIME_HALF_HOUR_RATE,
+        actor: 'System (Tiered Rate v2)',
+        reason: 'Penyesuaian otomatis seluruh data lembur lama ke tarif bertingkat 30 mnt=Rp10.000 / 1 jam=Rp15.000 (sisa < 30 mnt tidak dihitung).',
+        isAutoMigration: true,
+      });
+      await client.query(`UPDATE overtime_settings SET tiered_v2_migrated_at = NOW() WHERE id = 1`);
+      migratedRev = res.revision;
+      console.log(
+        '[overtime] tiered_v2 migration completed:',
+        JSON.stringify({
+          totalChecked: res.totalChecked,
+          updatedCount: res.updatedCount,
+          backedUpCount: res.backedUpCount,
+          oldGrandTotal: res.oldGrandTotal,
+          newGrandTotal: res.newGrandTotal,
+        })
+      );
+    }
     await client.query('COMMIT');
+    if (migratedRev !== null) {
+      await notifyRevision(pool, migratedRev);
+    }
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     console.error('[overtime] schema init failed:', redactPgErrorMessage(err));
@@ -1168,25 +1342,26 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         }
         const nextActivity = data.activity !== undefined ? data.activity : before.activity;
         const nextNotes = data.notes !== undefined ? data.notes : before.notes;
-        const halfRateSnapshot = before.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
-        // Preserve existing historical totalAmount verbatim when hours are unchanged.
-        const nextTotal =
-          nextHours === before.hours
-            ? before.totalAmount
-            : calculateOvertimeTotal(nextHours, before.ratePerHour, halfRateSnapshot);
+        const settings = await readSettingsRow(client);
+        const nextRate = settings.hourlyRate;
+        const nextHalfRate = settings.halfHourRate;
+        // Single unified tiered calculation standard for both historical and new records.
+        const nextTotal = calculateOvertimeTotal(nextHours, nextRate, nextHalfRate);
 
         const upd = await client.query<Record<string, unknown>>(
           `UPDATE overtime_entries
            SET overtime_date = $1::date,
                hours = $2,
-               total_amount = $3,
-               activity = $4,
-               notes = $5,
-               updated_by = $6,
+               rate_per_hour = $3,
+               half_hour_rate_snapshot = $4,
+               total_amount = $5,
+               activity = $6,
+               notes = $7,
+               updated_by = $8,
                updated_at = NOW()
-           WHERE id = $7
+           WHERE id = $9
            RETURNING *`,
-          [nextDate, nextHours, nextTotal, nextActivity, nextNotes, actor, before.id]
+          [nextDate, nextHours, nextRate, nextHalfRate, nextTotal, nextActivity, nextNotes, actor, before.id]
         );
         const updated = mapEntryRow(upd.rows[0]);
         const newRevision = await bumpRevisionInTx(client, actor);
@@ -1755,6 +1930,31 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       });
       await notifyRevision(pool, updatedSettings.revision);
       res.json({ ok: true, settings: updatedSettings });
+    })
+  );
+
+  // 12B. Super Admin manual recalculation & backup endpoint for all stored overtime entries
+  app.post(
+    '/api/overtime/recalculate-all',
+    wrap(async (req, res) => {
+      const { auth, pool, actor } = await requireSuperAdmin(req);
+      const reason = String(req.body?.reason || 'Sinkronisasi tarif bertingkat terbaru oleh Super Admin.').trim().slice(0, 500);
+      const result = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
+        const settings = await readSettingsRow(client);
+        return recalculateAllOvertimeEntriesInTx(client, {
+          rate: settings.hourlyRate,
+          halfRate: settings.halfHourRate,
+          actor,
+          reason,
+          isAutoMigration: false,
+        });
+      });
+      await notifyRevision(pool, result.revision);
+      res.json({
+        ok: true,
+        ...result,
+        backupTable: 'overtime_entries_backup_tiered_v1',
+      });
     })
   );
 

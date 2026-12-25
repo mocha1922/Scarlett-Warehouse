@@ -238,22 +238,26 @@ export function roundMoney(value: number): number {
 }
 
 /**
- * Membulatkan durasi lembur aktual ke atas ke interval 30 menit (0,5 jam).
- * - 0,25 jam (15 mnt) -> 0,5 jam
- * - 0,5  jam (30 mnt) -> 0,5 jam
- * - 0,75 jam (45 mnt) -> 1,0 jam
- * - 1,2  jam          -> 1,5 jam
- * - 2,5  jam          -> 2,5 jam
+ * Normalisasi durasi lembur berdasarkan interval 30 menit (floor / pembulatan ke bawah).
+ * Sisa di bawah 30 menit (mis. 15 menit) TIDAK dihitung:
+ * - 0,25 jam (15 mnt)   -> 0   jam (Rp0)
+ * - 0,5  jam (30 mnt)   -> 0,5 jam (Rp10.000)
+ * - 0,75 jam (45 mnt)   -> 0,5 jam (Rp10.000)
+ * - 1,25 jam (1j 15m)   -> 1,0 jam (Rp15.000)
+ * - 1,75 jam (1j 45m)   -> 1,5 jam (Rp25.000)
+ * - 2,25 jam (2j 15m)   -> 2,0 jam (Rp30.000)
+ * - 2,5  jam (2j 30m)   -> 2,5 jam (Rp40.000)
  */
 export function normalizeOvertimeIntervalHours(hours: number): number {
   const h = roundHours(hours);
   if (!Number.isFinite(h) || h <= 0) return 0;
-  const halfSteps = Math.ceil(h * 2 - 1e-9);
+  const halfSteps = Math.floor(h * 2 + 1e-9);
   return halfSteps / 2;
 }
 
 /**
  * Perhitungan tarif lembur bertingkat:
+ * - Interval 30 menit (sisa < 30 menit seperti 15 menit TIDAK dihitung)
  * - Setiap 1 jam penuh = ratePerHour (default Rp15.000)
  * - Sisa 30 menit (0,5 jam) = halfHourRate (default Rp10.000)
  * Tabel default:
@@ -263,6 +267,8 @@ export function normalizeOvertimeIntervalHours(hours: number): number {
  *   2,0 jam          = Rp30.000
  *   2,5 jam          = Rp40.000
  *   3,0 jam          = Rp45.000
+ *   3,5 jam          = Rp55.000
+ *   4,0 jam          = Rp60.000
  */
 export function calculateOvertimeTotal(
   hours: number,
@@ -304,9 +310,9 @@ export function describeOvertimeRateBreakdown(
   const parts: string[] = [];
   if (fullHours > 0) parts.push(`${fullHours} jam × ${formatRupiah(ratePerHour)}`);
   if (hasHalfHour) parts.push(`30 mnt × ${formatRupiah(halfHourRate)}`);
-  const baseLabel = parts.length ? parts.join(' + ') : '—';
+  const baseLabel = parts.length ? parts.join(' + ') : (safeActual > 0 ? 'Kurang dari 30 menit (tidak dihitung)' : '—');
   const label = rounded
-    ? `Interval ${formatHours(billableHours)} jam (${baseLabel})`
+    ? `Dihitung ${formatHours(billableHours)} jam (sisa < 30 mnt tidak dihitung) · ${baseLabel}`
     : baseLabel;
   return {
     actualHours: safeActual,

@@ -35,25 +35,34 @@ test('tiered overtime rate table matches specification exactly', () => {
   assert.equal(calculateOvertimeTotal(8, 15000, 10000), 120000);
 });
 
-test('non-standard durations round up cleanly to 30-minute intervals without invalid amounts', () => {
+test('non-standard durations floor cleanly to 30-minute intervals (15m remainder ignored)', () => {
   assert.equal(normalizeOvertimeIntervalHours(0), 0);
   assert.equal(normalizeOvertimeIntervalHours(-2), 0);
   assert.equal(normalizeOvertimeIntervalHours(Number.NaN), 0);
-  assert.equal(normalizeOvertimeIntervalHours(0.25), 0.5);
-  assert.equal(calculateOvertimeTotal(0.25, 15000, 10000), 10000);
-  assert.equal(normalizeOvertimeIntervalHours(0.75), 1);
-  assert.equal(calculateOvertimeTotal(0.75, 15000, 10000), 15000);
-  assert.equal(normalizeOvertimeIntervalHours(1.2), 1.5);
-  assert.equal(calculateOvertimeTotal(1.2, 15000, 10000), 25000);
-  assert.equal(normalizeOvertimeIntervalHours(1.7), 2);
-  assert.equal(calculateOvertimeTotal(1.7, 15000, 10000), 30000);
+  assert.equal(normalizeOvertimeIntervalHours(0.25), 0);
+  assert.equal(calculateOvertimeTotal(0.25, 15000, 10000), 0);
+  assert.equal(normalizeOvertimeIntervalHours(0.75), 0.5);
+  assert.equal(calculateOvertimeTotal(0.75, 15000, 10000), 10000);
+  // Official rule examples:
+  // 1 jam 15 menit (1.25) -> 1 jam = Rp15.000
+  assert.equal(normalizeOvertimeIntervalHours(1.25), 1);
+  assert.equal(calculateOvertimeTotal(1.25, 15000, 10000), 15000);
+  // 1 jam 45 menit (1.75) -> 1,5 jam = Rp25.000
+  assert.equal(normalizeOvertimeIntervalHours(1.75), 1.5);
+  assert.equal(calculateOvertimeTotal(1.75, 15000, 10000), 25000);
+  // 2 jam 15 menit (2.25) -> 2 jam = Rp30.000
+  assert.equal(normalizeOvertimeIntervalHours(2.25), 2);
+  assert.equal(calculateOvertimeTotal(2.25, 15000, 10000), 30000);
+  // 2 jam 30 menit (2.5) -> 2,5 jam = Rp40.000
+  assert.equal(normalizeOvertimeIntervalHours(2.5), 2.5);
+  assert.equal(calculateOvertimeTotal(2.5, 15000, 10000), 40000);
   assert.equal(calculateOvertimeTotal(0, 15000, 10000), 0);
   assert.equal(calculateOvertimeTotal(-1, 15000, 10000), 0);
 
-  const bd = describeOvertimeRateBreakdown(1.2, 15000, 10000);
+  const bd = describeOvertimeRateBreakdown(1.25, 15000, 10000);
   assert.equal(bd.rounded, true);
-  assert.equal(bd.billableHours, 1.5);
-  assert.equal(bd.totalAmount, 25000);
+  assert.equal(bd.billableHours, 1);
+  assert.equal(bd.totalAmount, 15000);
 });
 
 test('historical transaction rate is preserved when rate changes', () => {

@@ -41,6 +41,7 @@ import {
   fetchOvertimeSettings,
   fetchTeamRecap,
   importOvertimeEmployees,
+  recalculateAllOvertimeEntries,
   startOvertimeLiveWatcher,
   updateOvertimeEmployee,
   updateOvertimeEntry,
@@ -1747,7 +1748,7 @@ function renderTarifPage(): string {
     <div class="ot-settings-grid">
       <div class="ot-panel">
         <div class="ot-panel-head">
-          <div><h3 class="ot-panel-title">Skema Tarif Lembur Bertingkat</h3><p class="ot-panel-sub">Perubahan tarif hanya berlaku untuk transaksi baru. Transaksi lama tetap menyimpan nominal historisnya. Durasi non-kelipatan 30 menit dibulatkan ke atas per interval 30 menit.</p></div>
+          <div><h3 class="ot-panel-title">Skema Tarif Lembur Bertingkat</h3><p class="ot-panel-sub">Menggunakan interval 30 menit (sisa kurang dari 30 menit seperti 15 menit <strong>tidak dihitung</strong>). Contoh: 1j 15m = 1 jam, 1j 45m = 1,5 jam, 2j 15m = 2 jam, 2j 30m = 2,5 jam.</p></div>
         </div>
         <form id="ot-tarif-form" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
           <div class="ot-field grow">
@@ -1759,6 +1760,7 @@ function renderTarifPage(): string {
             <input type="number" class="ot-input num" id="ot-tarif-half-inp" min="0" step="500" value="${halfRate}" required />
           </div>
           <button type="submit" class="ot-btn ot-btn-primary">Simpan Tarif</button>
+          <button type="button" class="ot-btn" id="ot-recalc-all-btn" title="Backup dan hitung ulang seluruh transaksi lembur tersimpan dengan tarif aktif">Recalculate Data Lama</button>
         </form>
         <div class="ot-rate-preview">
           ${examples
@@ -1766,6 +1768,9 @@ function renderTarifPage(): string {
               (h) => `<div class="ot-rate-pill"><span class="muted">${h === 0.5 ? '30 menit' : `${formatHours(h)} jam`}</span><strong class="num">${esc(formatRupiah(calculateOvertimeTotal(h, rate, halfRate)))}</strong></div>`
             )
             .join('')}
+        </div>
+        <div style="margin-top:10px;font-size:12px;color:var(--text-subtle)">
+          Seluruh data lembur lama telah disesuaikan otomatis dengan backup permanen di tabel <code>overtime_entries_backup_tiered_v1</code> tanpa menghapus riwayat transaksi.
         </div>
       </div>
 
@@ -1790,7 +1795,7 @@ function renderTarifPage(): string {
         <div><h3 class="ot-panel-title">Riwayat Audit Lemburan</h3><p class="ot-panel-sub">Catatan perubahan tarif, input, edit, hapus, dan perpindahan tim</p></div>
         <select class="ot-select" id="ot-au-action" style="width:180px">
           <option value="ALL"${state.auditAction === 'ALL' ? ' selected' : ''}>Semua Aksi</option>
-          ${['CREATE', 'UPDATE', 'SOFT_DELETE', 'RATE_CHANGE', 'EMPLOYEE_CREATE', 'EMPLOYEE_TRANSFER_TEAM', 'EMPLOYEE_BULK_IMPORT']
+          ${['CREATE', 'UPDATE', 'SOFT_DELETE', 'RATE_CHANGE', 'RATE_RECALCULATE_MIGRATION', 'RATE_RECALCULATE_MANUAL', 'EMPLOYEE_CREATE', 'EMPLOYEE_TRANSFER_TEAM', 'EMPLOYEE_BULK_IMPORT']
             .map((a) => `<option value="${a}"${state.auditAction === a ? ' selected' : ''}>${a}</option>`)
             .join('')}
         </select>
@@ -1836,6 +1841,16 @@ function bindTarifPage(root: HTMLElement): void {
       await loadSubTab(root, false);
     } catch (err: any) {
       showToast(err?.message || 'Gagal menyimpan tarif.', 'err');
+    }
+  });
+  document.getElementById('ot-recalc-all-btn')?.addEventListener('click', async () => {
+    if (!window.confirm('Backup & hitung ulang SELURUH transaksi lembur yang tersimpan dengan tarif aktif (interval 30 menit, sisa < 30 menit tidak dihitung)?')) return;
+    try {
+      const r = await recalculateAllOvertimeEntries('Recalculation manual oleh Super Admin.');
+      showToast(`Selesai: ${r.updatedCount}/${r.totalChecked} transaksi diperbarui (Total ${formatRupiah(r.oldGrandTotal)} → ${formatRupiah(r.newGrandTotal)}).`, 'ok');
+      await loadSubTab(root, false);
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal melakukan recalculation.', 'err');
     }
   });
   document.getElementById('ot-tarif-manage-emp')?.addEventListener('click', () => {
@@ -1902,12 +1917,14 @@ function openDetailModal(e: OvertimeEntryDTO): void {
 }
 
 function openEditModal(root: HTMLElement, entry: OvertimeEntryDTO): void {
-  const entryHalfRate = entry.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
+  const rate = state.access?.hourlyRate ?? DEFAULT_OVERTIME_RATE;
+  const halfRate = state.access?.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
+  const initBd = describeOvertimeRateBreakdown(entry.hours, rate, halfRate);
   const modal = openModal(
     `<div class="ot-modal-head"><h3>Edit Lembur — ${esc(entry.employeeName)}</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
      <form id="ot-edit-form">
        <div class="ot-modal-body">
-         <div class="muted" style="font-size:12px">ID: <span class="mono">${esc(entry.employeeId)}</span> · Tim ${esc(entry.team)} · Tarif historis: <strong>${esc(formatRupiah(entry.ratePerHour))}/jam · ${esc(formatRupiah(entryHalfRate))}/30 mnt</strong></div>
+         <div class="muted" style="font-size:12px">ID: <span class="mono">${esc(entry.employeeId)}</span> · Tim ${esc(entry.team)} · Tarif standar: <strong>${esc(formatRupiah(rate))}/jam · ${esc(formatRupiah(halfRate))}/30 mnt</strong></div>
          <div class="ot-form-grid-2">
            <div class="ot-field"><label>Tanggal</label><input type="date" class="ot-input" id="ot-ed-date" value="${esc(entry.overtimeDate)}" required /></div>
            <div class="ot-field"><label>Jam Lembur</label><input type="text" inputmode="decimal" class="ot-input num" id="ot-ed-hrs" value="${esc(String(entry.hours))}" required /></div>
@@ -1915,8 +1932,11 @@ function openEditModal(root: HTMLElement, entry: OvertimeEntryDTO): void {
          <div class="ot-field"><label>Deskripsi Pekerjaan</label><input type="text" class="ot-input" id="ot-ed-act" value="${esc(entry.activity)}" required /></div>
          <div class="ot-field"><label>Catatan</label><input type="text" class="ot-input" id="ot-ed-notes" value="${esc(entry.notes)}" /></div>
          <div class="ot-total-banner" style="padding:10px 12px">
-           <span style="font-size:12.5px;color:var(--text-subtle)">Nominal setelah perubahan</span>
-           <strong class="num" id="ot-ed-prev">${esc(formatRupiah(entry.totalAmount))}</strong>
+           <div>
+             <div style="font-size:12.5px;color:var(--text-subtle)">Nominal setelah perubahan</div>
+             <div style="font-size:11px;color:var(--text-subtle)" id="ot-ed-bd">${esc(initBd.label)}</div>
+           </div>
+           <strong class="num" id="ot-ed-prev">${esc(formatRupiah(initBd.totalAmount))}</strong>
          </div>
        </div>
        <div class="ot-modal-foot">
@@ -1927,15 +1947,12 @@ function openEditModal(root: HTMLElement, entry: OvertimeEntryDTO): void {
   );
   const hrsInp = modal.querySelector('#ot-ed-hrs') as HTMLInputElement;
   const prev = modal.querySelector('#ot-ed-prev') as HTMLElement;
+  const bdEl = modal.querySelector('#ot-ed-bd') as HTMLElement;
   hrsInp.addEventListener('input', () => {
     const h = roundHours(hrsInp.value);
-    const est =
-      !Number.isFinite(h) || h <= 0
-        ? 0
-        : h === entry.hours
-          ? entry.totalAmount
-          : calculateOvertimeTotal(h, entry.ratePerHour, entryHalfRate);
-    prev.textContent = formatRupiah(est);
+    const bd = describeOvertimeRateBreakdown(h, rate, halfRate);
+    prev.textContent = formatRupiah(!Number.isFinite(h) || h <= 0 ? 0 : bd.totalAmount);
+    bdEl.textContent = bd.label;
   });
   modal.querySelector('#ot-edit-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();

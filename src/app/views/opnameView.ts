@@ -46,7 +46,7 @@ export function renderOpname(root, d, an) {
         '<td class="mono">' + esc(it.sku) + '</td>' +
         '<td>' + esc(it.nama || '-') + '</td>' +
         '<td class="right num">' + fmtNum(it.qty) + '</td>' +
-        '<td class="right"><input type="text" inputmode="decimal" class="input num op-fisik" data-idx="' + idx + '" value="' + it.qty + '" style="text-align:right;padding:5px 8px" /></td>' +
+        '<td class="right"><input type="text" inputmode="decimal" class="input num op-fisik" data-idx="' + idx + '" value="' + it.qty + '" aria-label="Qty fisik untuk ' + esc(it.sku + ' ' + (it.nama || '')) + '" style="text-align:right;padding:5px 8px" /></td>' +
         '<td class="right num" id="op-diff-' + idx + '"><span class="badge badge-neutral">0</span></td>' +
         '</tr>';
     });

@@ -466,15 +466,15 @@ export function renderStok(root, d, an) {
     })).filter(row => row.stock > 0 && row.info.isAlert &&
       (stockExpiryFilter === 'all' || (row.info.status === 'expired') === (stockExpiryFilter === 'expired')));
     root.innerHTML = pageHeaderHtml('Cek Expiry', 'Lihat batch dengan stok di rak yang sudah expired atau akan expired dalam kurang dari 7 bulan.',
-      '<button type="button" class="btn" id="stock-expiry-back">Kembali ke Stok Aktif</button>') +
-      '<div class="card"><label for="stock-expiry-filter">Status Expiry</label><select class="input" id="stock-expiry-filter">' +
-      '<option value="all">Semua peringatan</option><option value="expired">Sudah Expired</option><option value="soon">Kurang dari 7 Bulan</option></select>' +
-      '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>SKU / Barcode</th><th>Barang</th><th>Batch</th><th>Expiry Date</th><th>Stok Rak</th><th>Status Expiry</th></tr></thead><tbody>' +
-      (batches.map(({batch,info,stock}) => '<tr><td>' + esc(batch.lok) + '</td><td>' + esc(batch.sku) + ' / ' +
-        esc(batch.barcode || '—') + '</td><td>' + esc(batch.nama) + '</td><td>' + esc(batch.batch || '—') +
-        '</td><td>' + esc(batch.exp) + '</td><td>' + fmtNum(stock) + '</td><td><span class="badge ' + info.badgeCls +
+      '<button type="button" class="btn btn-sm" id="stock-expiry-back">Kembali ke Stok Aktif</button>') +
+      '<div class="card"><div class="field" style="max-width:260px;margin-bottom:14px"><label for="stock-expiry-filter">Status Expiry</label><select class="input" id="stock-expiry-filter">' +
+      '<option value="all">Semua peringatan</option><option value="expired">Sudah Expired</option><option value="soon">Kurang dari 7 Bulan</option></select></div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>SKU / Barcode</th><th>Barang</th><th>Batch</th><th>Expiry Date</th><th class="right">Stok Rak</th><th>Status Expiry</th></tr></thead><tbody>' +
+      (batches.map(({batch,info,stock}) => '<tr><td><span class="masuk-loc-pill">' + esc(batch.lok) + '</span></td><td class="mono">' + esc(batch.sku) + ' / ' +
+        esc(batch.barcode || '—') + '</td><td>' + esc(batch.nama) + '</td><td class="mono">' + esc(batch.batch || '—') +
+        '</td><td class="num">' + esc(batch.exp) + '</td><td class="right num"><strong>' + fmtNum(stock) + '</strong></td><td><span class="badge ' + info.badgeCls +
         '">' + esc(info.label) + '</span></td></tr>').join('') ||
-        '<tr><td colspan="7">Tidak ada stok yang cocok dengan status ini.</td></tr>') + '</tbody></table></div></div>';
+        '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">Tidak ada stok yang cocok dengan status ini.</td></tr>') + '</tbody></table></div></div>';
     const filter = byId('stock-expiry-filter');
     filter.value = stockExpiryFilter;
     filter.onchange = () => { stockExpiryFilter = filter.value; renderApp(); };
@@ -1475,8 +1475,8 @@ export function renderAnalitik(root, d, an) {
     var hOut = Math.round((x.keluar / maxDayVal) * plotH);
     var xIn = cx - barW - 1;
     var xOut = cx + 1;
-    svgParts += '<rect x="' + xIn + '" y="' + (padT + plotH - hIn) + '" width="' + barW + '" height="' + hIn + '" rx="3" fill="#16a34a"><title>' + esc(x.tgl) + ' Masuk: ' + fmtNum(x.masuk) + '</title></rect>';
-    svgParts += '<rect x="' + xOut + '" y="' + (padT + plotH - hOut) + '" width="' + barW + '" height="' + hOut + '" rx="3" fill="#b5154f"><title>' + esc(x.tgl) + ' Keluar: ' + fmtNum(x.keluar) + '</title></rect>';
+    svgParts += '<rect x="' + xIn + '" y="' + (padT + plotH - hIn) + '" width="' + barW + '" height="' + hIn + '" rx="3" fill="var(--ok)"><title>' + esc(x.tgl) + ' Masuk: ' + fmtNum(x.masuk) + '</title></rect>';
+    svgParts += '<rect x="' + xOut + '" y="' + (padT + plotH - hOut) + '" width="' + barW + '" height="' + hOut + '" rx="3" fill="var(--accent)"><title>' + esc(x.tgl) + ' Keluar: ' + fmtNum(x.keluar) + '</title></rect>';
     svgParts += '<text x="' + cx + '" y="' + (svgH - 14) + '" text-anchor="middle" font-size="10" fill="var(--text-subtle)">' + esc(x.tgl.slice(5)) + '</text>';
   });
   svgParts += '</svg>';
@@ -1555,7 +1555,7 @@ export function renderAnalitik(root, d, an) {
 
   // Grafik 14 hari
   html += '<div class="card"><div class="card-header"><h2 class="card-title">Masuk vs Keluar (14 Hari Terakhir)</h2>' +
-    '<div style="display:flex;gap:12px;font-size:12px"><span style="color:#16a34a;font-weight:600">■ Barang Masuk</span><span style="color:#b5154f;font-weight:600">■ Barang Keluar</span></div>' +
+    '<div class="viz-legend"><span class="viz-legend-item"><span class="viz-swatch" style="background:var(--ok)"></span>Barang Masuk</span><span class="viz-legend-item"><span class="viz-swatch" style="background:var(--accent)"></span>Barang Keluar</span></div>' +
     '</div><div class="chart-box">' + svgParts + '</div></div>';
 
   // Saran Reorder

@@ -19,9 +19,11 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
 <body class="auth-locked">
+  <a class="skip-link" href="#main-content">Lewati ke konten utama</a>
+
   <main id="app-login-screen" class="login-gate" aria-label="Masuk aplikasi">
     <div class="login-card">
-      <section class="login-showcase" aria-label="Sarlett Inventory">
+      <section class="login-showcase" aria-label="Scarlett Inventory">
         <div class="login-brand">
           <div class="login-logo-mark" id="login-brand-logo" aria-hidden="true">
             <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -30,7 +32,7 @@
             </svg>
           </div>
           <div>
-            <div class="login-brand-title" id="login-brand-title">Sarlett Inventory</div>
+            <div class="login-brand-title" id="login-brand-title">Scarlett Inventory</div>
             <div class="login-brand-sub">Sistem Manajemen Gudang</div>
           </div>
         </div>
@@ -74,7 +76,7 @@
 
   <div class="app-shell">
     <aside class="sidebar" id="sidebar-nav" aria-label="Navigasi utama"></aside>
-    <main class="main-content">
+    <main class="main-content" id="main-content" tabindex="-1">
       <div id="storage-banner" class="storage-banner" role="alert">
         <span>Penyimpanan browser penuh atau dibatasi. Segera salin cadangan JSON di menu Pengaturan agar data tetap aman.</span>
         <button type="button" class="btn btn-sm" id="banner-backup-btn">Buka Pengaturan</button>

@@ -458,7 +458,22 @@
 }
 
 @media (max-width: 768px) {
+  .va-arrival-head-left {
+    min-width: 0;
+  }
   .va-bk-summary-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .va-bk-dialog {
+    width: calc(100vw - 16px);
+    max-height: 92dvh;
+    padding: 12px;
+  }
+}
+
+@media (max-width: 380px) {
+  .va-kpi-grid,
+  .va-bk-summary-grid {
+    grid-template-columns: 1fr;
   }
 }

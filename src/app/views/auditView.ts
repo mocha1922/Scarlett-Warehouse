@@ -8,7 +8,7 @@ import {
 } from '../core/auditTimestamp.ts';
 import { getWhMeta, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { confirmDialog, openCopyTSV, showToast } from '../ui/feedback.ts';
+import { confirmDialog, openCopyTSV, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { byId } from '../utils/dom.ts';
 import { esc, fmtNum, normBarcode, normLoc, normSku } from '../utils/format.ts';
@@ -115,7 +115,7 @@ function openAuditDiffModal(entry: AuditLogEntry): void {
         '<table><thead><tr><th>Field</th><th>Sebelum Perubahan</th><th>Setelah Perubahan</th></tr></thead><tbody>' +
         changedRows
           .map((r) => {
-            const rowCls = r.changed ? ' style="background:rgba(245,158,11,0.08)"' : '';
+            const rowCls = r.changed ? ' style="background:var(--warn-bg)"' : '';
             return (
               `<tr${rowCls}>` +
               `<td class="mono" style="font-size:12px"><strong>${esc(r.key)}</strong></td>` +
@@ -147,9 +147,9 @@ function openAuditDiffModal(entry: AuditLogEntry): void {
     diffTableHtml +
     '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px">' +
     '<div><div class="sj-detail-label" style="margin-bottom:4px">Snapshot Sebelum (Before)</div>' +
-    `<pre class="mono" style="margin:0;padding:10px;border-radius:8px;background:var(--bg-subtle,rgba(128,128,128,0.08));font-size:11.5px;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-word">${esc(beforeJson)}</pre></div>` +
+    `<pre class="mono" style="margin:0;padding:10px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);font-size:11.5px;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-word">${esc(beforeJson)}</pre></div>` +
     '<div><div class="sj-detail-label" style="margin-bottom:4px">Snapshot Sesudah (After)</div>' +
-    `<pre class="mono" style="margin:0;padding:10px;border-radius:8px;background:var(--bg-subtle,rgba(128,128,128,0.08));font-size:11.5px;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-word">${esc(afterJson)}</pre></div>` +
+    `<pre class="mono" style="margin:0;padding:10px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);font-size:11.5px;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-word">${esc(afterJson)}</pre></div>` +
     '</div>';
 
   modalEl.classList.add('open');
@@ -374,64 +374,60 @@ export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
     });
   }
 
-  root.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h2>Riwayat Aktivitas &amp; Audit Trail</h2>
-        <p>Jejak otomatis seluruh input, perubahan, transaksi, dan penghapusan (standar waktu WIB / Asia/Jakarta UTC+7 · ${esc(whName)}).</p>
-      </div>
-      <div class="toolbar">
-        <button type="button" class="btn btn-sm" id="audit-copy-tsv">Salin TSV Audit</button>
-        <button type="button" class="btn btn-sm" id="audit-reset-filter">Reset Filter</button>
-      </div>
-    </div>
-
-    <div class="kpi-grid" style="margin-bottom:14px">
+  root.innerHTML =
+    pageHeaderHtml(
+      'Riwayat Aktivitas & Audit Trail',
+      `Jejak otomatis seluruh input, perubahan, transaksi, dan penghapusan (standar waktu WIB / Asia/Jakarta UTC+7 · ${whName}).`,
+      '<button type="button" class="btn btn-sm" id="audit-copy-tsv">Salin TSV Audit</button>' +
+        '<button type="button" class="btn btn-sm" id="audit-reset-filter">Reset Filter</button>'
+    ) +
+    `
+    <div class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-lbl">Total Log Tersimpan</div>
-        <div class="kpi-val" id="audit-kpi-total">${fmtNum(kpiTotalCount)}</div>
+        <div class="kpi-label">Total Log Tersimpan</div>
+        <div class="kpi-value num" id="audit-kpi-total">${fmtNum(kpiTotalCount)}</div>
         <div class="kpi-sub">Maks. 1.500 log terbaru per gudang</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-lbl">Aktivitas Hari Ini (WIB)</div>
-        <div class="kpi-val" id="audit-kpi-today">${fmtNum(kpiTodayCount)}</div>
+        <div class="kpi-label">Aktivitas Hari Ini (WIB)</div>
+        <div class="kpi-value num" id="audit-kpi-today">${fmtNum(kpiTodayCount)}</div>
         <div class="kpi-sub">${esc(todayWib)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-lbl">Riwayat Hapus (Soft Delete)</div>
-        <div class="kpi-val" id="audit-kpi-delete">${fmtNum(kpiDeleteCount)}</div>
+        <div class="kpi-label">Riwayat Hapus (Soft Delete)</div>
+        <div class="kpi-value num" id="audit-kpi-delete">${fmtNum(kpiDeleteCount)}</div>
         <div class="kpi-sub">Dapat diaudit &amp; dipulihkan</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-lbl">User / Pelaku Tercatat</div>
-        <div class="kpi-val" id="audit-kpi-actors">${fmtNum(actors.length)}</div>
+        <div class="kpi-label">User / Pelaku Tercatat</div>
+        <div class="kpi-value num" id="audit-kpi-actors">${fmtNum(actors.length)}</div>
         <div class="kpi-sub">Otomatis dari akun aktif</div>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-head">
-        <h3>Filter Jejak Aktivitas</h3>
+      <div class="card-header">
+        <h2 class="card-title">Filter Jejak Aktivitas</h2>
         <span class="muted" id="audit-count-label" style="font-size:12.5px"></span>
       </div>
-      <div class="filter-bar" style="flex-wrap:wrap;gap:8px;margin-bottom:12px">
-        <div style="position:relative;flex:1;min-width:220px">
+      <div class="filter-bar" style="margin-bottom:12px">
+        <div class="search-wrap" style="flex:1 1 220px;max-width:none">
           <input id="audit-q" type="search" class="input" placeholder="Cari waktu, modul, SKU/barang, ringkasan, pelaku…" value="${esc(f.q)}" />
         </div>
-        <select id="audit-mod" class="select" style="min-width:155px">
+        <select id="audit-mod" class="input filter-select" aria-label="Filter modul">
           <option value="all">Semua Modul</option>
           ${modules.map((m) => `<option value="${esc(m)}"${f.module === m ? ' selected' : ''}>${esc(m)}</option>`).join('')}
         </select>
-        <select id="audit-act" class="select" style="min-width:140px">
+        <select id="audit-act" class="input filter-select" aria-label="Filter aksi">
           <option value="all">Semua Aksi</option>
           ${actions.map((a) => `<option value="${esc(a)}"${f.action === a ? ' selected' : ''}>${esc(a)}</option>`).join('')}
         </select>
-        <select id="audit-actor" class="select" style="min-width:150px">
+        <select id="audit-actor" class="input filter-select" aria-label="Filter pelaku">
           <option value="">Semua Pelaku</option>
           ${actors.map((u) => `<option value="${esc(u)}"${f.actor === u ? ' selected' : ''}>${esc(u)}</option>`).join('')}
         </select>
-        <input id="audit-from" type="date" class="input" value="${esc(f.from)}" title="Dari Tanggal (WIB)" />
-        <input id="audit-to" type="date" class="input" value="${esc(f.to)}" title="Sampai Tanggal (WIB)" />
+        <input id="audit-from" type="date" class="input filter-date" value="${esc(f.from)}" title="Dari Tanggal (WIB)" aria-label="Dari tanggal" />
+        <input id="audit-to" type="date" class="input filter-date" value="${esc(f.to)}" title="Sampai Tanggal (WIB)" aria-label="Sampai tanggal" />
       </div>
 
       <div id="audit-table-wrap"></div>

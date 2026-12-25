@@ -200,6 +200,28 @@ function isSuratJalanUrl(): boolean {
   }
 }
 
+function isBulkReconciliationUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    var path = String(window.location.pathname || '').toLowerCase();
+    var hash = String(window.location.hash || '').toLowerCase();
+    var params = new URLSearchParams(window.location.search || '');
+    var qTab = String(params.get('tab') || params.get('subtab') || params.get('menu') || params.get('page') || '').toLowerCase();
+    return (
+      path.includes('reconciliation') ||
+      path.includes('bulk-klop') ||
+      hash.includes('reconciliation') ||
+      hash.includes('bulk-klop') ||
+      qTab === 'reconciliation' ||
+      qTab === 'bulk-reconciliation' ||
+      qTab === 'bulk_klop' ||
+      qTab === 'bulk-klop'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function enforceRoleRouteGuard() {
   var role = getEffectiveRole();
   var allowed = getAllowedTabsForRole(role);
@@ -215,6 +237,24 @@ export function enforceRoleRouteGuard() {
         cleanUrl.pathname = '/';
       }
       window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search);
+    } catch {
+      // ignore history errors
+    }
+  }
+  // Block direct URL navigation to Super Admin Bulk Reconciliation for Admin & Stockkeeper.
+  if (isBulkReconciliationUrl() && role !== 'super_admin') {
+    appState.currentTab = role === 'admin' ? 'inbound' : defaultTabForRole(role);
+    try {
+      var cleanReconUrl = new URL(window.location.href);
+      cleanReconUrl.searchParams.delete('subtab');
+      cleanReconUrl.searchParams.delete('tab');
+      cleanReconUrl.searchParams.delete('menu');
+      cleanReconUrl.searchParams.delete('page');
+      cleanReconUrl.hash = '';
+      if (/reconciliation|bulk-klop/i.test(cleanReconUrl.pathname)) {
+        cleanReconUrl.pathname = '/';
+      }
+      window.history.replaceState(null, '', cleanReconUrl.pathname + cleanReconUrl.search);
     } catch {
       // ignore history errors
     }

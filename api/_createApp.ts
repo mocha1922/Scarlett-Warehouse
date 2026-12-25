@@ -1,5 +1,10 @@
 import { datedKey, receiptKeyFor, label as documentLabel } from '../src/app/core/documentDates.js';
 import { applyBulkKlopSubmission } from '../src/app/core/bulkKlop.js';
+import {
+  executeBulkReconciliationBatch,
+  queryBulkReconciliationPreview,
+  type ReconciliationExecutionRun,
+} from '../src/app/core/bulkReconciliation.js';
 import {recordDevice,deviceReport} from './_deviceHealth.js';
 import { directDatabaseUrl, streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
@@ -3853,8 +3858,14 @@ export function createApp(options?: CreateAppOptions) {
       for (const row of receipts) {
         const prior = oldById.get(row.id);
         if (prior?.ancanthoDone === true) continue;
+        const resolvedApprovedKey = resolve(row);
+        if (typeof row.reconciliationExecutionId === 'string' && row.reconciliationExecutionId.trim()) {
+          // Server-verified Super Admin bulk reconciliation supports deterministic cross-day / PO-matched receipts
+          targetDocs.add(resolvedApprovedKey);
+          continue;
+        }
         const key = resolve({...row, sjApprovalDate: undefined});
-        if (key !== resolve(row)) return 'Tanggal penerimaan tidak cocok dengan Surat Jalan. Periksa kembali.';
+        if (key !== resolvedApprovedKey) return 'Tanggal penerimaan tidak cocok dengan Surat Jalan. Periksa kembali.';
         targetDocs.add(key);
       }
       if (!targetDocs.size) continue;
@@ -4191,16 +4202,28 @@ export function createApp(options?: CreateAppOptions) {
     })
   );
 
-  // Bounded in-memory idempotency cache for Bulk Klop submissions (prevents duplicate processing on retry)
+  // Bounded in-memory idempotency caches for Super Admin Bulk Reconciliation & legacy Bulk Klop
   const bulkKlopIdemCache = new Map<string, Record<string, unknown>>();
+  const bulkReconIdemCache = new Map<string, Record<string, unknown>>();
   const bulkKlopSubmitSchema = z.object({
     warehouseId: z.string().trim().min(1).max(64).default('gp1'),
     documents: z.array(z.string().trim().min(1).max(256)).min(1).max(500),
     actorName: z.string().trim().max(120).optional().default(''),
     idempotencyKey: z.string().trim().min(8).max(120),
   });
+  const bulkReconExecuteSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    executionId: z.string().trim().min(6).max(120),
+    idempotencyKey: z.string().trim().min(8).max(120),
+    documents: z.array(z.string().trim().min(1).max(256)).min(1).max(50),
+    batchIndex: z.coerce.number().int().min(1).max(500).optional().default(1),
+    totalBatches: z.coerce.number().int().min(1).max(500).optional().default(1),
+    actorName: z.string().trim().max(120).optional().default(''),
+    isRetry: z.boolean().optional().default(false),
+  });
 
-  // Strict backend RBAC guard for Surat Jalan endpoints: Stockkeeper is ALWAYS denied (403).
+  // Strict backend RBAC guard for Surat Jalan endpoints: Stockkeeper is ALWAYS denied (403);
+  // Bulk Reconciliation & Legacy Cleanup endpoints are STRICTLY SUPER ADMIN ONLY (403 for Admin too).
   app.use(
     '/api/surat-jalan',
     asyncHandler(async (req: Request, res: Response) => {
@@ -4221,7 +4244,331 @@ export function createApp(options?: CreateAppOptions) {
         return;
       }
 
+      // === SUPER ADMIN ONLY: BULK RECONCILIATION SURAT JALAN LAMA ===
+      if (req.path === '/reconciliation/preview' || req.path === '/reconciliation/runs' || req.path === '/reconciliation/execute') {
+        if (effectiveRole !== 'super_admin') {
+          res.status(403).json({
+            error: 'Akses ditolak. Fitur Bulk Reconciliation Surat Jalan Lama hanya diperbolehkan untuk Super Admin.',
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && req.path === '/reconciliation/preview') {
+          const warehouseId = typeof req.query.warehouseId === 'string' && req.query.warehouseId.trim()
+            ? req.query.warehouseId.trim().slice(0, 64)
+            : 'gp1';
+          const state = await readSharedWarehouseState();
+          const wh = isPlainObject(state.warehouses?.[warehouseId]) ? state.warehouses[warehouseId] : null;
+          if (!wh) {
+            res.status(404).json({ error: `Gudang ${warehouseId} tidak ditemukan.` });
+            return;
+          }
+          const todayIso = todayServerWibISO(Date.now());
+          const preview = queryBulkReconciliationPreview(
+            wh,
+            warehouseId,
+            {
+              scope: req.query.scope === 'all' ? 'all' : 'legacy',
+              status: typeof req.query.status === 'string' ? req.query.status : 'pending_all',
+              sj: typeof req.query.sj === 'string' ? req.query.sj : '',
+              po: typeof req.query.po === 'string' ? req.query.po : '',
+              sku: typeof req.query.sku === 'string' ? req.query.sku : '',
+              dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : '',
+              dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : '',
+              sort: req.query.sort === 'newest' ? 'newest' : 'oldest',
+              page: Number(req.query.page || 1),
+              pageSize: Number(req.query.pageSize || 25),
+            },
+            todayIso
+          );
+          const rawRuns = Array.isArray(wh.reconciliationRuns)
+            ? (wh.reconciliationRuns as ReconciliationExecutionRun[])
+            : [];
+          const recentRuns = rawRuns.slice(0, 15).map((r) => ({
+            executionId: r.executionId,
+            executedBy: r.executedBy,
+            executedAt: r.executedAt,
+            isRetry: Boolean(r.isRetry),
+            batchIndex: r.batchIndex,
+            totalBatches: r.totalBatches,
+            selectedCount: r.selectedCount,
+            succeededCount: r.succeededCount,
+            skippedCount: r.skippedCount,
+            failedCount: r.failedCount,
+            totalReconciledQty: r.totalReconciledQty,
+            totalReconciledReceipts: r.totalReconciledReceipts,
+            failedDocKeys: Array.isArray(r.failed) ? r.failed.map((f) => f.docKey) : [],
+          }));
+          res.json({
+            ok: true,
+            revision: state.revision,
+            ...preview,
+            recentRuns,
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && req.path === '/reconciliation/runs') {
+          const warehouseId = typeof req.query.warehouseId === 'string' && req.query.warehouseId.trim()
+            ? req.query.warehouseId.trim().slice(0, 64)
+            : 'gp1';
+          const state = await readSharedWarehouseState();
+          const wh = isPlainObject(state.warehouses?.[warehouseId]) ? state.warehouses[warehouseId] : null;
+          if (!wh) {
+            res.status(404).json({ error: `Gudang ${warehouseId} tidak ditemukan.` });
+            return;
+          }
+          const runs = Array.isArray(wh.reconciliationRuns) ? wh.reconciliationRuns.slice(0, 50) : [];
+          res.json({ ok: true, warehouseId, revision: state.revision, runs });
+          return;
+        }
+
+        if (req.method === 'POST' && req.path === '/reconciliation/execute') {
+          const parsed = bulkReconExecuteSchema.safeParse(req.body);
+          if (!parsed.success) {
+            res.status(400).json({
+              error: 'Payload Bulk Reconciliation tidak valid. Setiap batch wajib memuat 1 hingga 50 dokumen.',
+            });
+            return;
+          }
+          const {
+            warehouseId,
+            executionId,
+            idempotencyKey,
+            documents,
+            batchIndex,
+            totalBatches,
+            actorName,
+            isRetry,
+          } = parsed.data;
+          const idemCacheKey = `${warehouseId}:${idempotencyKey}`;
+          const cachedResp = bulkReconIdemCache.get(idemCacheKey);
+          if (cachedResp) {
+            res.json({ ...cachedResp, idempotentReplay: true });
+            return;
+          }
+
+          const actorEmail = authState.session?.sub || 'super_admin';
+          const effectiveActor = actorName || actorEmail;
+          const nowMs = Date.now();
+          const nowWib = formatServerWibDateTime(nowMs);
+          const todayIso = todayServerWibISO(nowMs);
+          const storageMode = hasPostgresConfig() ? 'postgres' : getKvConfig() ? 'kv' : 'file';
+
+          const runReconOnState = (state: SharedWarehouseState) => {
+            const prevWh = isPlainObject(state.warehouses?.[warehouseId]) ? state.warehouses[warehouseId] : null;
+            if (!prevWh) {
+              return { ok: false as const, status: 404, error: `Gudang ${warehouseId} tidak ditemukan.` };
+            }
+
+            // Persistent idempotency lookup in persisted reconciliationRuns (survives serverless cold starts!)
+            const existingRun = (Array.isArray(prevWh.reconciliationRuns) ? prevWh.reconciliationRuns : []).find(
+              (r) => isPlainObject(r) && r.idempotencyKey === idempotencyKey
+            ) as ReconciliationExecutionRun | undefined;
+            if (existingRun) {
+              return {
+                ok: true as const,
+                noop: true as const,
+                responseBody: {
+                  ok: true,
+                  idempotentReplay: true,
+                  warehouseId,
+                  revision: state.revision,
+                  run: existingRun,
+                },
+              };
+            }
+
+            // Deep-clone only mutable collections (preserve inboundRegister & original quantities untouched!)
+            const nextWh: Record<string, unknown> = {
+              ...prevWh,
+              masuk: (Array.isArray(prevWh.masuk) ? prevWh.masuk : []).map((row) =>
+                isPlainObject(row) ? { ...row } : row
+              ),
+              auditLogs: Array.isArray(prevWh.auditLogs) ? [...prevWh.auditLogs] : [],
+              reconciliationRuns: Array.isArray(prevWh.reconciliationRuns) ? [...prevWh.reconciliationRuns] : [],
+            };
+
+            const batchRes = executeBulkReconciliationBatch(nextWh, warehouseId, documents, {
+              executionId,
+              idempotencyKey,
+              actorName: effectiveActor,
+              actorEmail,
+              nowWib,
+              nowMs,
+              todayIso,
+              batchIndex,
+              totalBatches,
+              isRetry,
+            });
+
+            if (!batchRes.mutated && batchRes.run.failedCount === 0) {
+              return {
+                ok: true as const,
+                noop: true as const,
+                responseBody: {
+                  ok: true,
+                  warehouseId,
+                  revision: state.revision,
+                  run: batchRes.run,
+                },
+              };
+            }
+
+            const nextWarehouses = {
+              ...state.warehouses,
+              [warehouseId]: nextWh,
+            };
+            const deltaForClients = computeSnapshotDelta(
+              state.warehousesMeta,
+              state.warehouses,
+              state.warehousesMeta,
+              nextWarehouses,
+              { preserveAuditLogs: false }
+            );
+            if (!deltaForClients) {
+              return {
+                ok: true as const,
+                noop: true as const,
+                responseBody: {
+                  ok: true,
+                  warehouseId,
+                  revision: state.revision,
+                  run: batchRes.run,
+                },
+              };
+            }
+
+            // Final server-side integrity guard
+            if (batchRes.mutated) {
+              const sjErr = checkSuratJalanApprovals(state.warehouses, nextWarehouses, deltaForClients);
+              if (sjErr) {
+                return { ok: false as const, status: 422, error: sjErr };
+              }
+            }
+
+            const nextState: SharedWarehouseState = {
+              revision: state.revision + 1,
+              updatedAt: nowMs,
+              updatedBy: actorEmail,
+              warehousesMeta: state.warehousesMeta,
+              warehouses: nextWarehouses,
+            };
+            const deltaEntry: DeltaLogEntry = {
+              revision: nextState.revision,
+              updatedAt: nextState.updatedAt,
+              updatedBy: nextState.updatedBy,
+              delta: deltaForClients,
+            };
+            return {
+              ok: true as const,
+              noop: false as const,
+              nextState,
+              deltaEntry,
+              responseBody: {
+                ok: true,
+                warehouseId,
+                revision: nextState.revision,
+                run: batchRes.run,
+              },
+            };
+          };
+
+          if (storageMode === 'postgres') {
+            let lastError: { status: number; error: string } | null = null;
+            for (let attempt = 0; attempt < 4; attempt++) {
+              const currentState = await readSharedWarehouseState(true);
+              const outcome = runReconOnState(currentState);
+              if (!outcome.ok) {
+                res.status(outcome.status).json({ error: outcome.error });
+                return;
+              }
+              if (outcome.noop) {
+                res.json(outcome.responseBody);
+                return;
+              }
+              let committedBody = outcome.responseBody;
+              const cas = await pgCasWarehouseStateWithDelta(
+                currentState.revision,
+                false,
+                (lockedRaw) => {
+                  const lockedState = sanitizeWarehouseState(lockedRaw);
+                  const lockedOutcome = runReconOnState(lockedState);
+                  if (!lockedOutcome.ok) {
+                    return { ok: false as const, status: lockedOutcome.status, error: lockedOutcome.error };
+                  }
+                  committedBody = lockedOutcome.responseBody;
+                  if (lockedOutcome.noop) {
+                    return { ok: true as const, noop: true as const };
+                  }
+                  return {
+                    ok: true as const,
+                    noop: false as const,
+                    nextState: lockedOutcome.nextState,
+                    deltaEntry: lockedOutcome.deltaEntry,
+                  };
+                },
+                MAX_DELTA_ENTRIES,
+                () => getPostgresFallbackSeed()
+              );
+
+              if (cas.kind === 'conflict') {
+                lastError = { status: 409, error: 'Konflik sinkronisasi concurrent saat Bulk Reconciliation. Silakan coba lagi.' };
+                continue;
+              }
+              if (cas.kind === 'error') {
+                res.status(cas.status).json({ error: cas.error });
+                return;
+              }
+              if (cas.kind === 'noop') {
+                res.json(committedBody);
+                return;
+              }
+              memoryWarehouseState = cas.nextState;
+              auditIndexCache.clear();
+              invalidateServerStockIndexCache();
+              await publishWarehouseRevision(cas.nextState.revision);
+              const finalResp = { ...committedBody, revision: cas.nextState.revision };
+              if (bulkReconIdemCache.size >= 200) {
+                const firstKey = bulkReconIdemCache.keys().next().value;
+                if (firstKey) bulkReconIdemCache.delete(firstKey);
+              }
+              bulkReconIdemCache.set(idemCacheKey, finalResp);
+              res.json(finalResp);
+              return;
+            }
+            res.status(lastError?.status || 409).json({
+              error: lastError?.error || 'Konflik concurrent saat Bulk Reconciliation. Silakan coba ulang.',
+            });
+            return;
+          }
+
+          const serialized = await runWarehouseMutationSerialized(async () => {
+            const currentState = await readSharedWarehouseState();
+            const outcome = runReconOnState(currentState);
+            if (!outcome.ok) return { status: outcome.status, body: { error: outcome.error } };
+            if (outcome.noop) return { status: 200, body: outcome.responseBody };
+            await writeSharedWarehouseState(outcome.nextState);
+            await appendWarehouseDeltaUnsafe(outcome.deltaEntry);
+            if (bulkReconIdemCache.size >= 200) {
+              const firstKey = bulkReconIdemCache.keys().next().value;
+              if (firstKey) bulkReconIdemCache.delete(firstKey);
+            }
+            bulkReconIdemCache.set(idemCacheKey, outcome.responseBody);
+            return { status: 200, body: outcome.responseBody };
+          });
+          res.status(serialized.status).json(serialized.body);
+          return;
+        }
+      }
+
       if (req.method === 'POST' && req.path === '/bulk-klop') {
+        if (effectiveRole !== 'super_admin') {
+          res.status(403).json({
+            error: 'Akses ditolak. Proses massal Surat Jalan lama hanya diperbolehkan untuk Super Admin.',
+          });
+          return;
+        }
         const parsed = bulkKlopSubmitSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({

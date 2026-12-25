@@ -175,6 +175,31 @@ function isOvertimeUrl(): boolean {
   }
 }
 
+function isSuratJalanUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    var path = String(window.location.pathname || '').toLowerCase();
+    var hash = String(window.location.hash || '').toLowerCase();
+    var params = new URLSearchParams(window.location.search || '');
+    var qTab = String(params.get('tab') || params.get('menu') || params.get('page') || '').toLowerCase();
+    return (
+      path === '/surat-jalan' ||
+      path.startsWith('/surat-jalan/') ||
+      path === '/inbound' ||
+      path.startsWith('/inbound/') ||
+      hash === '#inbound' ||
+      hash === '#/inbound' ||
+      hash === '#surat-jalan' ||
+      hash === '#/surat-jalan' ||
+      qTab === 'inbound' ||
+      qTab === 'surat-jalan' ||
+      qTab === 'surat_jalan'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function enforceRoleRouteGuard() {
   var role = getEffectiveRole();
   var allowed = getAllowedTabsForRole(role);
@@ -207,6 +232,23 @@ export function enforceRoleRouteGuard() {
         cleanOtUrl.pathname = '/';
       }
       window.history.replaceState(null, '', cleanOtUrl.pathname + cleanOtUrl.search);
+    } catch {
+      // ignore history errors
+    }
+  }
+  // Block direct URL navigation to Surat Jalan for Stockkeeper (Admin & Super Admin only).
+  if (isSuratJalanUrl() && role === 'stockkeeper') {
+    appState.currentTab = defaultTabForRole(role);
+    try {
+      var cleanSjUrl = new URL(window.location.href);
+      cleanSjUrl.searchParams.delete('tab');
+      cleanSjUrl.searchParams.delete('menu');
+      cleanSjUrl.searchParams.delete('page');
+      cleanSjUrl.hash = '';
+      if (/^\/(surat-jalan|inbound)(\/|$)/i.test(cleanSjUrl.pathname)) {
+        cleanSjUrl.pathname = '/';
+      }
+      window.history.replaceState(null, '', cleanSjUrl.pathname + cleanSjUrl.search);
     } catch {
       // ignore history errors
     }

@@ -1,0 +1,389 @@
+/* === VEHICLE ARRIVAL (SURAT JALAN <-> BARANG MASUK) INTEGRATED UI === */
+.va-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.va-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.va-kpi {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  box-shadow: var(--shadow-xs);
+}
+
+.va-kpi-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.va-kpi-value {
+  font-size: 22px;
+  font-weight: 700;
+  margin-top: 4px;
+  color: var(--text);
+}
+
+.va-kpi-sub {
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  margin-top: 2px;
+}
+
+.va-kpi.is-ok .va-kpi-value { color: var(--ok); }
+.va-kpi.is-warn .va-kpi-value { color: var(--warn); }
+.va-kpi.is-info .va-kpi-value { color: var(--info); }
+
+.va-plate-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 800;
+  font-size: 13.5px;
+  letter-spacing: 0.04em;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+
+.va-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.va-pill.is-sj {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.va-pill.is-po {
+  background: var(--info-bg);
+  color: var(--info-text);
+  border-color: var(--info-border);
+}
+
+.va-pill.is-readonly {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--border-strong);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.va-arrival-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.va-arrival-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.va-arrival-card:hover {
+  border-color: var(--border-strong);
+}
+
+.va-arrival-card.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.va-arrival-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  cursor: pointer;
+}
+
+.va-arrival-head-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 240px;
+  flex: 1;
+}
+
+.va-arrival-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.va-arrival-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.va-arrival-head-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.va-progress-box {
+  min-width: 170px;
+}
+
+.va-progress-nums {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.va-progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.va-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--info);
+  transition: width 0.2s ease;
+}
+
+.va-progress-fill.is-ok { background: var(--ok); }
+.va-progress-fill.is-warn { background: var(--warn); }
+.va-progress-fill.is-err { background: var(--err); }
+
+.va-arrival-body {
+  border-top: 1px solid var(--border);
+  padding: 14px 16px;
+  background: var(--bg);
+}
+
+.va-sj-block {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+
+.va-sj-block:last-child {
+  margin-bottom: 0;
+}
+
+.va-sj-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.va-po-block {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.va-po-block:last-child {
+  border-bottom: none;
+}
+
+.va-po-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.va-diff-ok { color: var(--ok-text); font-weight: 700; }
+.va-diff-neg { color: var(--warn-text); font-weight: 700; }
+.va-diff-pos { color: var(--err-text); font-weight: 700; }
+
+/* Builder (Admin / Super Admin Multi-SJ / Multi-PO Form) */
+.va-builder-sj {
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+  margin-bottom: 14px;
+}
+
+.va-builder-sj-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 10px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px dashed var(--border-strong);
+}
+
+.va-builder-po {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  margin-bottom: 10px;
+}
+
+.va-builder-po-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.va-builder-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+/* Stockkeeper Receiving Workspace (Barang Masuk) */
+.va-sk-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.va-sk-truck-card {
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  width: 100%;
+  color: inherit;
+  transition: border-color 0.15s ease, transform 0.1s ease;
+}
+
+.va-sk-truck-card:hover {
+  border-color: var(--accent);
+}
+
+.va-scan-panel {
+  background: var(--surface);
+  border: 1.5px solid var(--accent-border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow-sm);
+}
+
+.va-selected-doc-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  margin: 12px 0;
+}
+
+.va-selected-doc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px 14px;
+  margin-top: 8px;
+}
+
+.va-selected-doc-item label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-subtle);
+  text-transform: uppercase;
+}
+
+.va-selected-doc-item strong {
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.va-row-active {
+  background: var(--accent-soft) !important;
+}
+
+.va-receipt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.va-receipt-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+@media (max-width: 768px) {
+  .va-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .va-arrival-head {
+    padding: 12px;
+  }
+  .va-arrival-body {
+    padding: 10px;
+  }
+  .va-progress-box {
+    width: 100%;
+    min-width: 0;
+  }
+}

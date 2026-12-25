@@ -14,6 +14,9 @@ import {
 
 export interface SuratJalanRecord {
   id: string;
+  arrivalId?: string;
+  sjNumber?: string;
+  poNumber?: string;
   tgl: string;
   supplier: string;
   noDoc: string;
@@ -247,16 +250,24 @@ export function normalizeVehiclePlate(raw: unknown): string {
 
 export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const rawSj = String(src.sjNumber ?? '').trim();
+  const rawPo = String(src.poNumber ?? '').trim();
   const rawNoDoc = String(src.noDoc ?? '').trim();
   const rawPoDelivery = String(src.po_delivery_number ?? src.poNumber ?? src.noPo ?? '').trim();
-  const poDelivery = rawPoDelivery || rawNoDoc;
-  const noDoc = rawNoDoc || rawPoDelivery;
+  const noDoc = rawNoDoc || rawSj || rawPoDelivery;
+  const poDelivery = rawPoDelivery || rawPo || rawNoDoc || rawSj;
+  const sjNumber = rawSj || noDoc;
+  const poNumber = rawPo || poDelivery;
+  const arrivalId = String(src.arrivalId ?? '').trim();
   const plate = normalizeVehiclePlate(src.vehicle_plate_number ?? src.noPlat ?? '');
   const driverName = String(src.driver_name ?? src.driver ?? '').trim();
   const qtyNum = Number(src.qty ?? 0);
 
   return {
     id: String(src.id ?? ''),
+    ...(arrivalId ? { arrivalId } : {}),
+    ...(sjNumber ? { sjNumber } : {}),
+    ...(poNumber ? { poNumber } : {}),
     tgl: String(src.tgl ?? '').trim(),
     supplier: String(src.supplier ?? '').trim(),
     noDoc,
@@ -291,8 +302,8 @@ export function validateSuratJalanHeader(input: SuratJalanHeaderPayload): SuratJ
   const supplier = String(input.supplier ?? '').trim();
   const rawPo = String(input.po_delivery_number ?? '').trim();
   const rawNoDoc = String(input.noDoc ?? '').trim();
+  const noDoc = rawNoDoc || rawPo;
   const poDelivery = rawPo || rawNoDoc;
-  const noDoc = poDelivery;
   const plate = normalizeVehiclePlate(input.vehicle_plate_number);
   const driverName = String(input.driver_name ?? '').trim();
 
@@ -398,6 +409,9 @@ export function upsertSuratJalanRegisterEntries(
 
 export function buildSuratJalanRecord(
   validated: {
+    arrivalId?: string;
+    sjNumber?: string;
+    poNumber?: string;
     tgl: string;
     supplier: string;
     noDoc: string;
@@ -410,9 +424,15 @@ export function buildSuratJalanRecord(
   existingRow?: any
 ): SuratJalanRecord {
   const existing = existingRow && typeof existingRow === 'object' ? existingRow : null;
+  const arrivalId = String(validated.arrivalId ?? existing?.arrivalId ?? '').trim();
+  const sjNumber = String(validated.sjNumber ?? validated.noDoc ?? existing?.sjNumber ?? '').trim();
+  const poNumber = String(validated.poNumber ?? validated.po_delivery_number ?? existing?.poNumber ?? '').trim();
   const record: SuratJalanRecord = {
     ...(existing || {}),
     id: existing && existing.id ? String(existing.id) : uid(),
+    ...(arrivalId ? { arrivalId } : {}),
+    ...(sjNumber ? { sjNumber } : {}),
+    ...(poNumber ? { poNumber } : {}),
     tgl: validated.tgl,
     supplier: validated.supplier,
     noDoc: validated.noDoc,

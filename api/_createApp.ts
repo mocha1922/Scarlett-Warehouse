@@ -1398,7 +1398,13 @@ const ADMIN_TX_FIELDS = [
   'ancanthoBy',
   'ancanthoAt',
   'ancanthoKet',
+  'sjApprovalDocument',
+  'sjApprovalDate',
   'inboundQty',
+  'arrivalId',
+  'inboundLineId',
+  'sjNumber',
+  'poNumber',
   'supplier',
   'po_delivery_number',
   'noDoc',
@@ -1407,6 +1413,20 @@ const ADMIN_TX_FIELDS = [
   'driver_name',
   'driver',
 ] as const;
+
+function normPlateServer(val: unknown): string {
+  return String(val ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+}
+
+function normUpperTextServer(val: unknown): string {
+  return String(val ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+}
 
 function txFieldNorm(val: unknown): string {
   if (val === null || val === undefined) return '';
@@ -1629,6 +1649,20 @@ function authorizeWarehouseDelta(
             const idStr = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
             if (idStr) prevById.set(idStr, item);
           }
+          const activeRegisterById = new Map<string, Record<string, unknown>>();
+          const activeArrivalIds = new Set<string>();
+          if (colKey === 'masuk') {
+            const regArr = Array.isArray(prevWh.inboundRegister)
+              ? (prevWh.inboundRegister as unknown[]).filter(isPlainObject)
+              : [];
+            for (const reg of regArr) {
+              if (reg.deleted_at) continue;
+              const regId = typeof reg.id === 'string' && reg.id.trim() ? reg.id.trim() : '';
+              if (regId) activeRegisterById.set(regId, reg);
+              const arrId = typeof reg.arrivalId === 'string' && reg.arrivalId.trim() ? reg.arrivalId.trim() : '';
+              if (arrId) activeArrivalIds.add(arrId);
+            }
+          }
           for (const remId of colPatch.removes || []) {
             const existing = prevById.get(String(remId));
             if (existing && existing.ancanthoDone === true) {
@@ -1646,7 +1680,12 @@ function authorizeWarehouseDelta(
             if (!prevItem) {
               if (
                 rawUpsert.ancanthoDone === true ||
-                (rawUpsert.inboundQty !== null && rawUpsert.inboundQty !== undefined && rawUpsert.inboundQty !== '')
+                (rawUpsert.inboundQty !== null && rawUpsert.inboundQty !== undefined && rawUpsert.inboundQty !== '') ||
+                txFieldNorm(rawUpsert.ancanthoBy) !== '' ||
+                txFieldNorm(rawUpsert.ancanthoAt) !== '' ||
+                txFieldNorm(rawUpsert.ancanthoKet) !== '' ||
+                txFieldNorm(rawUpsert.sjApprovalDocument) !== '' ||
+                txFieldNorm(rawUpsert.sjApprovalDate) !== ''
               ) {
                 return {
                   ok: false,
@@ -1654,15 +1693,85 @@ function authorizeWarehouseDelta(
                   error: 'Stockkeeper tidak berwenang menandai Done Ancantho atau mengisi Qty Surat Jalan.',
                 };
               }
+              if (colKey === 'masuk') {
+                const refLineId = txFieldNorm(rawUpsert.inboundLineId);
+                const refArrivalId = txFieldNorm(rawUpsert.arrivalId);
+                if (refLineId) {
+                  const refLine = activeRegisterById.get(refLineId);
+                  if (!refLine) {
+                    return {
+                      ok: false,
+                      status: 400,
+                      error: 'Referensi baris Surat Jalan tidak ditemukan atau sudah dihapus Admin.',
+                    };
+                  }
+                  const expectedNoDoc = normUpperTextServer(refLine.noDoc || refLine.sjNumber || refLine.po_delivery_number);
+                  const expectedPo = normUpperTextServer(refLine.poNumber || refLine.po_delivery_number || refLine.noDoc);
+                  const expectedPlate = normPlateServer(refLine.vehicle_plate_number || refLine.noPlat);
+                  const expectedSupplier = normUpperTextServer(refLine.supplier);
+                  const expectedSku = normSku(refLine.sku);
+                  const actualNoDoc = normUpperTextServer(rawUpsert.noDoc);
+                  const actualSku = normSku(rawUpsert.sku);
+                  const actualPlate = normPlateServer(rawUpsert.vehicle_plate_number || rawUpsert.noPlat);
+                  const actualSupplier = normUpperTextServer(rawUpsert.supplier);
+                  const actualPo = normUpperTextServer(rawUpsert.poNumber || rawUpsert.po_delivery_number);
+                  const expectedArrivalId = txFieldNorm(refLine.arrivalId);
+                  const qtyNum = Number(rawUpsert.qty);
+                  if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+                    return {
+                      ok: false,
+                      status: 400,
+                      error: 'Qty aktual penerimaan harus lebih dari 0.',
+                    };
+                  }
+                  if (
+                    actualSku !== expectedSku ||
+                    actualNoDoc !== expectedNoDoc ||
+                    (actualPlate && expectedPlate && actualPlate !== expectedPlate) ||
+                    (actualSupplier && expectedSupplier && actualSupplier !== expectedSupplier) ||
+                    (actualPo && expectedPo && actualPo !== expectedPo) ||
+                    (refArrivalId && expectedArrivalId && refArrivalId !== expectedArrivalId)
+                  ) {
+                    return {
+                      ok: false,
+                      status: 403,
+                      error: 'Stockkeeper tidak berwenang mengubah data dokumen Surat Jalan atau Qty dokumen asli.',
+                    };
+                  }
+                } else if (refArrivalId && !activeArrivalIds.has(refArrivalId)) {
+                  return {
+                    ok: false,
+                    status: 400,
+                    error: 'Referensi kedatangan mobil tidak ditemukan.',
+                  };
+                }
+              }
             } else {
+              if (colKey === 'masuk' && prevItem.ancanthoDone === true) {
+                return {
+                  ok: false,
+                  status: 403,
+                  error: 'Stockkeeper tidak dapat mengubah transaksi Barang Masuk yang sudah disetujui Admin.',
+                };
+              }
+              const isLinkedToArrival = Boolean(txFieldNorm(prevItem.inboundLineId));
               for (const field of ADMIN_TX_FIELDS) {
-                if (field === 'noDoc' && colKey === 'masuk' && prevItem.ancanthoDone !== true &&
-                    typeof rawUpsert.noDoc === 'string' && rawUpsert.noDoc.trim() && rawUpsert.noDoc.length <= 128) continue;
+                if (
+                  field === 'noDoc' &&
+                  colKey === 'masuk' &&
+                  prevItem.ancanthoDone !== true &&
+                  !isLinkedToArrival &&
+                  typeof rawUpsert.noDoc === 'string' &&
+                  rawUpsert.noDoc.trim() &&
+                  rawUpsert.noDoc.length <= 128
+                ) {
+                  continue;
+                }
                 if (txFieldNorm(rawUpsert[field]) !== txFieldNorm(prevItem[field])) {
                   return {
                     ok: false,
                     status: 403,
-                    error: `Stockkeeper tidak berwenang mengubah kolom approval admin (${field}).`,
+                    error: `Stockkeeper tidak berwenang mengubah kolom dokumen/approval admin (${field}).`,
                   };
                 }
               }
@@ -4068,6 +4177,51 @@ export function createApp(options?: CreateAppOptions) {
       });
 
       res.status(serializedResult.status).json(serializedResult.body);
+    })
+  );
+
+  // Strict backend RBAC guard for Surat Jalan endpoints: Stockkeeper is ALWAYS denied (403).
+  app.use(
+    '/api/surat-jalan',
+    asyncHandler(async (req: Request, res: Response) => {
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
+      if (!authState.satisfied) {
+        res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      if (effectiveRole === 'stockkeeper') {
+        res.status(403).json({
+          error: 'Role Stockkeeper tidak memiliki akses ke menu atau API Surat Jalan.',
+        });
+        return;
+      }
+      if (req.method === 'GET' && (req.path === '/' || req.path === '' || req.path === '/arrivals')) {
+        const warehouseId = typeof req.query.warehouseId === 'string' && req.query.warehouseId.trim()
+          ? req.query.warehouseId.trim()
+          : 'gp1';
+        const state = await readSharedWarehouseState();
+        const wh = isPlainObject(state.warehouses?.[warehouseId]) ? state.warehouses[warehouseId] : {};
+        const reg = (Array.isArray(wh.inboundRegister) ? wh.inboundRegister : []).filter(
+          (r) => isPlainObject(r) && !r.deleted_at
+        );
+        const masuk = (Array.isArray(wh.masuk) ? wh.masuk : []).filter(
+          (r) => isPlainObject(r) && !r.deleted_at
+        );
+        res.json({
+          ok: true,
+          warehouseId,
+          revision: state.revision,
+          inboundRegisterCount: reg.length,
+          masukCount: masuk.length,
+        });
+        return;
+      }
+      res.status(404).json({ error: 'Endpoint Surat Jalan tidak ditemukan.' });
     })
   );
 

@@ -50,6 +50,9 @@ export function renderDashboard(root, d, an) {
     '',
     hasData
       ? '<div class="dashboard-report-actions">' +
+          '<button type="button" class="btn btn-primary btn-sm" id="dash-export-xlsx-btn">' +
+          iconSvg('download') +
+          '<span>Download Excel Laporan</span></button>' +
           '<button type="button" class="btn btn-sm" id="dash-export-all-btn">' +
           iconSvg('download') +
           '<span>Database Lengkap</span></button>' +
@@ -280,6 +283,22 @@ export function renderDashboard(root, d, an) {
     '</div>';
 
   if (occupancy) html += '<section class="card" id="capacity-list" hidden aria-label="Daftar lokasi"></section>';
+
+  html +=
+    '<nav class="dashboard-shortcuts" aria-label="Akses cepat gudang">' +
+    '<button type="button" class="btn btn-primary btn-sm" data-jump="masuk">' +
+    iconSvg('masuk') +
+    '<span>Catat Masuk</span></button>' +
+    '<button type="button" class="btn btn-sm" data-jump="keluar">' +
+    iconSvg('keluar') +
+    '<span>Catat Keluar</span></button>' +
+    '<button type="button" class="btn btn-sm" data-jump="pindah">' +
+    iconSvg('pindah') +
+    '<span>Pindah Barang</span></button>' +
+    '<button type="button" class="btn btn-sm" data-jump="stok">' +
+    iconSvg('stok') +
+    '<span>Stok Aktif</span></button>' +
+    '</nav>';
 
   // 4. Conditional FEFO Expire Alert Banner (only shown when attention is required)
   var expMonths = Number(d.expMonths || 7);
@@ -732,6 +751,8 @@ export function renderDashboard(root, d, an) {
     });
   }
 
+  var dashExportBtn = byId('dash-export-xlsx-btn');
+  if (dashExportBtn) dashExportBtn.addEventListener('click', triggerFilteredReportExport);
   var dashReportExportBtn = byId('dash-report-export-btn');
   if (dashReportExportBtn) dashReportExportBtn.addEventListener('click', triggerFilteredReportExport);
   var dashExportAllBtn = byId('dash-export-all-btn');
@@ -837,7 +858,6 @@ export function renderDashboard(root, d, an) {
     var batchBadges = batchHits.length
       ? '<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:12px">FEFO:</span>' +
         batchHits
-          .slice(0, 4)
           .map(function (b) {
             return '<span class="badge ' + b.expInfo.badgeCls + '">' + esc(b.lok || '-') + ' · ' + esc(b.batch || '-') + ' · Exp ' + esc(b.exp) + ' (' + fmtNum(b.qty) + ')</span>';
           })
@@ -868,17 +888,22 @@ export function renderDashboard(root, d, an) {
       });
     }
   }
-  dashScanInp.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      runDashLookup(dashScanInp.value);
-      dashScanInp.select();
-    }
-  });
-  byId('dash-scan-cam').addEventListener('click', function () {
-    openCameraScanner(function (code) {
-      dashScanInp.value = code;
-      runDashLookup(code);
+  if (dashScanInp) {
+    dashScanInp.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runDashLookup(dashScanInp.value);
+        dashScanInp.select();
+      }
     });
-  });
+    var dashScanCamBtn = byId('dash-scan-cam');
+    if (dashScanCamBtn) {
+      dashScanCamBtn.addEventListener('click', function () {
+        openCameraScanner(function (code) {
+          dashScanInp.value = code;
+          runDashLookup(code);
+        });
+      });
+    }
+  }
 }

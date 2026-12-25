@@ -659,7 +659,38 @@ export function renderDocumentComparison(root, d, _legacy) {
     '<input id="sj-date-from" class="input filter-date" type="date" aria-label="Dari tanggal" />' +
     '<input id="sj-date-to" class="input filter-date" type="date" aria-label="Sampai tanggal" />' +
     '</div>' +
-    '<div class="table-wrap" id="sj-daily" hidden style="margin-bottom:12px"></div>' +
+    '<div class="table-wrap" id="sj-daily" hidden style="margin-bottom:12px"></div>';
+  const missingDocReceipts = receipts.filter((r) => !documentNumber(r));
+  if (missingDocReceipts.length) {
+    html +=
+      '<details style="margin:0 0 12px"><summary class="btn btn-sm">Barang Masuk Tanpa No. Dokumen (' +
+      fmtNum(missingDocReceipts.length) +
+      ')</summary>' +
+      '<div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Tanggal</th><th>Plat</th><th>SKU</th><th>Barang</th><th>Lokasi</th><th class="right">Qty</th><th>PIC</th></tr></thead><tbody>' +
+      [...missingDocReceipts]
+        .sort((a, b) => String(b.tgl || '').localeCompare(String(a.tgl || '')))
+        .map(
+          (row) =>
+            '<tr><td class="mono">' +
+            esc(row.tgl || '—') +
+            '</td><td class="mono">' +
+            esc(row.vehicle_plate_number || row.noPlat || '—') +
+            '</td><td class="mono">' +
+            esc(row.sku || row.barcode || '—') +
+            '</td><td>' +
+            esc(row.nama || '—') +
+            '</td><td>' +
+            esc(row.lok || '—') +
+            '</td><td class="right num">' +
+            fmtNum(row.qty || 0) +
+            '</td><td>' +
+            esc(row.by || '—') +
+            '</td></tr>'
+        )
+        .join('') +
+      '</tbody></table></div></details>';
+  }
+  html +=
     '<p id="sj-filter-count" class="muted" style="font-size:12.5px;margin:0 0 10px" role="status"></p>' +
     '<div class="table-wrap"><table><thead><tr><th>No. Surat Jalan</th><th>Plat &amp; PO</th><th>Tgl. Surat Jalan</th><th>Tgl. Barang Masuk</th><th>Status</th></tr></thead><tbody>';
 
@@ -1099,11 +1130,12 @@ export function renderDocumentComparison(root, d, _legacy) {
       [14, 16, 22, 26, 11, 11, 11, 14, 14, 12, 12, 22]
     );
     const detailRows: unknown[][] = [];
+    const diffRows: unknown[][] = [];
     for (const a of rowsToExport) {
       for (const sj of a.sjs) {
         for (const po of sj.pos) {
           for (const ln of po.lines) {
-            detailRows.push([
+            const rowArr = [
               a.tgl,
               a.vehiclePlate,
               a.driverName,
@@ -1119,17 +1151,33 @@ export function renderDocumentComparison(root, d, _legacy) {
               ln.allReceiptsDone && ln.lineStatus === 'COCOK' ? 'SELESAI' : ln.lineStatus,
               [...new Set(ln.receipts.map((r) => r.by).filter(Boolean))].join(', '),
               [...new Set(ln.receipts.map((r) => r.lok).filter(Boolean))].join(', '),
-            ]);
+            ];
+            detailRows.push(rowArr);
+            if (ln.variance !== 0) diffRows.push(rowArr);
           }
         }
       }
     }
-    addSheet(
-      'Detail SJ PO SKU',
-      ['Tanggal', 'No. Plat', 'Driver', 'Supplier', 'No. SJ', 'No. PO', 'SKU', 'Barcode', 'Nama Barang', 'Qty Dokumen', 'Qty Aktual', 'Selisih', 'Status', 'PIC Penerima', 'Lokasi'],
-      detailRows,
-      [14, 16, 20, 24, 20, 20, 15, 18, 40, 13, 13, 12, 14, 20, 18]
-    );
+    const detailHeaders = [
+      'Tanggal',
+      'No. Plat',
+      'Driver',
+      'Supplier',
+      'No. SJ',
+      'No. PO',
+      'SKU',
+      'Barcode',
+      'Nama Barang',
+      'Qty Dokumen',
+      'Qty Aktual',
+      'Selisih',
+      'Status',
+      'PIC Penerima',
+      'Lokasi',
+    ];
+    const detailWidths = [14, 16, 20, 24, 20, 20, 15, 18, 40, 13, 13, 12, 14, 20, 18];
+    addSheet('Detail SJ PO SKU', detailHeaders, detailRows, detailWidths);
+    addSheet('Selisih Penerimaan', detailHeaders, diffRows, detailWidths);
     XLSX.writeFile(book, filenamePrefix + '-' + todayISO() + '.xlsx');
   }
 
@@ -1313,6 +1361,35 @@ export function renderDocumentComparison(root, d, _legacy) {
         .map((r) => [r.tgl, r.sjNumber || documentNumber(r), r.poNumber || r.po_delivery_number || '', r.sku, r.nama, Number(r.qty || 0), r.lok, r.ket || '']),
       [14, 20, 20, 15, 40, 12, 16, 32]
     );
+    const differences: unknown[][] = [];
+    for (const [doc, skus] of selected) {
+      for (const [sku, item] of docs.get(doc!) || []) {
+        if (!skus.has(sku) || item.received === item.expected) continue;
+        differences.push([
+          JSON.parse(doc!)[0],
+          sku,
+          item.nama,
+          [...(sjDates.get(doc!) || [])].sort().join(', '),
+          [...(receiptDates.get(doc!) || [])].sort().join(', '),
+          item.expected,
+          item.received,
+          Math.max(0, item.expected - item.received),
+          Math.max(0, item.received - item.expected),
+        ]);
+      }
+    }
+    sheet(
+      'Selisih',
+      ['No. Dokumen', 'SKU', 'Nama Barang', 'Tanggal Surat Jalan', 'Tanggal Barang Masuk', 'Qty SJ', 'Qty Masuk', 'Kurang', 'Lebih'],
+      differences,
+      [22, 15, 45, 24, 25, 12, 13, 12, 12]
+    );
+    sheet(
+      'Gap Produk Harian',
+      ['Tanggal', 'SKU', 'Produk', 'Qty SJ', 'Qty Masuk', 'Gap (Masuk - SJ)'],
+      filteredDailyRows().map((row) => [row.date, row.sku, row.name, row.sj, row.masuk, row.masuk - row.sj]),
+      [16, 16, 45, 13, 13, 22]
+    );
     XLSX.writeFile(book, 'Riwayat-Surat-Jalan-' + todayISO() + '.xlsx');
   };
 
@@ -1388,6 +1465,7 @@ export function renderDocumentComparison(root, d, _legacy) {
         field('plate', 'Plat Kendaraan', 'text', attr(first.vehicle_plate_number || first.noPlat)) +
         field('driver', 'Nama Pengemudi', 'text', attr(first.driver_name || first.driver)) +
         '<label class="field">Keterangan (opsional)<textarea name="ket" class="input" maxlength="500">' + esc(first.ket || '') + '</textarea></label></div>' +
+        '<p class="muted" style="margin:8px 0 0;font-size:12.5px">Jika nomor dokumen diubah, cocokkan juga No. Dokumen di Barang Masuk.</p>' +
         '<div class="table-wrap" style="margin:12px 0"><table><thead><tr><th>PO</th><th>SKU</th><th>Qty Surat Jalan</th><th>Aksi</th></tr></thead><tbody>' +
         current.lines
           .map(
@@ -1972,6 +2050,19 @@ function bindCreateFormHandlers(
       if (!error && done.has(doc)) error = 'Dokumen sudah Selesai';
       if (!error && (seen.has(key) || lines.some((r) => normSku(r.sku) === sku))) error = 'No. Dokumen, tanggal dan SKU sudah ada';
       if (!error && docHeaders.has(doc) && docHeaders.get(doc) !== signature) error = 'Header berbeda untuk nomor dan tanggal sama';
+      if (
+        !error &&
+        header.ok &&
+        lines.some((r) =>
+          [r.tgl, r.supplier, r.vehicle_plate_number || r.noPlat, r.driver_name || r.driver].some(
+            (v, i) =>
+              String(v || '').trim() !==
+              [header.data.tgl, header.data.supplier, header.data.vehicle_plate_number, header.data.driver_name][i]
+          )
+        )
+      ) {
+        error = 'Header berbeda dari surat jalan yang tersimpan';
+      }
       seen.add(key);
       if (header.ok && !docHeaders.has(doc)) docHeaders.set(doc, signature);
       return [{ index: index + 2, doc: noDoc, tgl, admin, driver: header.ok ? header.data.driver_name : driver, plate: header.ok ? header.data.vehicle_plate_number : plate, sku, qty, header, product: products.get(sku), error }];
@@ -1985,8 +2076,31 @@ function bindCreateFormHandlers(
     if (resultEl) resultEl.textContent = rows.length + ' baris · ' + errors + ' perlu diperbaiki';
     if (previewEl) {
       previewEl.innerHTML =
-        '<table><thead><tr><th>Baris</th><th>No. Dokumen</th><th>Tanggal SJ</th><th>SKU</th><th>Qty</th><th>Validasi</th></tr></thead><tbody>' +
-        rows.map((r) => '<tr><td>' + r.index + '</td><td class="mono">' + esc(r.doc) + '</td><td>' + esc(r.tgl) + '</td><td class="mono">' + esc(r.sku) + '</td><td class="num">' + esc(r.qty) + '</td><td>' + esc(r.error || 'Siap') + '</td></tr>').join('') +
+        '<table><thead><tr><th>Baris</th><th>No. Dokumen</th><th>Tanggal SJ</th><th>Nama Pengemudi</th><th>No. Plat</th><th>Nama Admin</th><th>SKU</th><th>Qty</th><th>Validasi</th></tr></thead><tbody>' +
+        rows
+          .map(
+            (r) =>
+              '<tr><td>' +
+              r.index +
+              '</td><td class="mono">' +
+              esc(r.doc) +
+              '</td><td>' +
+              esc(r.tgl) +
+              '</td><td>' +
+              esc(r.driver || '—') +
+              '</td><td class="mono">' +
+              esc(r.plate || '—') +
+              '</td><td>' +
+              esc(r.admin) +
+              '</td><td class="mono">' +
+              esc(r.sku) +
+              '</td><td class="num">' +
+              esc(r.qty) +
+              '</td><td>' +
+              esc(r.error || 'Siap') +
+              '</td></tr>'
+          )
+          .join('') +
         '</tbody></table>';
     }
     return rows;

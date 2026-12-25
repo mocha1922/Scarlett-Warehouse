@@ -6,7 +6,7 @@
   "cleanUrls": true,
   "functions": {
     "api/index.ts": {
-      "maxDuration": 60,
+      "maxDuration": 300,
       "excludeFiles": "{tests/**,public/**,dist/**,src/styles/**,src/app/views/**}"
     }
   },

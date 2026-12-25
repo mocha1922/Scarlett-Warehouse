@@ -2,7 +2,8 @@
    OPERATIONAL DASHBOARD — ENTERPRISE WMS LAYOUT
    ============================================================ */
 
-.dashboard-report-actions {
+.dashboard-report-actions,
+.dashboard-shortcuts {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
@@ -294,6 +295,10 @@
 
 @media (max-width: 680px) {
   .dashboard-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dashboard-shortcuts {
+    display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .capacity-results :is(th, td) {

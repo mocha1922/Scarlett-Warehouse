@@ -1762,8 +1762,18 @@ function authorizeWarehouseDelta(
                   prevItem.ancanthoDone !== true &&
                   !isLinkedToArrival &&
                   typeof rawUpsert.noDoc === 'string' &&
-                  rawUpsert.noDoc.trim() &&
                   rawUpsert.noDoc.length <= 128
+                ) {
+                  continue;
+                }
+                if (
+                  (field === 'vehicle_plate_number' || field === 'noPlat') &&
+                  colKey === 'masuk' &&
+                  prevItem.ancanthoDone !== true &&
+                  !isLinkedToArrival &&
+                  typeof rawUpsert[field] === 'string' &&
+                  rawUpsert[field].trim().length > 0 &&
+                  rawUpsert[field].trim().length <= 64
                 ) {
                   continue;
                 }

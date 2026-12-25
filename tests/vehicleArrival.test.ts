@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildArrivalReceivingEntry,
+  buildUnregisteredPlateRecaps,
   buildVehicleArrivals,
   findMatchingArrivalLinesByScan,
   validateVehicleArrivalDraft,
@@ -204,4 +205,82 @@ test('Stockkeeper scan & receiving progress reconciles exact per-PO, per-SJ, per
   arrivals = buildVehicleArrivals(register, masuk);
   assert.equal(arrivals[0].status, 'SELESAI');
   assert.equal(arrivals[0].canSubmitAllDone, false);
+});
+
+test('Stockkeeper manual plate-based Barang Masuk (without noDoc) reconciles automatically by vehicle plate and appears in unregistered recap before SJ creation', () => {
+  const manualMasuk = [
+    {
+      id: 'm_plate_1',
+      noDoc: '',
+      vehicle_plate_number: 'B 5555 KLM',
+      noPlat: 'B 5555 KLM',
+      tgl: '2026-12-26',
+      barcode: '8997236000001',
+      sku: 'SCR-001',
+      nama: 'Scarlett Body Lotion Jolly',
+      lok: 'A-01',
+      exp: '',
+      qty: 70,
+      by: 'agung@scarlett.id',
+      ancanthoDone: false,
+    },
+    {
+      id: 'm_plate_2',
+      noDoc: '',
+      vehicle_plate_number: 'B 5555 KLM',
+      noPlat: 'B 5555 KLM',
+      tgl: '2026-12-26',
+      barcode: '8997236000002',
+      sku: 'SCR-002',
+      nama: 'Scarlett Brightly Serum',
+      lok: '',
+      exp: '',
+      qty: 30,
+      by: 'agung@scarlett.id',
+      ancanthoDone: false,
+    },
+  ];
+
+  // Before Admin creates SJ -> appears in unregistered plate recap grouped by plate
+  const beforeRecap = buildUnregisteredPlateRecaps([], manualMasuk);
+  assert.equal(beforeRecap.length, 1);
+  assert.equal(beforeRecap[0].vehiclePlate, 'B 5555 KLM');
+  assert.equal(beforeRecap[0].totalQty, 100);
+  assert.equal(beforeRecap[0].totalLines, 2);
+
+  // Admin creates multi-PO SJ for B 5555 KLM -> Pass 3 reconciles Stockkeeper's plate input automatically
+  const draftRes = validateVehicleArrivalDraft(
+    {
+      tgl: '2026-12-26',
+      vehiclePlate: 'B 5555 KLM',
+      driverName: 'Dedi',
+      supplier: 'OPTO LUMBUNG SEJAHTERA',
+      adminName: 'Admin Rina',
+      sjs: [
+        {
+          sjNumber: 'SJ-555-A',
+          pos: [
+            { poNumber: 'PO-555-1', items: [{ sku: 'SCR-001', qty: 50 }, { sku: 'SCR-002', qty: 30 }] },
+            { poNumber: 'PO-555-2', items: [{ sku: 'SCR-001', qty: 20 }] },
+          ],
+        },
+      ],
+    },
+    MASTER,
+    [],
+    manualMasuk
+  );
+  assert.equal(draftRes.ok, true);
+  if (!draftRes.ok) return;
+
+  const arrivals = buildVehicleArrivals(draftRes.records, manualMasuk);
+  assert.equal(arrivals.length, 1);
+  assert.equal(arrivals[0].status, 'COCOK');
+  assert.equal(arrivals[0].totalExpectedQty, 100);
+  assert.equal(arrivals[0].totalReceivedQty, 100);
+  assert.equal(arrivals[0].totalVariance, 0);
+
+  // Unregistered recap is now empty because B 5555 KLM is matched to SJ
+  const afterRecap = buildUnregisteredPlateRecaps(draftRes.records, manualMasuk);
+  assert.equal(afterRecap.length, 0);
 });

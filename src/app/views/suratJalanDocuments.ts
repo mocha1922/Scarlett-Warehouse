@@ -16,6 +16,7 @@ import {
   validateSuratJalanHeader,
 } from '../core/suratJalan.ts';
 import {
+  buildUnregisteredPlateRecaps,
   buildVehicleArrivals,
   getArrivalGroupKey,
   normalizeDocRef,
@@ -193,6 +194,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   const receipts = filterActiveRecords(d.masuk);
   const suppliers = getAllSuppliers(d);
   const arrivals = buildVehicleArrivals(d.inboundRegister, d.masuk);
+  const unregisteredPlates = buildUnregisteredPlateRecaps(d.inboundRegister, d.masuk);
   const docs = compareDocuments(d);
   const receiptKey = receiptKeyFor(register);
 
@@ -679,7 +681,87 @@ export function renderDocumentComparison(root, d, _legacy) {
     }
     html += '</div>';
   }
-  html += '</div></div>';
+  html += '</div>';
+  if (unregisteredPlates.length > 0) {
+    const filteredUnreg = unregisteredPlates.filter((up) => {
+      if (arrivalDateFrom && up.tgl < arrivalDateFrom) return false;
+      if (arrivalDateTo && up.tgl > arrivalDateTo) return false;
+      if (!qArr) return true;
+      return [
+        up.vehiclePlate,
+        up.tgl,
+        up.pics.join(' '),
+        ...up.rows.flatMap((r) => [r.sku, r.barcode, r.nama]),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(qArr);
+    });
+    if (filteredUnreg.length > 0) {
+      html +=
+        '<div class="card" style="margin-top:14px">' +
+        '<div class="card-header">' +
+        '<div><h3 class="card-title">Rekap Barang Masuk Stockkeeper Berdasarkan Nomor Plat (Belum Ada Surat Jalan)</h3>' +
+        '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Data input manual Stockkeeper yang dikelompokkan berdasarkan nomor plat kendaraan. Buat Surat Jalan dengan nomor plat yang sama agar otomatis dibandingkan.</p></div>' +
+        '<span class="badge badge-info">' +
+        fmtNum(filteredUnreg.length) +
+        ' Mobil</span>' +
+        '</div>' +
+        '<div class="va-arrival-list">';
+      for (const up of filteredUnreg) {
+        html +=
+          '<div class="va-sj-block">' +
+          '<div class="va-sj-head">' +
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
+          '<span class="va-plate-badge">' +
+          esc(up.vehiclePlate) +
+          '</span>' +
+          '<span style="font-size:12.5px;color:var(--text-muted)">Tanggal: <strong>' +
+          esc(formatDateId(up.tgl)) +
+          '</strong></span>' +
+          '<span class="va-pill">' +
+          fmtNum(up.totalLines) +
+          ' Input</span>' +
+          '<span class="va-pill is-po">' +
+          fmtNum(up.totalQty) +
+          ' PCS</span>' +
+          (up.pics.length
+            ? '<span class="muted" style="font-size:12px">PIC: ' + esc(up.pics.join(', ')) + '</span>'
+            : '') +
+          '</div>' +
+          '<button type="button" class="btn btn-primary btn-sm" data-va-create-from-plate="' +
+          esc(up.vehiclePlate) +
+          '" data-va-create-tgl="' +
+          esc(up.tgl) +
+          '">+ Buat Surat Jalan Mobil Ini</button>' +
+          '</div>' +
+          '<div class="table-wrap"><table><thead><tr><th>SKU &amp; Barcode</th><th>Nama Barang</th><th>Lokasi</th><th>Expiry</th><th class="right">Qty Aktual</th><th>PIC &amp; Keterangan</th></tr></thead><tbody>' +
+          up.rows
+            .map(
+              (r) =>
+                '<tr><td class="mono"><strong>' +
+                esc(r.sku || '-') +
+                '</strong>' +
+                (r.barcode ? '<div class="muted" style="font-size:11px">' + esc(r.barcode) + '</div>' : '') +
+                '</td><td>' +
+                esc(r.nama || '-') +
+                '</td><td>' +
+                esc(r.lok || '—') +
+                '</td><td class="num">' +
+                esc(r.exp || '—') +
+                '</td><td class="right num"><strong>+' +
+                fmtNum(r.qty) +
+                '</strong></td><td>' +
+                esc((r.by || '-') + (r.ket ? ' · ' + r.ket : '')) +
+                '</td></tr>'
+            )
+            .join('') +
+          '</tbody></table></div></div>';
+      }
+      html += '</div></div>';
+    }
+  }
+  html += '</div>';
 
   // =========================================================================
   // TAB 2: BUAT / EDIT KEDATANGAN MOBIL (MULTI-SJ & MULTI-PO BUILDER)
@@ -1094,11 +1176,14 @@ export function renderDocumentComparison(root, d, _legacy) {
     if (warehouse !== appState.W.cur) return;
     const data = curData();
     const resolve = receiptKeyFor(filterActiveRecords(data.inboundRegister));
-    const comparisons = compareDocuments(data);
-    const approvals: Array<{ doc: string; header: any; targets: any[] }> = [];
+    const freshArrivals = buildVehicleArrivals(data.inboundRegister, data.masuk);
+    const activeMasukById = new Map(filterActiveRecords(data.masuk).map((r) => [String(r.id), r]));
+    const approvals: Array<{ doc: string; header: any; targets: any[]; plateMatchedIds: Set<string>; lineMetaByReceiptId: Map<string, { sjNumber: string; poNumber: string; arrivalId: string; inboundLineId: string }> }> = [];
     const selectedSet = new Set(selected);
     const registerByDoc = new Map<string, any[]>();
     const receiptByDoc = new Map<string, any[]>();
+    const plateMatchedByDoc = new Map<string, { rows: any[]; ids: Set<string>; meta: Map<string, { sjNumber: string; poNumber: string; arrivalId: string; inboundLineId: string }> }>();
+
     for (const [collection, index] of [
       ['inboundRegister', registerByDoc],
       ['masuk', receiptByDoc],
@@ -1111,14 +1196,58 @@ export function renderDocumentComparison(root, d, _legacy) {
         index.set(doc, lines);
       }
     }
+
+    // Include Stockkeeper plate-based receipts (noDoc empty) matched via Vehicle Arrival Pass 3
+    for (const arr of freshArrivals) {
+      for (const sj of arr.sjs) {
+        if (!selectedSet.has(sj.datedDocKey)) continue;
+        const existingDocRows = receiptByDoc.get(sj.datedDocKey) || [];
+        const existingIds = new Set(existingDocRows.map((r) => String(r.id)));
+        const bucket = plateMatchedByDoc.get(sj.datedDocKey) || { rows: [], ids: new Set<string>(), meta: new Map() };
+        for (const po of sj.pos) {
+          for (const ln of po.lines) {
+            for (const rec of ln.receipts) {
+              if (rec._allocatedFromId) continue; // split across multiple lines — skip auto-binding
+              const rid = String(rec.id || '');
+              if (!rid || existingIds.has(rid) || bucket.ids.has(rid)) continue;
+              const realRow = activeMasukById.get(rid);
+              if (!realRow || documentNumber(realRow)) continue;
+              bucket.ids.add(rid);
+              bucket.rows.push(realRow);
+              bucket.meta.set(rid, {
+                sjNumber: sj.sjNumber,
+                poNumber: po.poNumber,
+                arrivalId: arr.arrivalId || '',
+                inboundLineId: ln.lineId,
+              });
+            }
+          }
+        }
+        plateMatchedByDoc.set(sj.datedDocKey, bucket);
+      }
+    }
+
     for (const doc of selectedSet) {
-      const items = comparisons.get(doc);
       const registerRows = registerByDoc.get(doc) || [];
-      const receiptRows = receiptByDoc.get(doc) || [];
+      const pm = plateMatchedByDoc.get(doc);
+      const receiptRows = [...(receiptByDoc.get(doc) || []), ...(pm ? pm.rows : [])];
       const targets = receiptRows.filter((row) => !isMasukAncanthoDone(row));
+      const expectedBySku = new Map<string, number>();
+      const actualBySku = new Map<string, number>();
+      for (const r of registerRows) {
+        const sku = normSku(r.sku || r.barcode);
+        if (sku) expectedBySku.set(sku, (expectedBySku.get(sku) || 0) + Number(r.qty || 0));
+      }
+      for (const r of receiptRows) {
+        const sku = normSku(r.sku || r.barcode);
+        if (sku) actualBySku.set(sku, (actualBySku.get(sku) || 0) + Number(r.qty || 0));
+      }
+      const allSkusMatched =
+        expectedBySku.size > 0 &&
+        expectedBySku.size === actualBySku.size &&
+        [...expectedBySku.entries()].every(([sku, qty]) => qty > 0 && actualBySku.get(sku) === qty);
       if (
-        !items?.size ||
-        [...items.values()].some((v) => !v.expected || v.received !== v.expected) ||
+        !allSkusMatched ||
         !registerRows[0] ||
         !targets.length ||
         hasSupplierMismatch(registerRows, receiptRows)
@@ -1126,14 +1255,30 @@ export function renderDocumentComparison(root, d, _legacy) {
         showToast('Periksa kembali qty, supplier, atau status ' + label(doc) + ' sebelum Submit Done.', 'warn');
         return;
       }
-      approvals.push({ doc, header: registerRows[0], targets });
+      approvals.push({
+        doc,
+        header: registerRows[0],
+        targets,
+        plateMatchedIds: pm ? pm.ids : new Set(),
+        lineMetaByReceiptId: pm ? pm.meta : new Map(),
+      });
     }
     if (!approvals.length) return;
     const actor = appState.masukAdminName || appState.W.user;
-    for (const { doc, header, targets } of approvals) {
+    for (const { doc, header, targets, plateMatchedIds, lineMetaByReceiptId } of approvals) {
       for (const row of targets) {
         const before = { ...row };
+        const linkedMeta = plateMatchedIds.has(String(row.id)) ? lineMetaByReceiptId.get(String(row.id)) : undefined;
         Object.assign(row, {
+          ...(linkedMeta
+            ? {
+                noDoc: documentNumber(header),
+                sjNumber: linkedMeta.sjNumber,
+                poNumber: linkedMeta.poNumber,
+                arrivalId: linkedMeta.arrivalId,
+                inboundLineId: linkedMeta.inboundLineId,
+              }
+            : {}),
           inboundQty: row.qty,
           sjApprovalDocument: documentNumber(header),
           sjApprovalDate: header.tgl,
@@ -1145,7 +1290,7 @@ export function renderDocumentComparison(root, d, _legacy) {
           noPlat: header.vehicle_plate_number,
           driver_name: header.driver_name,
           driver: header.driver_name,
-          po_delivery_number: row.po_delivery_number || header.po_delivery_number,
+          po_delivery_number: row.po_delivery_number || linkedMeta?.poNumber || header.po_delivery_number,
         });
         stampUpdateMetadata(row, before, { actor });
       }
@@ -1235,6 +1380,17 @@ export function renderDocumentComparison(root, d, _legacy) {
         () => submitDone(arr.readySjDocKeys),
         false
       );
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-va-create-from-plate]').forEach((btn) => {
+    btn.onclick = () => {
+      const plate = btn.dataset.vaCreateFromPlate || '';
+      const tgl = btn.dataset.vaCreateTgl || todayISO();
+      builderState = createEmptyBuilderState();
+      builderState.vehiclePlate = plate;
+      builderState.tgl = tgl;
+      switchTab('builder');
     };
   });
 

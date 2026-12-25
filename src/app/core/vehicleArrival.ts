@@ -188,6 +188,8 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
   const linesByDocSku = new Map<string, LineEntry[]>();
   const linesByArrival = new Map<string, LineEntry[]>();
   const arrivalKeyByDocKey = new Map<string, Set<string>>();
+  const arrivalMetaByKey = new Map<string, { tgl: string; plate: string }>();
+  const arrivalKeysByPlate = new Map<string, string[]>();
 
   for (const line of activeRegister) {
     const sjNumber = getLineSjNumber(line);
@@ -216,6 +218,17 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     arrList.push(entry);
     linesByArrival.set(arrivalKey, arrList);
 
+    if (!arrivalMetaByKey.has(arrivalKey)) {
+      const normPlate = normalizeVehiclePlate(line.vehicle_plate_number || line.noPlat || '');
+      const normTgl = parseDate(line.tgl) || String(line.tgl || '').trim();
+      arrivalMetaByKey.set(arrivalKey, { tgl: normTgl, plate: normPlate });
+      if (normPlate) {
+        const pk = arrivalKeysByPlate.get(normPlate) || [];
+        pk.push(arrivalKey);
+        arrivalKeysByPlate.set(normPlate, pk);
+      }
+    }
+
     if (docKey) {
       if (!arrivalKeyByDocKey.has(docKey)) arrivalKeyByDocKey.set(docKey, new Set());
       arrivalKeyByDocKey.get(docKey)!.add(arrivalKey);
@@ -224,6 +237,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
 
   const unmatchedByArrival = new Map<string, any[]>();
   const deferredReceipts: any[] = [];
+  const plateFallbackReceipts: any[] = [];
 
   // Pass 1: exact inboundLineId linkage (eliminates ambiguity across multi-PO / multi-SJ)
   for (const r of activeMasuk) {
@@ -256,7 +270,6 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         const byPo = pool.filter((c) => c.poNumber === rPo);
         if (byPo.length) pool = byPo;
       }
-      // Prefer first line that still has remaining capacity; otherwise attach to the last matching line
       const qtyNum = Number(r.qty || 0);
       const chosen = pool.find((c) => c.receivedQty < Number(c.line.qty || 0)) || pool[pool.length - 1];
       chosen.receipts.push(r);
@@ -276,6 +289,53 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         const list = unmatchedByArrival.get(arrKeys[0]) || [];
         list.push(r);
         unmatchedByArrival.set(arrKeys[0], list);
+      }
+    } else if (!recDocKey) {
+      plateFallbackReceipts.push(r);
+    }
+  }
+
+  // Pass 3: plate-based matching for Stockkeeper manual Barang Masuk (with Nomor Plat, without No. Dokumen)
+  for (const r of plateFallbackReceipts) {
+    const rPlate = normalizeVehiclePlate(r?.vehicle_plate_number || r?.noPlat || '');
+    const skuKey = normSku(r?.sku || r?.barcode);
+    if (!rPlate || !skuKey) continue;
+    const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
+    if (!candidateArrKeys.length) continue;
+
+    const rTgl = parseDate(r?.tgl) || String(r?.tgl || '').trim();
+    // Prefer exact same date; if none and only 1 arrival exists for this plate, match that arrival
+    const sameDateKeys = candidateArrKeys.filter((k) => arrivalMetaByKey.get(k)?.tgl === rTgl);
+    const matchedArrKey =
+      sameDateKeys.length === 1
+        ? sameDateKeys[0]
+        : sameDateKeys.length > 1
+          ? sameDateKeys[0]
+          : candidateArrKeys.length === 1
+            ? candidateArrKeys[0]
+            : '';
+    if (!matchedArrKey) continue;
+
+    const arrEntries = linesByArrival.get(matchedArrKey) || [];
+    const skuLines = arrEntries.filter((e) => e.skuKey === skuKey);
+    if (!skuLines.length) {
+      const list = unmatchedByArrival.get(matchedArrKey) || [];
+      list.push(r);
+      unmatchedByArrival.set(matchedArrKey, list);
+      continue;
+    }
+
+    // Allocate across matching lines in order without double-counting
+    let remaining = Number(r.qty || 0);
+    for (let i = 0; i < skuLines.length && remaining > 0; i++) {
+      const ln = skuLines[i];
+      const cap = Math.max(0, Number(ln.line.qty || 0) - ln.receivedQty);
+      const isLast = i === skuLines.length - 1;
+      const alloc = isLast ? remaining : Math.min(remaining, cap);
+      if (alloc > 0) {
+        ln.receipts.push(alloc === Number(r.qty || 0) ? r : { ...r, qty: alloc, _allocatedFromId: r.id });
+        ln.receivedQty += alloc;
+        remaining -= alloc;
       }
     }
   }
@@ -698,6 +758,79 @@ export function findMatchingArrivalLinesByScan(
     if (aNeeds !== bNeeds) return aNeeds - bNeeds;
     return a.sjNumber.localeCompare(b.sjNumber) || a.poNumber.localeCompare(b.poNumber);
   });
+}
+
+export interface UnregisteredPlateRecap {
+  plateKey: string;
+  vehiclePlate: string;
+  tgl: string;
+  totalLines: number;
+  totalQty: number;
+  pics: string[];
+  rows: any[];
+}
+
+export function buildUnregisteredPlateRecaps(
+  inboundRegisterRaw: any[],
+  masukRaw: any[]
+): UnregisteredPlateRecap[] {
+  const activeRegister = filterActiveRecords(inboundRegisterRaw).map(normalizeSuratJalanRecord);
+  const activeMasuk = filterActiveRecords(masukRaw);
+  const resolveReceiptKey = receiptKeyFor(activeRegister);
+
+  const registeredPlatesByDate = new Set<string>();
+  const registeredArrivalsByPlate = new Map<string, Set<string>>();
+  const registeredDocKeys = new Set<string>();
+  for (const r of activeRegister) {
+    const plate = normalizeVehiclePlate(r.vehicle_plate_number || r.noPlat || '');
+    const tgl = parseDate(r.tgl) || String(r.tgl || '').trim();
+    if (plate) {
+      registeredPlatesByDate.add(`${tgl}|${plate}`);
+      if (!registeredArrivalsByPlate.has(plate)) registeredArrivalsByPlate.set(plate, new Set());
+      registeredArrivalsByPlate.get(plate)!.add(getArrivalGroupKey(r));
+    }
+    const dk = datedKey(r);
+    if (dk) registeredDocKeys.add(dk);
+  }
+
+  const groups = new Map<string, UnregisteredPlateRecap>();
+  for (const row of activeMasuk) {
+    const plate = normalizeVehiclePlate(row?.vehicle_plate_number || row?.noPlat || '');
+    if (!plate) continue;
+    const tgl = parseDate(row?.tgl) || String(row?.tgl || '').trim();
+    const recDocKey = resolveReceiptKey(row);
+    // Skip rows already matched to an existing Surat Jalan document or registered plate on the same date / unique plate
+    if (row.inboundLineId) continue;
+    if (recDocKey && registeredDocKeys.has(recDocKey)) continue;
+    if (
+      !recDocKey &&
+      (registeredPlatesByDate.has(`${tgl}|${plate}`) ||
+        (registeredArrivalsByPlate.get(plate)?.size || 0) === 1)
+    ) {
+      continue;
+    }
+
+    const plateKey = `${tgl}|${plate}`;
+    const grp = groups.get(plateKey) || {
+      plateKey,
+      vehiclePlate: plate,
+      tgl,
+      totalLines: 0,
+      totalQty: 0,
+      pics: [],
+      rows: [],
+    };
+    grp.rows.push(row);
+    grp.totalLines += 1;
+    grp.totalQty += Number(row.qty || 0);
+    const pic = String(row.by || row.created_by || '').trim();
+    if (pic && !grp.pics.includes(pic)) grp.pics.push(pic);
+    groups.set(plateKey, grp);
+  }
+
+  return [...groups.values()].sort(
+    (a, b) => b.tgl.localeCompare(a.tgl) || a.vehiclePlate.localeCompare(b.vehiclePlate)
+  );
 }
 
 export interface BuildArrivalReceiptInput {

@@ -12,6 +12,7 @@ import {
 } from '../core/auditTimestamp.ts';
 import { getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
+import { normalizeVehiclePlate } from '../core/suratJalan.ts';
 import {
   buildArrivalReceivingEntry,
   buildVehicleArrivals,
@@ -44,13 +45,21 @@ import {
 } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
-// === HALAMAN 2: BARANG MASUK (PENERIMAAN KEDATANGAN MOBIL + INPUT MANUAL STOCKKEEPER) ===
+// === HALAMAN 2: BARANG MASUK ===
+// - Role STOCKKEEPER: Input manual sederhana (PIC otomatis akun login, Nomor Plat Mobil wajib & bertahan per sesi, Barcode/Scan Kamera, SKU, Nama, Lokasi opsional, Expiry opsional, Qty wajib, Keterangan opsional). Tanpa tab Kedatangan Mobil, tanpa No. Dokumen, tanpa field Waktu Input Otomatis pada form.
+// - Role ADMIN / SUPER ADMIN: Workflow penuh (Penerimaan Kedatangan Mobil + Input Manual + Bulk Masuk + Bulk Edit + Export).
+
 let masukMode: 'arrival' | 'manual' | null = null;
 let selectedArrivalKey = '';
 let selectedLineId = '';
 let arrivalSearchSk = '';
 let showCompletedArrivalsSk = false;
 let multiMatchLineIds: string[] = [];
+
+// Retains the active vehicle plate across multiple SKU entries during one Stockkeeper session.
+let sessionVehiclePlate = '';
+let lastSubmitFingerprint = '';
+let lastSubmitAtMs = 0;
 
 function openExpiryPicker(event: MouseEvent) {
   const input = event.currentTarget as HTMLInputElement;
@@ -59,6 +68,22 @@ function openExpiryPicker(event: MouseEvent) {
   } catch {
     // Some browser contexts only allow the native control to open itself.
   }
+}
+
+function resolveLoggedInAccountPic(): string {
+  const cloudUser = window.__sgpCloud?.getUser?.();
+  const fromCloud = String((cloudUser && (cloudUser.displayName || cloudUser.email)) || '').trim();
+  const fromAuth = String(appState.appAuthEmail || '').trim();
+  const fromW = String(appState.W.user || '').trim();
+  if (fromCloud) return fromCloud;
+  if (fromAuth) return fromAuth;
+  if (fromW && fromW !== 'Admin Gudang') return fromW;
+  return fromW || 'Stockkeeper';
+}
+
+function isValidVehiclePlateInput(plate: string): boolean {
+  const p = normalizeVehiclePlate(plate);
+  return p.length >= 2 && p.length <= 64 && /[A-Z0-9]{2,}/.test(p.replace(/\s+/g, ''));
 }
 
 function formatDateIdSk(iso: string): string {
@@ -93,24 +118,667 @@ function findLineInArrival(arrival: VehicleArrivalSummary | null, lineId: string
   return null;
 }
 
+// =========================================================================
+// TAMPILAN SEDERHANA KHUSUS STOCKKEEPER
+// =========================================================================
+function renderStockkeeperMasuk(root: HTMLElement, d: any) {
+  const activeMaster = filterActiveRecords(d.master);
+  const locOpts = (d.lokasi || []).map((l: string) => '<option value="' + esc(l) + '">').join('');
+  const bcOpts = activeMaster
+    .map((m: any) => '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>')
+    .join('');
+  const expMonths = Number(d.expMonths || 7);
+
+  const allMasuk = filterActiveRecords(d.masuk).slice().reverse();
+  let editItem = appState.masukEditId
+    ? allMasuk.find((x: any) => x.id === appState.masukEditId) || null
+    : null;
+  if (editItem && isMasukAncanthoDone(editItem)) editItem = null;
+  if (appState.masukEditId && !editItem) appState.masukEditId = '';
+
+  const loggedInPic = resolveLoggedInAccountPic();
+  const defaultPic = editItem ? (editItem.by || loggedInPic) : loggedInPic;
+  const defaultPlate = editItem
+    ? normalizeVehiclePlate(editItem.vehicle_plate_number || editItem.noPlat || '')
+    : sessionVehiclePlate;
+  const defaultBc = editItem ? (editItem.barcode || editItem.sku || '') : '';
+  const defaultSku = editItem ? (editItem.sku || '') : '';
+  const defaultNama = editItem ? (editItem.nama || '') : '';
+  const defaultLok = editItem ? (editItem.lok || '') : '';
+  const defaultExp = editItem ? parseExpDate(editItem.exp || '') : '';
+  const defaultQty = editItem ? String(editItem.qty || '') : '';
+  const defaultKet = editItem ? (editItem.ket || '') : '';
+  const isEditingArrivalLinked = Boolean(editItem && editItem.inboundLineId);
+  const latestEditableRow = allMasuk.find((r: any) => !isMasukAncanthoDone(r)) || null;
+
+  let html = pageHeaderHtml(
+    'Barang Masuk',
+    'Masukkan nomor plat mobil, scan atau ketik barcode/SKU, lalu isi Qty dan simpan barang masuk.'
+  );
+
+  html +=
+    '<datalist id="dl-lokasi">' + locOpts + '</datalist>' +
+    '<datalist id="dl-master-bc">' + bcOpts + '</datalist>';
+
+  // FORM INPUT SEDERHANA STOCKKEEPER (EXACT ORDER 1..10)
+  html +=
+    '<div class="card' + (editItem ? ' masuk-edit-card' : '') + '">' +
+    '<div class="card-header">' +
+    '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+    '<h2 class="card-title">' + (editItem ? 'Edit Barang Masuk' : 'Input Barang Masuk') + '</h2>' +
+    (editItem ? '<span class="badge badge-warn">Mode Edit</span>' : '') +
+    '</div>' +
+    '<div>' +
+    (!editItem && latestEditableRow
+      ? '<button type="button" class="btn btn-sm" id="in-edit-last-btn">Edit Input Terakhir</button>'
+      : '') +
+    '</div>' +
+    '</div>' +
+    '<form id="form-masuk-sk" class="form-grid" autocomplete="off">' +
+    // 1. PIC Stockkeeper (otomatis mengikuti akun yang login)
+    '<div class="field"><label for="sk-pic">PIC Stockkeeper</label>' +
+    '<input id="sk-pic" type="text" class="input" value="' + esc(defaultPic) + '" readonly /></div>' +
+    // 2. Nomor Plat Mobil (wajib, dipertahankan selama sesi)
+    '<div class="field"><label for="sk-plate">Nomor Plat Mobil *</label>' +
+    '<input id="sk-plate" type="text" class="input mono" maxlength="64" autocapitalize="characters" enterkeyhint="next" placeholder="Mis. B 1234 ABC" value="' +
+    esc(defaultPlate) +
+    '" required' + (isEditingArrivalLinked ? ' readonly' : '') + ' />' +
+    (!editItem
+      ? '<div class="muted" style="font-size:11px;margin-top:3px">Nomor plat dipertahankan selama sesi input mobil yang sama.</div>'
+      : '') +
+    '</div>' +
+    // 3. Barcode (scan kamera atau ketik manual)
+    '<div class="field span-2"><label for="sk-bc">Barcode *</label>' +
+    '<div class="scan-row">' +
+    '<input id="sk-bc" type="text" class="input mono" list="dl-master-bc" value="' + esc(defaultBc) +
+    '" placeholder="Scan kamera atau ketik barcode / SKU…" autocapitalize="characters" enterkeyhint="next" autocomplete="off" required' +
+    (isEditingArrivalLinked ? ' readonly' : '') + ' />' +
+    '<button type="button" class="btn" id="sk-cam-btn" title="Scan dengan kamera"' +
+    (isEditingArrivalLinked ? ' disabled' : '') + '>Scan Kamera</button>' +
+    '</div></div>' +
+    // 4. SKU (otomatis dari Master Barang)
+    '<div class="field"><label for="sk-sku">SKU *</label>' +
+    '<input id="sk-sku" type="text" class="input mono" value="' + esc(defaultSku) +
+    '" placeholder="Otomatis dari Master Barang" required' + (isEditingArrivalLinked ? ' readonly' : '') + ' /></div>' +
+    // 5. Nama Barang (otomatis dari Master Barang)
+    '<div class="field"><label for="sk-nama">Nama Barang *</label>' +
+    '<input id="sk-nama" type="text" class="input" value="' + esc(defaultNama) +
+    '" placeholder="Otomatis dari Master Barang" required' + (isEditingArrivalLinked ? ' readonly' : '') + ' /></div>' +
+    // 6. Lokasi (opsional)
+    '<div class="field"><label for="sk-lok">Lokasi (opsional)</label>' +
+    '<input id="sk-lok" type="text" class="input" list="dl-lokasi" value="' + esc(defaultLok) +
+    '" autocapitalize="characters" enterkeyhint="next" placeholder="Kosongkan jika belum ditentukan" autocomplete="off" /></div>' +
+    // 7. Expiry Date (opsional)
+    '<div class="field"><label for="sk-exp">Expiry Date (opsional)</label>' +
+    '<input id="sk-exp" type="date" class="input" value="' + esc(defaultExp) + '" /></div>' +
+    // 8. Qty (wajib diisi)
+    '<div class="field"><label for="sk-qty">Qty *</label>' +
+    '<input id="sk-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) +
+    '" placeholder="0" required /></div>' +
+    // 9. Keterangan (opsional)
+    '<div class="field"><label for="sk-ket">Keterangan (opsional)</label>' +
+    '<input id="sk-ket" type="text" class="input" maxlength="500" value="' + esc(defaultKet) +
+    '" placeholder="Catatan tambahan (opsional)" /></div>' +
+    // 10. Tombol Simpan Barang Masuk
+    '<div class="field span-2"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
+    '<button type="submit" class="btn btn-primary" id="sk-submit-btn">' +
+    (editItem ? 'Simpan Perubahan' : 'Simpan Barang Masuk') +
+    '</button>' +
+    (editItem ? '<button type="button" class="btn" id="sk-cancel-edit-btn">Batal</button>' : '') +
+    '</div></div>' +
+    '</form>' +
+    '<div id="sk-warn" class="muted" style="font-size:12px;margin-top:6px"></div>' +
+    '<div id="sk-exp-warn" style="margin-top:6px"></div>' +
+    '</div>';
+
+  // RIWAYAT INPUT STOCKKEEPER
+  const q = appState.searchState.masuk.trim().toUpperCase();
+  const rowsSk = allMasuk.filter((r: any) => {
+    if (!matchesDatePeriod(r.tgl, appState.masukPeriod, appState.masukFrom, appState.masukTo)) return false;
+    const done = isMasukAncanthoDone(r);
+    if (appState.masukStatus === 'pending' && done) return false;
+    if (appState.masukStatus === 'done' && !done) return false;
+    if (!q) return true;
+    return [
+      r.vehicle_plate_number,
+      r.noPlat,
+      r.by,
+      getRecordCreator(r),
+      r.barcode,
+      r.sku,
+      r.nama,
+      r.lok,
+      r.exp,
+      r.ket,
+      r.tgl,
+      getRecordTxTimestamp(r),
+    ]
+      .join(' ')
+      .toUpperCase()
+      .includes(q);
+  });
+  const shownSk = rowsSk.slice(0, 100);
+  const masukPeriodLabel = getPeriodLabel(appState.masukPeriod, appState.masukFrom, appState.masukTo);
+
+  html +=
+    '<div class="card">' +
+    '<div class="card-header">' +
+    '<h2 class="card-title">Riwayat Input Stockkeeper</h2>' +
+    '<span class="muted" style="font-size:12px">' + shownSk.length + '/' + rowsSk.length + ' transaksi · ' + esc(masukPeriodLabel) + '</span>' +
+    '</div>' +
+    '<div class="toolbar">' +
+    '<div class="search-wrap" style="flex:1;min-width:220px"><input id="search-masuk" type="search" class="input" placeholder="Cari nomor plat mobil, SKU, barcode, atau nama barang…" value="' +
+    esc(appState.searchState.masuk) +
+    '" /><span class="search-kbd">/</span></div>' +
+    '<select id="masuk-period-filt" class="input filter-select" aria-label="Filter Periode Barang Masuk">' +
+    '<option value="all"' + (appState.masukPeriod === 'all' ? ' selected' : '') + '>Semua Waktu</option>' +
+    '<option value="today"' + (appState.masukPeriod === 'today' ? ' selected' : '') + '>Hari Ini</option>' +
+    '<option value="week"' + (appState.masukPeriod === 'week' ? ' selected' : '') + '>7 Hari Terakhir</option>' +
+    '<option value="month"' + (appState.masukPeriod === 'month' ? ' selected' : '') + '>Bulan Ini</option>' +
+    '<option value="prev_month"' + (appState.masukPeriod === 'prev_month' ? ' selected' : '') + '>Bulan Lalu</option>' +
+    '<option value="custom"' + (appState.masukPeriod === 'custom' ? ' selected' : '') + '>Rentang Tanggal</option>' +
+    '</select>' +
+    (appState.masukPeriod === 'custom'
+      ? '<input id="masuk-from" type="date" class="input filter-date" value="' + esc(appState.masukFrom || '') + '" aria-label="Dari tanggal" />' +
+        '<input id="masuk-to" type="date" class="input filter-date" value="' + esc(appState.masukTo || '') + '" aria-label="Sampai tanggal" />'
+      : '') +
+    '<select id="masuk-status-filt" class="input filter-select" aria-label="Filter Status">' +
+    '<option value="all"' + (appState.masukStatus === 'all' ? ' selected' : '') + '>Semua Status</option>' +
+    '<option value="pending"' + (appState.masukStatus === 'pending' ? ' selected' : '') + '>Menunggu Admin</option>' +
+    '<option value="done"' + (appState.masukStatus === 'done' ? ' selected' : '') + '>Sudah Done</option>' +
+    '</select>' +
+    '</div>' +
+    '<div class="table-wrap"><table><thead><tr>' +
+    '<th>Nomor Plat Mobil</th>' +
+    '<th>PIC Stockkeeper</th>' +
+    '<th>Barcode / SKU</th>' +
+    '<th>Nama Barang</th>' +
+    '<th>Lokasi</th>' +
+    '<th>Expiry Date</th>' +
+    '<th class="right">Qty</th>' +
+    '<th>Waktu Transaksi</th>' +
+    '<th>Status</th>' +
+    '<th>Keterangan</th>' +
+    '<th class="right">Aksi</th>' +
+    '</tr></thead><tbody>';
+
+  if (shownSk.length === 0) {
+    html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Belum ada riwayat transaksi barang masuk.</td></tr>';
+  } else {
+    shownSk.forEach((r: any) => {
+      const isDone = isMasukAncanthoDone(r);
+      const isEditingRow = Boolean(editItem && editItem.id === r.id);
+      const plateStr = normalizeVehiclePlate(r.vehicle_plate_number || r.noPlat || '');
+      let expBadge = '';
+      if (r.exp) {
+        const ei = classifyExpiry(r.exp, expMonths);
+        expBadge = ' <span class="badge ' + ei.badgeCls + '">' + esc(ei.label) + '</span>';
+      }
+      const txTime = getRecordTxTimestamp(r);
+      const creator = r.by || getRecordCreator(r);
+
+      html +=
+        '<tr' + (isEditingRow ? ' class="tr-highlight"' : '') + '>' +
+        '<td>' + (plateStr ? '<span class="va-plate-badge">' + esc(plateStr) + '</span>' : '<span class="muted">—</span>') + '</td>' +
+        '<td><strong>' + esc(creator) + '</strong></td>' +
+        '<td class="mono"><div style="font-weight:700;font-size:12px">' + esc(r.sku || '-') + '</div>' +
+        (r.barcode ? '<div class="muted" style="font-size:11.5px">' + esc(r.barcode) + '</div>' : '') + '</td>' +
+        '<td>' + esc(r.nama || '-') + '</td>' +
+        '<td>' +
+        (r.lok
+          ? '<span class="masuk-loc-pill">' + esc(r.lok) + '</span>'
+          : '<form data-assign-lokasi="' + esc(r.id) + '" style="display:flex;gap:4px;align-items:center">' +
+            '<input class="input" name="lokasi" list="dl-lokasi" aria-label="Lokasi barang" placeholder="Lokasi" style="min-width:92px" required />' +
+            '<button class="btn btn-sm" type="submit">Simpan</button></form>') +
+        '</td>' +
+        '<td class="num">' + (r.exp ? esc(r.exp) + expBadge : '<span class="muted">-</span>') + '</td>' +
+        '<td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td>' +
+        '<td class="mono ts-cell">' + esc(txTime) + '</td>' +
+        '<td>' +
+        (isDone
+          ? '<span class="badge badge-ok">✓ Done</span>'
+          : '<span class="badge badge-warn">Menunggu Admin</span>') +
+        '</td>' +
+        '<td>' + esc(r.ket || '') + '</td>' +
+        '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-detail-masuk="' + esc(r.id) + '">Detail</button> ' +
+        (isDone
+          ? '<span class="muted" style="font-size:11.5px">Terkunci</span>'
+          : '<button type="button" class="btn btn-sm" data-edit-masuk="' + esc(r.id) + '">Edit</button> ' +
+            '<button type="button" class="btn btn-sm btn-danger" data-del-masuk="' + esc(r.id) + '">Hapus</button>') +
+        '</td>' +
+        '</tr>';
+    });
+  }
+  html += '</tbody></table></div></div>';
+
+  root.innerHTML = html;
+
+  // Bind Stockkeeper form controls
+  const plateEl = byId<HTMLInputElement>('sk-plate')!;
+  const bcEl = byId<HTMLInputElement>('sk-bc')!;
+  const skuEl = byId<HTMLInputElement>('sk-sku')!;
+  const namaEl = byId<HTMLInputElement>('sk-nama')!;
+  const lokEl = byId<HTMLInputElement>('sk-lok')!;
+  const expEl = byId<HTMLInputElement>('sk-exp')!;
+  const qtyEl = byId<HTMLInputElement>('sk-qty')!;
+  const ketEl = byId<HTMLInputElement>('sk-ket')!;
+  const warnEl = byId<HTMLElement>('sk-warn')!;
+  const expWarnEl = byId<HTMLElement>('sk-exp-warn')!;
+  const submitBtn = byId<HTMLButtonElement>('sk-submit-btn')!;
+
+  plateEl.addEventListener('blur', () => {
+    const norm = normalizeVehiclePlate(plateEl.value);
+    plateEl.value = norm;
+    if (!editItem) sessionVehiclePlate = norm;
+  });
+  plateEl.addEventListener('input', () => {
+    if (!editItem) sessionVehiclePlate = normalizeVehiclePlate(plateEl.value);
+  });
+  plateEl.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      plateEl.value = normalizeVehiclePlate(plateEl.value);
+      if (!editItem) sessionVehiclePlate = plateEl.value;
+      bcEl.focus();
+    }
+  });
+
+  function checkInputExpiry() {
+    const ev = parseExpDate(expEl.value);
+    if (!ev) {
+      expWarnEl.innerHTML = '';
+      return null;
+    }
+    const info = classifyExpiry(ev, expMonths);
+    if (info.isAlert) {
+      expWarnEl.innerHTML =
+        '<div class="inline-alert ' + (info.status === 'ok' ? 'ok' : info.status === 'warn' ? 'warn' : 'err') + '">' +
+        '⚠️ <strong>DETEKSI EXPIRE &lt; ' + expMonths + ' BULAN:</strong> ' + esc(info.label) + ' (' + esc(ev) + ').' +
+        '</div>';
+    } else {
+      expWarnEl.innerHTML = '<div class="inline-alert ok">✅ Masa expire aman (' + esc(info.label) + ').</div>';
+    }
+    return info;
+  }
+
+  function lookupBarcode() {
+    const code = normBarcode(bcEl.value);
+    const product = findMasterByBarcode(activeMaster, code) || findMasterBySku(activeMaster, code);
+    if (product) {
+      skuEl.value = normSku(product.sku);
+      namaEl.value = product.nama || '';
+      warnEl.textContent = '';
+    } else if (!editItem) {
+      skuEl.value = '';
+      namaEl.value = '';
+      warnEl.textContent = code
+        ? 'Barcode belum ada di Master Barang. Isi SKU dan Nama Barang secara manual.'
+        : '';
+    }
+    return product;
+  }
+
+  checkInputExpiry();
+  expEl.addEventListener('click', openExpiryPicker);
+  expEl.addEventListener('input', checkInputExpiry);
+  bcEl.addEventListener('input', lookupBarcode);
+
+  function handleBarcodeScanComplete() {
+    const product = lookupBarcode();
+    playBeep(Boolean(product));
+    (product ? qtyEl : skuEl).focus();
+  }
+
+  byId('sk-cam-btn')?.addEventListener('click', () => {
+    openCameraScanner((code: string) => {
+      bcEl.value = code;
+      handleBarcodeScanComplete();
+    });
+  });
+
+  bcEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleBarcodeScanComplete();
+    }
+  });
+
+  const editLastBtn = byId('in-edit-last-btn');
+  if (editLastBtn && latestEditableRow) {
+    editLastBtn.addEventListener('click', () => {
+      appState.masukEditId = latestEditableRow.id;
+      renderApp();
+      setTimeout(() => {
+        const qInp = byId<HTMLInputElement>('sk-qty');
+        if (qInp) {
+          qInp.focus();
+          qInp.select();
+        }
+      }, 20);
+    });
+  }
+
+  const cancelEditBtn = byId('sk-cancel-edit-btn');
+  if (cancelEditBtn) {
+    cancelEditBtn.addEventListener('click', () => {
+      appState.masukEditId = '';
+      renderApp();
+    });
+  }
+
+  let isSubmitting = false;
+  byId('form-masuk-sk')!.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+
+    const picName = resolveLoggedInAccountPic();
+    const plate = normalizeVehiclePlate(plateEl.value);
+    const bc = normBarcode(bcEl.value);
+    const sku = normSku(skuEl.value);
+    const nama = namaEl.value.trim();
+    const lok = normLoc(lokEl.value);
+    const exp = expEl.value ? parseExpDate(expEl.value) : '';
+    const qty = parseQty(qtyEl.value);
+    const ket = ketEl.value.trim().slice(0, 500);
+
+    if (!isValidVehiclePlateInput(plate)) {
+      playBeep(false);
+      showToast('Nomor Plat Mobil wajib diisi dengan format yang valid (contoh: B 1234 ABC)', 'warn');
+      plateEl.focus();
+      return;
+    }
+    if (!bc && !sku) {
+      playBeep(false);
+      showToast('Barcode atau SKU wajib diisi', 'warn');
+      bcEl.focus();
+      return;
+    }
+    if (!sku || !nama) {
+      playBeep(false);
+      showToast('SKU dan Nama Barang wajib terisi', 'warn');
+      (!sku ? skuEl : namaEl).focus();
+      return;
+    }
+    if (!(qty > 0)) {
+      playBeep(false);
+      showToast('Qty harus lebih dari 0', 'warn');
+      qtyEl.focus();
+      return;
+    }
+
+    // Prevent rapid double-click duplicate transactions
+    const fp = JSON.stringify([editItem ? editItem.id : 'new', plate, bc || sku, sku, qty, lok, exp, ket]);
+    const nowMs = Date.now();
+    if (!editItem && fp === lastSubmitFingerprint && nowMs - lastSubmitAtMs < 800) {
+      return;
+    }
+
+    isSubmitting = true;
+    submitBtn.disabled = true;
+    lastSubmitFingerprint = fp;
+    lastSubmitAtMs = nowMs;
+
+    try {
+      appState.masukStockkeeperName = picName;
+      if (!editItem) sessionVehiclePlate = plate;
+
+      const dNow = curData();
+      if (editItem) {
+        const idx = (dNow.masuk || []).findIndex((x: any) => x.id === editItem!.id);
+        if (idx < 0) {
+          showToast('Baris barang masuk sudah tidak tersedia', 'warn');
+          appState.masukEditId = '';
+          renderApp();
+          return;
+        }
+        const target = dNow.masuk[idx];
+        if (isMasukAncanthoDone(target)) {
+          showToast('Transaksi sudah disetujui Admin dan terkunci', 'warn');
+          appState.masukEditId = '';
+          renderApp();
+          return;
+        }
+        const beforeSnap = Object.assign({}, target);
+        if (target.inboundLineId) {
+          Object.assign(target, { lok, exp, qty, ket });
+        } else {
+          Object.assign(target, {
+            vehicle_plate_number: plate,
+            noPlat: plate,
+            barcode: bc || sku,
+            sku,
+            nama,
+            lok,
+            exp,
+            qty,
+            ket,
+          });
+        }
+        stampUpdateMetadata(target, beforeSnap, { actor: picName });
+        if (exp) {
+          syncMasukBatchQty(dNow, target);
+        } else {
+          dNow.batches = (dNow.batches || []).filter((b: any) => b.masukId !== target.id);
+        }
+        recordAuditEvent(dNow, {
+          module: 'BARANG_MASUK',
+          action: 'UPDATE',
+          entityId: target.id,
+          entityLabel: plate + ' · ' + target.sku,
+          actor: picName,
+          summary: 'Edit Barang Masuk [' + plate + '] ' + (target.nama || target.sku) + ' (Qty ' + fmtNum(target.qty) + ')',
+          before: beforeSnap,
+          after: target,
+        });
+        writeWarehouseData(appState.W.cur, dNow);
+        appState.masukEditId = '';
+        playBeep(true);
+        showToast('Perubahan barang masuk disimpan', 'ok');
+        renderApp();
+        return;
+      }
+
+      const createdRow = stampCreateMetadata(
+        {
+          id: uid(),
+          noDoc: '',
+          vehicle_plate_number: plate,
+          noPlat: plate,
+          tgl: todayISO(),
+          barcode: bc || sku,
+          sku,
+          nama,
+          lok,
+          qty,
+          inboundQty: null,
+          batch: '',
+          exp,
+          ket,
+          by: picName,
+          n: 1,
+          ancanthoDone: false,
+          ancanthoBy: '',
+          ancanthoKet: '',
+          ancanthoAt: '',
+        },
+        { actor: picName }
+      );
+      dNow.masuk.push(createdRow);
+
+      let expAlertHit = false;
+      if (exp) {
+        syncMasukBatchQty(dNow, createdRow);
+        expAlertHit = classifyExpiry(exp, dNow.expMonths || 7).isAlert;
+      }
+      recordAuditEvent(dNow, {
+        module: 'BARANG_MASUK',
+        action: 'CREATE',
+        entityId: createdRow.id,
+        entityLabel: plate + ' · ' + createdRow.sku,
+        actor: picName,
+        summary: 'Input Barang Masuk [' + plate + '] ' + createdRow.nama + ' (+' + fmtNum(qty) + ' PCS)',
+        after: createdRow,
+      });
+
+      writeWarehouseData(appState.W.cur, dNow);
+      if (expAlertHit) {
+        playBeep(false);
+        showToast('Tersimpan [' + plate + '] (+' + fmtNum(qty) + ' PCS) — PERHATIAN: Expire < ' + (dNow.expMonths || 7) + ' bulan!', 'warn');
+      } else {
+        playBeep(true);
+        showToast('Barang masuk tersimpan [' + plate + '] (+' + fmtNum(qty) + ' PCS)', 'ok');
+      }
+      renderApp();
+      setTimeout(() => {
+        const nextBc = byId<HTMLInputElement>('sk-bc');
+        if (nextBc) nextBc.focus();
+      }, 20);
+    } finally {
+      isSubmitting = false;
+      submitBtn.disabled = false;
+    }
+  });
+
+  // Bind Stockkeeper Riwayat actions
+  root.querySelectorAll('form[data-assign-lokasi]').forEach((form: any) => {
+    form.addEventListener('submit', (event: Event) => {
+      event.preventDefault();
+      const lokasi = normLoc(form.elements.lokasi.value);
+      if (!lokasi) { showToast('Isi lokasi dulu', 'warn'); return; }
+      const current = curData();
+      const row = filterActiveRecords(current.masuk).find((item: any) => item.id === form.dataset.assignLokasi);
+      if (!row || normLoc(row.lok)) {
+        showToast('Data sudah berubah. Cek kembali baris ini.', 'warn');
+        renderApp();
+        return;
+      }
+      if (isMasukAncanthoDone(row)) {
+        showToast('Transaksi sudah terkunci oleh Admin.', 'warn');
+        renderApp();
+        return;
+      }
+      const before = Object.assign({}, row);
+      row.lok = lokasi;
+      stampUpdateMetadata(row, before, { actor: loggedInPic });
+      if (row.exp) syncMasukBatchQty(current, row);
+      recordAuditEvent(current, {
+        module: 'BARANG_MASUK',
+        action: 'UPDATE',
+        entityId: row.id,
+        entityLabel: row.sku,
+        actor: loggedInPic,
+        summary: 'Isi lokasi barang masuk: ' + lokasi,
+        before,
+        after: row,
+      });
+      writeWarehouseData(appState.W.cur, current);
+      showToast('Lokasi tersimpan: ' + lokasi, 'ok');
+      renderApp();
+    });
+  });
+
+  root.querySelectorAll('[data-detail-masuk]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = b.getAttribute('data-detail-masuk');
+      const row = allMasuk.find((x: any) => x.id === id);
+      if (row) openTransactionDetailModal(row, { moduleLabel: 'BARANG MASUK' });
+    });
+  });
+
+  root.querySelectorAll('[data-edit-masuk]').forEach((b) => {
+    b.addEventListener('click', () => {
+      appState.masukEditId = b.getAttribute('data-edit-masuk') || '';
+      renderApp();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      setTimeout(() => {
+        const qInp = byId<HTMLInputElement>('sk-qty');
+        if (qInp) {
+          qInp.focus();
+          qInp.select();
+        }
+      }, 30);
+    });
+  });
+
+  root.querySelectorAll('[data-del-masuk]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = b.getAttribute('data-del-masuk');
+      if (appState.masukEditId === id) appState.masukEditId = '';
+      removeTxSafely('masuk', id);
+    });
+  });
+
+  const searchIn = byId<HTMLInputElement>('search-masuk');
+  if (searchIn) {
+    const applyMasukSearch = debounceFn(() => {
+      const wasFocused = document.activeElement && document.activeElement.id === 'search-masuk';
+      renderApp();
+      if (wasFocused) {
+        const s = byId<HTMLInputElement>('search-masuk');
+        if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      }
+    }, 220);
+    searchIn.addEventListener('input', (e) => {
+      appState.searchState.masuk = targetEl(e).value;
+      applyMasukSearch();
+    });
+  }
+
+  const masukPeriodEl = byId<HTMLSelectElement>('masuk-period-filt');
+  if (masukPeriodEl) {
+    masukPeriodEl.addEventListener('change', () => {
+      appState.masukPeriod = masukPeriodEl.value || 'all';
+      renderApp();
+    });
+  }
+  const masukStatusEl = byId<HTMLSelectElement>('masuk-status-filt');
+  if (masukStatusEl) {
+    masukStatusEl.addEventListener('change', () => {
+      appState.masukStatus = masukStatusEl.value || 'all';
+      renderApp();
+    });
+  }
+  const masukFromEl = byId<HTMLInputElement>('masuk-from');
+  if (masukFromEl) {
+    masukFromEl.addEventListener('change', () => {
+      appState.masukFrom = masukFromEl.value || '';
+      renderApp();
+    });
+  }
+  const masukToEl = byId<HTMLInputElement>('masuk-to');
+  if (masukToEl) {
+    masukToEl.addEventListener('change', () => {
+      appState.masukTo = masukToEl.value || '';
+      renderApp();
+    });
+  }
+}
+
+// =========================================================================
+// MAIN RENDERER (ROUTING BERDASARKAN ROLE)
+// =========================================================================
 export function renderMasuk(root, d) {
+  if (getEffectiveRole() === 'stockkeeper') {
+    renderStockkeeperMasuk(root, d);
+    return;
+  }
+
+  // === ADMIN & SUPER ADMIN VIEW (WORKFLOW LENGKAP TETAP UTUH) ===
   var activeMaster = filterActiveRecords(d.master);
   var locOpts = d.lokasi.map(function (l) { return '<option value="' + esc(l) + '">'; }).join('');
   var bcOpts = activeMaster.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
   var expMonths = Number(d.expMonths || 7);
 
   var allMasuk = filterActiveRecords(d.masuk).slice().reverse();
-  var isSkRole = getEffectiveRole() === 'stockkeeper';
 
   var arrivals = buildVehicleArrivals(d.inboundRegister, d.masuk);
   var activeArrivalsCount = arrivals.filter(function (a) { return a.status !== 'SELESAI'; }).length;
 
   var q = appState.searchState.masuk.trim().toUpperCase();
   var editItem = appState.masukEditId ? allMasuk.find(function (x) { return x.id === appState.masukEditId; }) : null;
-  if (editItem && isSkRole && isMasukAncanthoDone(editItem)) editItem = null;
   if (appState.masukEditId && !editItem) appState.masukEditId = '';
 
-  // Auto-choose mode cleanly: edit always opens manual form; otherwise prefer Kedatangan Mobil when active arrivals exist.
   if (editItem) {
     masukMode = 'manual';
   } else if (masukMode === null) {
@@ -137,11 +805,10 @@ export function renderMasuk(root, d) {
 
   var html = pageHeaderHtml(
     'Barang Masuk',
-    'Pilih kedatangan mobil dari Admin untuk scan & input Qty aktual, atau gunakan input manual barang masuk.',
+    'Monitoring input barang masuk Stockkeeper, input penerimaan kedatangan mobil, atau input manual.',
     headerActions
   );
 
-  // Mode switcher (Penerimaan Kedatangan Mobil vs Input Manual)
   html += '<div class="va-tabs" role="tablist" aria-label="Mode Barang Masuk">' +
     '<button type="button" class="btn' + (masukMode === 'arrival' ? ' btn-primary' : '') + '" data-masuk-mode="arrival">' +
     'Penerimaan Kedatangan Mobil (' + fmtNum(activeArrivalsCount) + ' Aktif)' +
@@ -151,13 +818,9 @@ export function renderMasuk(root, d) {
     '</button>' +
     '</div>';
 
-  // Shared datalists
   html += '<datalist id="dl-lokasi">' + locOpts + '</datalist>' +
     '<datalist id="dl-master-bc">' + bcOpts + '</datalist>';
 
-  // =========================================================================
-  // MODE 1: PENERIMAAN KEDATANGAN MOBIL (PILIH PLAT -> LIHAT SJ & PO -> SCAN -> QTY AKTUAL)
-  // =========================================================================
   if (masukMode === 'arrival') {
     if (!selectedArrival) {
       var qTruck = arrivalSearchSk.trim().toLowerCase();
@@ -187,7 +850,7 @@ export function renderMasuk(root, d) {
       html += '<div class="card">' +
         '<div class="card-header">' +
         '<div><h2 class="card-title">Daftar Kedatangan Mobil</h2>' +
-        '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Pilih nomor plat kendaraan yang dibuat Admin untuk melihat seluruh SJ, PO, SKU, Qty dokumen, lalu scan &amp; input Qty aktual.</p></div>' +
+        '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Pilih nomor plat kendaraan untuk melihat seluruh SJ, PO, SKU, Qty dokumen, serta progres input Stockkeeper.</p></div>' +
         '</div>' +
         '<div class="toolbar">' +
         '<div class="search-wrap" style="flex:1;min-width:220px"><input id="va-sk-truck-search" type="search" class="input" placeholder="Cari nomor plat, driver, No. SJ, No. PO, SKU…" value="' + esc(arrivalSearchSk) + '" /></div>' +
@@ -196,9 +859,9 @@ export function renderMasuk(root, d) {
 
       if (visibleTrucks.length === 0) {
         html += '<div class="empty-state" style="padding:26px 14px">' +
-          '<h3>' + (arrivals.length === 0 ? 'Belum ada kedatangan mobil dari Admin' : 'Tidak ada kedatangan mobil yang sesuai filter') + '</h3>' +
+          '<h3>' + (arrivals.length === 0 ? 'Belum ada kedatangan mobil terdaftar' : 'Tidak ada kedatangan mobil yang sesuai filter') + '</h3>' +
           '<p class="muted">' + (arrivals.length === 0
-            ? 'Tunggu Admin mendaftarkan kedatangan mobil di menu Surat Jalan, atau gunakan tab Input Manual Barang Masuk.'
+            ? 'Buat kedatangan mobil di menu Surat Jalan, atau gunakan tab Input Manual Barang Masuk.'
             : 'Aktifkan "Tampilkan Mobil Selesai" atau ubah kata kunci pencarian.') + '</p>' +
           '</div>';
       } else {
@@ -238,7 +901,6 @@ export function renderMasuk(root, d) {
       }
       html += '</div>';
     } else {
-      // DETAIL KEDATANGAN MOBIL TERPILIH
       var arr = selectedArrival;
       var skNameDefault = appState.masukStockkeeperName || appState.W.user || '';
       var lokDefault = appState.scanPref.lockLoc ? appState.scanPref.lastLoc : '';
@@ -276,18 +938,17 @@ export function renderMasuk(root, d) {
         '</div>' +
         '</div>';
 
-      // SCAN BARCODE & INPUT QTY AKTUAL PANEL
       html += '<div class="va-scan-panel">' +
         '<div class="card-header" style="margin-bottom:10px">' +
         '<div><h3 class="card-title" style="margin:0">Scan Barang &amp; Input Qty Aktual</h3>' +
-        '<p class="muted" style="margin:2px 0 0;font-size:12px">Scan barcode barang atau klik tombol <strong>Input Aktual</strong> pada baris SJ/PO di bawah. Qty dokumen bersifat baca-saja (tidak dapat diubah Stockkeeper).</p></div>' +
+        '<p class="muted" style="margin:2px 0 0;font-size:12px">Scan barcode barang atau klik tombol <strong>Input Aktual</strong> pada baris SJ/PO di bawah.</p></div>' +
         '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +
         '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;cursor:pointer"><input id="va-sk-lock-loc" type="checkbox"' + (appState.scanPref.lockLoc ? ' checked' : '') + ' /> Kunci Lokasi</label>' +
         '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;cursor:pointer"><input id="va-sk-sound-chk" type="checkbox"' + (appState.soundEnabled ? ' checked' : '') + ' /> Beep</label>' +
         '</div>' +
         '</div>' +
         '<div class="form-grid">' +
-        '<div class="field"><label for="va-sk-pic">PIC Stockkeeper *</label><input id="va-sk-pic" type="text" class="input" value="' + esc(skNameDefault) + '" placeholder="Nama petugas penerima" required /></div>' +
+        '<div class="field"><label for="va-sk-pic">PIC Penerima *</label><input id="va-sk-pic" type="text" class="input" value="' + esc(skNameDefault) + '" placeholder="Nama petugas penerima" required /></div>' +
         '<div class="field"><label for="va-sk-tgl">Tanggal Penerimaan *</label><input id="va-sk-tgl" type="date" class="input" value="' + esc(todayISO()) + '" required /></div>' +
         '<div class="field span-2"><label for="va-sk-scan">Scan Barcode / Ketik SKU pada Mobil ' + esc(arr.vehiclePlate) + '</label>' +
         '<div class="scan-row">' +
@@ -297,7 +958,6 @@ export function renderMasuk(root, d) {
         '</div></div>' +
         '</div>';
 
-      // If scanned barcode matched multiple SJ/PO lines on this truck, show quick pills
       if (multiMatchLineIds.length > 1) {
         var matchObjs = multiMatchLineIds
           .map(function (id) { return findLineInArrival(arr, id); })
@@ -330,20 +990,20 @@ export function renderMasuk(root, d) {
           '<div class="va-selected-doc-item"><label>SKU</label><strong class="mono">' + esc(selectedLine.line.sku) + '</strong></div>' +
           '<div class="va-selected-doc-item"><label>Barcode</label><strong class="mono">' + esc(selectedLine.line.barcode || '—') + '</strong></div>' +
           '<div class="va-selected-doc-item"><label>Nama Barang</label><strong>' + esc(selectedLine.line.nama || selectedLine.line.sku) + '</strong></div>' +
-          '<div class="va-selected-doc-item"><label>Qty Dokumen (Baca-Saja)</label><span class="va-pill is-readonly">' + fmtNum(selectedLine.expectedQty) + ' PCS</span></div>' +
+          '<div class="va-selected-doc-item"><label>Qty Dokumen</label><span class="va-pill is-readonly">' + fmtNum(selectedLine.expectedQty) + ' PCS</span></div>' +
           '<div class="va-selected-doc-item"><label>Sudah Diterima</label><strong>' + fmtNum(selectedLine.receivedQty) + ' PCS</strong></div>' +
           '<div class="va-selected-doc-item"><label>Sisa Target</label><strong>' + fmtNum(selectedLine.remainingQty) + ' PCS</strong></div>' +
           '</div>' +
           '</div>';
 
         if (isLineLocked) {
-          html += '<div class="inline-alert ok">Baris SKU ini sudah cocok dan ditandai <strong>Done</strong> oleh Admin sehingga terkunci.</div>';
+          html += '<div class="inline-alert ok">Baris SKU ini sudah cocok dan ditandai <strong>Done</strong>.</div>';
         } else {
           html += '<form id="va-sk-receive-form" class="form-grid">' +
             '<div class="field"><label for="va-sk-qty">Qty Aktual Diterima *</label>' +
             '<input id="va-sk-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + (selectedLine.remainingQty > 0 ? esc(String(selectedLine.remainingQty)) : '') + '" placeholder="Masukkan jumlah aktual" required /></div>' +
-            '<div class="field"><label for="va-sk-exp">Expiry Date *</label>' +
-            '<input id="va-sk-exp" type="date" class="input" required value="" /></div>' +
+            '<div class="field"><label for="va-sk-exp">Expiry Date (opsional)</label>' +
+            '<input id="va-sk-exp" type="date" class="input" value="" /></div>' +
             '<div class="field"><label for="va-sk-lok">Lokasi Rak (opsional)</label>' +
             '<input id="va-sk-lok" type="text" class="input" list="dl-lokasi" value="' + esc(lokDefault) + '" autocapitalize="characters" placeholder="Mis. A-01-01" autocomplete="off" /></div>' +
             '<div class="field"><label for="va-sk-ket">Catatan Penerimaan (opsional)</label>' +
@@ -357,7 +1017,6 @@ export function renderMasuk(root, d) {
       }
       html += '</div>';
 
-      // DAFTAR SELURUH SJ & PO DI MOBIL INI (READ-ONLY DOKUMEN + TOMBOL INPUT AKTUAL)
       html += '<div class="card">';
       html += '<div class="card-header"><h3 class="card-title">Daftar Surat Jalan (SJ) &amp; PO pada Mobil ' + esc(arr.vehiclePlate) + '</h3>' +
         '<span class="muted" style="font-size:12px">Klik Input Aktual pada baris mana pun untuk mencatat Qty aktual</span></div>';
@@ -421,21 +1080,19 @@ export function renderMasuk(root, d) {
       html += '</div>';
     }
   } else {
-    // =========================================================================
-    // MODE 2: INPUT MANUAL BARANG MASUK (EXISTING FORM 100% PRESERVED)
-    // =========================================================================
     var defaultSk = editItem ? (editItem.by || '') : (appState.masukStockkeeperName || appState.W.user || '');
+    var defaultPlateAdmin = editItem ? normalizeVehiclePlate(editItem.vehicle_plate_number || editItem.noPlat || '') : sessionVehiclePlate;
     var defaultBc = editItem ? (editItem.barcode || editItem.sku || '') : '';
     var defaultLok = editItem ? (editItem.lok || '') : ((appState.scanPref.lockLoc) ? appState.scanPref.lastLoc : '');
     var defaultExp = editItem ? (editItem.exp || '') : '';
     var defaultQty = editItem ? String(editItem.qty || '') : '';
     var isEditingArrivalLinked = Boolean(editItem && editItem.inboundLineId);
-    var latestRow = isSkRole ? allMasuk.find(function (r) { return !isMasukAncanthoDone(r); }) : (allMasuk[0] || null);
+    var latestRow = allMasuk[0] || null;
     var editTxWib = editItem ? getRecordTxTimestamp(editItem) : '';
     html += '<div class="card' + (editItem ? ' masuk-edit-card' : '') + '">' +
       '<div class="card-header">' +
       '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-      '<h2 class="card-title">' + (editItem ? 'Edit Barang Masuk Sebelumnya' : 'Input Manual Stockkeeper') + '</h2>' +
+      '<h2 class="card-title">' + (editItem ? 'Edit Barang Masuk Sebelumnya' : 'Input Manual Barang Masuk') + '</h2>' +
       (editItem ? '<span class="badge badge-warn">Sedang Edit (' + esc(editTxWib) + ')</span>' : '') +
       (isEditingArrivalLinked ? '<span class="va-pill is-sj">Terhubung Kedatangan Mobil (' + esc(editItem.vehicle_plate_number || editItem.noPlat || '') + ')</span>' : '') +
       '</div>' +
@@ -445,20 +1102,15 @@ export function renderMasuk(root, d) {
       '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;cursor:pointer"><input id="in-sound-chk" type="checkbox"' + (appState.soundEnabled ? ' checked' : '') + ' /> Beep</label>' +
       '</div></div>' +
       '<form id="form-masuk" class="form-grid">' +
-      '<div class="field"><label for="in-sk-name">PIC Stockkeeper</label><input id="in-sk-name" type="text" class="input" value="' + esc(defaultSk) + '" placeholder="Mis. Budi / Rina" required /></div>' +
-      '<div class="field"><label for="in-doc">No. Dokumen' + (isEditingArrivalLinked ? ' (Terkunci SJ)' : '') + '</label><input id="in-doc" class="input" maxlength="128" required' + (isEditingArrivalLinked ? ' readonly' : '') + ' value="' + esc(editItem ? editItem.noDoc || editItem.po_delivery_number || '' : '') + '" /></div>' +
+      '<div class="field"><label for="in-sk-name">PIC Penerima</label><input id="in-sk-name" type="text" class="input" value="' + esc(defaultSk) + '" placeholder="Mis. Budi / Rina" required /></div>' +
+      '<div class="field"><label for="in-plate">Nomor Plat Mobil</label><input id="in-plate" class="input mono" maxlength="64" autocapitalize="characters" placeholder="Mis. B 1234 ABC" value="' + esc(defaultPlateAdmin) + '" /></div>' +
+      '<div class="field"><label for="in-doc">No. Dokumen (opsional)</label><input id="in-doc" class="input" maxlength="128"' + (isEditingArrivalLinked ? ' readonly' : '') + ' value="' + esc(editItem ? editItem.noDoc || editItem.po_delivery_number || '' : '') + '" /></div>' +
       '<div class="field"><label for="in-tgl">Tanggal</label><input id="in-tgl" class="input" type="date" required value="' + esc(editItem ? editItem.tgl : todayISO()) + '" /></div>' +
-      '<div class="field"><label for="in-wib-time">' + (editItem ? 'Waktu Input Awal (WIB)' : 'Waktu Input Otomatis (WIB)') + '</label>' +
-      '<input id="in-wib-time" type="text" class="input mono ts-live-input" readonly' +
-      (editItem ? '' : ' data-live-wib-clock="input"') +
-      ' value="' + esc(editItem ? (editTxWib + ' WIB') : (formatWibDateTime() + ' WIB')) + '" aria-label="Waktu Input Otomatis WIB" />' +
-      (editItem ? '<div class="muted mono" style="font-size:11px;margin-top:3px">Edit dicatat otomatis: <span data-live-wib-clock="text">' + esc(formatWibDateTime() + ' WIB') + '</span></div>' : '') +
-      '</div>' +
       '<div class="field span-2"><label for="in-bc">Barcode</label><div class="scan-row"><input id="in-bc" type="text" class="input mono" list="dl-master-bc" value="' + esc(defaultBc) + '" placeholder="Scan / ketik barcode produk…" autocapitalize="characters" enterkeyhint="next" autocomplete="off" required' + (isEditingArrivalLinked ? ' readonly' : '') + ' /><button type="button" class="btn" id="in-cam-btn" title="Scan dengan kamera HP"' + (isEditingArrivalLinked ? ' disabled' : '') + '>Kamera</button></div></div>' +
       '<div class="field"><label for="in-sku">SKU</label><input id="in-sku" class="input mono" required' + (isEditingArrivalLinked ? ' readonly' : '') + ' value="' + esc(editItem ? editItem.sku : '') + '" /></div>' +
       '<div class="field"><label for="in-product">Nama Barang</label><input id="in-product" class="input" required' + (isEditingArrivalLinked ? ' readonly' : '') + ' value="' + esc(editItem ? editItem.nama : '') + '" /></div>' +
       '<div class="field"><label for="in-lok">Lokasi (opsional)</label><input id="in-lok" type="text" class="input" list="dl-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Bisa diisi nanti" autocomplete="off" /></div>' +
-      '<div class="field"><label for="in-exp">Expiry Date</label><input id="in-exp" type="date" required class="input" value="' + esc(parseExpDate(defaultExp)) + '" /></div>' +
+      '<div class="field"><label for="in-exp">Expiry Date (opsional)</label><input id="in-exp" type="date" class="input" value="' + esc(parseExpDate(defaultExp)) + '" /></div>' +
       '<div class="field"><label for="in-qty">Qty</label><input id="in-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
       '<div class="field span-2"><label for="in-ket">Keterangan (opsional)</label><input id="in-ket" class="input" maxlength="500" value="' + esc(editItem ? editItem.ket || '' : '') + '" /></div>' +
       '<div class="field"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
@@ -471,9 +1123,7 @@ export function renderMasuk(root, d) {
       '</div>';
   }
 
-  // =========================================================================
-  // RIWAYAT INPUT STOCKKEEPER (PRESERVED + PLAT/SJ/PO METADATA)
-  // =========================================================================
+  // RIWAYAT ADMIN / SUPER ADMIN
   var rowsSk = allMasuk.filter(function (r) {
     if (!matchesDatePeriod(r.tgl, appState.masukPeriod, appState.masukFrom, appState.masukTo)) return false;
     var done = isMasukAncanthoDone(r);
@@ -506,9 +1156,9 @@ export function renderMasuk(root, d) {
   var shownSk = rowsSk.slice(0, 100);
   var masukPeriodLabel = getPeriodLabel(appState.masukPeriod, appState.masukFrom, appState.masukTo);
 
-  html += '<div class="card"><div class="card-header"><h2 class="card-title">Riwayat Input Stockkeeper</h2><span class="muted" style="font-size:12px">Klik Edit jika ada salah input (' + shownSk.length + '/' + rowsSk.length + ' baris · ' + esc(masukPeriodLabel) + ')</span></div>' +
+  html += '<div class="card"><div class="card-header"><h2 class="card-title">Riwayat Input Barang Masuk</h2><span class="muted" style="font-size:12px">Klik Edit jika ada salah input (' + shownSk.length + '/' + rowsSk.length + ' baris · ' + esc(masukPeriodLabel) + ')</span></div>' +
     '<div class="toolbar">' +
-    '<div class="search-wrap"><input id="search-masuk" type="search" class="input" placeholder="Cari stockkeeper, plat, SJ, PO, barcode, produk, lokasi…" value="' + esc(appState.searchState.masuk) + '" /><span class="search-kbd">/</span></div>' +
+    '<div class="search-wrap"><input id="search-masuk" type="search" class="input" placeholder="Cari nomor plat, stockkeeper, SJ, PO, barcode, produk, lokasi…" value="' + esc(appState.searchState.masuk) + '" /><span class="search-kbd">/</span></div>' +
     '<select id="masuk-period-filt" class="input filter-select" aria-label="Filter Periode Barang Masuk">' +
     '<option value="all"' + (appState.masukPeriod === 'all' ? ' selected' : '') + '>Semua Waktu</option>' +
     '<option value="month"' + (appState.masukPeriod === 'month' ? ' selected' : '') + '>Bulan Ini</option>' +
@@ -530,7 +1180,7 @@ export function renderMasuk(root, d) {
     '<button type="button" class="btn btn-sm" id="copy-masuk-btn">Salin ke Sheets</button>' +
     '</div>' +
     '<button type="button" id="masuk-bulk-edit" class="btn btn-primary btn-sm" disabled>Bulk Edit (0)</button>' +
-    '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="masuk-check-all" aria-label="Pilih semua baris yang tampil"></th><th>Waktu &amp; Dokumen (WIB)</th><th>Dibuat Oleh</th><th>Barcode / Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty Aktual</th><th class="right">Stock Inbound</th><th>Status &amp; Diubah (WIB)</th><th>Keterangan</th><th class="right">Aksi</th></tr></thead><tbody>';
+    '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="masuk-check-all" aria-label="Pilih semua baris yang tampil"></th><th>Plat &amp; Waktu (WIB)</th><th>PIC</th><th>Barcode / Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty Aktual</th><th class="right">Stock Inbound</th><th>Status &amp; Diubah (WIB)</th><th>Keterangan</th><th class="right">Aksi</th></tr></thead><tbody>';
 
   if (shownSk.length === 0) {
     html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Belum ada data input barang masuk.</td></tr>';
@@ -545,16 +1195,18 @@ export function renderMasuk(root, d) {
         expBadge = ' <span class="badge ' + ei.badgeCls + '">' + esc(ei.label) + '</span>';
       }
       var txTime = getRecordTxTimestamp(r);
-      var creator = getRecordCreator(r);
+      var creator = r.by || getRecordCreator(r);
       var updatedTime = getRecordUpdatedTimestamp(r);
-      var plateTag = r.vehicle_plate_number || r.noPlat || '';
+      var plateTag = normalizeVehiclePlate(r.vehicle_plate_number || r.noPlat || '');
       var sjTag = r.sjNumber || r.noDoc || r.po_delivery_number || '';
       var poTag = r.poNumber && r.poNumber !== sjTag ? r.poNumber : '';
       html += '<tr' + (isEditingRow ? ' class="tr-highlight"' : '') + '>' +
-        '<td>' + (isSkRole && isDone ? '' : '<input type="checkbox" data-masuk-check="' + esc(r.id) + '" aria-label="Pilih ' + esc(r.sku) + '">') + '</td>' +
-        '<td class="mono ts-cell">' + esc(txTime) +
-        (plateTag ? '<div style="font-weight:700;font-size:11.5px;margin-top:2px">' + esc(plateTag) + '</div>' : '') +
-        '<div>' + esc(sjTag) + (poTag ? ' · PO ' + esc(poTag) : '') + '</div></td>' +
+        '<td><input type="checkbox" data-masuk-check="' + esc(r.id) + '" aria-label="Pilih ' + esc(r.sku) + '"></td>' +
+        '<td class="mono ts-cell">' +
+        (plateTag ? '<div style="margin-bottom:3px"><span class="va-plate-badge">' + esc(plateTag) + '</span></div>' : '') +
+        esc(txTime) +
+        (sjTag ? '<div>' + esc(sjTag) + (poTag ? ' · PO ' + esc(poTag) : '') + '</div>' : '') +
+        '</td>' +
         '<td><strong>' + esc(creator) + '</strong></td>' +
         '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div></td>' +
         '<td>' + (r.lok ? '<span class="masuk-loc-pill">' + esc(r.lok) + '</span>' :
@@ -575,10 +1227,8 @@ export function renderMasuk(root, d) {
         '<td>' + esc(r.ket || '') + '</td>' +
         '<td class="right" style="white-space:nowrap">' +
         '<button type="button" class="btn btn-sm" data-detail-masuk="' + esc(r.id) + '">Detail</button> ' +
-        ((isSkRole && isDone)
-          ? '<span class="muted" style="font-size:11.5px">Terkunci</span>'
-          : ('<button type="button" class="btn btn-sm" data-edit-masuk="' + esc(r.id) + '">Edit</button> ' +
-            '<button type="button" class="btn btn-sm btn-danger" data-del-masuk="' + esc(r.id) + '">Hapus</button>')) +
+        '<button type="button" class="btn btn-sm" data-edit-masuk="' + esc(r.id) + '">Edit</button> ' +
+        '<button type="button" class="btn btn-sm btn-danger" data-del-masuk="' + esc(r.id) + '">Hapus</button>' +
         '</td></tr>';
     });
   }
@@ -586,9 +1236,7 @@ export function renderMasuk(root, d) {
 
   root.innerHTML = html;
 
-  // =========================================================================
-  // MODE SWITCHER HANDLERS
-  // =========================================================================
+  // MODE SWITCHER HANDLERS (ADMIN/SUPER ADMIN)
   root.querySelectorAll<HTMLButtonElement>('[data-masuk-mode]').forEach(function (btn) {
     btn.onclick = function () {
       var target = btn.dataset.masukMode as 'arrival' | 'manual';
@@ -598,9 +1246,6 @@ export function renderMasuk(root, d) {
     };
   });
 
-  // =========================================================================
-  // VEHICLE ARRIVAL RECEIVING HANDLERS (STOCKKEEPER + ADMIN)
-  // =========================================================================
   if (masukMode === 'arrival') {
     var truckSearchEl = byId<HTMLInputElement>('va-sk-truck-search');
     if (truckSearchEl) {
@@ -760,26 +1405,24 @@ export function renderMasuk(root, d) {
         var skName = String(byId<HTMLInputElement>('va-sk-pic')?.value || '').trim();
         var tglVal = String(byId<HTMLInputElement>('va-sk-tgl')?.value || todayISO()).trim();
         var qtyVal = parseQty(byId<HTMLInputElement>('va-sk-qty')?.value || '');
-        var expVal = parseExpDate(byId<HTMLInputElement>('va-sk-exp')?.value || '');
+        var expVal = byId<HTMLInputElement>('va-sk-exp')?.value ? parseExpDate(byId<HTMLInputElement>('va-sk-exp')?.value || '') : '';
         var lokVal = normLoc(byId<HTMLInputElement>('va-sk-lok')?.value || '');
         var ketVal = String(byId<HTMLInputElement>('va-sk-ket')?.value || '').trim();
 
-        if (!skName) { playBeep(false); showToast('PIC Stockkeeper wajib diisi', 'warn'); byId('va-sk-pic')?.focus(); return; }
+        if (!skName) { playBeep(false); showToast('PIC wajib diisi', 'warn'); byId('va-sk-pic')?.focus(); return; }
         if (!(qtyVal > 0)) { playBeep(false); showToast('Qty aktual harus lebih dari 0', 'warn'); byId('va-sk-qty')?.focus(); return; }
-        if (!expVal) { playBeep(false); showToast('Expiry Date wajib diisi', 'warn'); byId('va-sk-exp')?.focus(); return; }
 
         var dNow = curData();
-        // Verify latest inboundRegister line still exists and is active (never modify inboundRegister!)
         var freshArrivals = buildVehicleArrivals(dNow.inboundRegister, dNow.masuk);
         var freshArrival = freshArrivals.find(function (a) { return a.arrivalKey === selectedArrival!.arrivalKey; }) || null;
         var freshLine = findLineInArrival(freshArrival, selectedLine!.lineId);
         if (!freshArrival || !freshLine) {
-          showToast('Dokumen Surat Jalan pada mobil ini telah berubah oleh Admin. Daftar dimuat ulang.', 'warn');
+          showToast('Dokumen Surat Jalan pada mobil ini telah berubah. Daftar dimuat ulang.', 'warn');
           renderApp();
           return;
         }
         if (freshLine.allReceiptsDone && freshLine.lineStatus === 'COCOK') {
-          showToast('Baris ini sudah disetujui Done oleh Admin.', 'warn');
+          showToast('Baris ini sudah disetujui Done.', 'warn');
           renderApp();
           return;
         }
@@ -854,9 +1497,7 @@ export function renderMasuk(root, d) {
     }
   }
 
-  // =========================================================================
-  // BULK EDIT & RIWAYAT HANDLERS (100% PRESERVED + LINKED DOC PROTECTION)
-  // =========================================================================
+  // BULK EDIT (ADMIN / SUPER ADMIN)
   const checks = Array.from(root.querySelectorAll('[data-masuk-check]')) as HTMLInputElement[];
   const selectAll = byId<HTMLInputElement>('masuk-check-all')!;
   const bulkEdit = byId<HTMLButtonElement>('masuk-bulk-edit')!;
@@ -884,8 +1525,9 @@ export function renderMasuk(root, d) {
       '<td><input class="input" style="min-width:8rem" aria-label="' + name + '" name="' + name +
       '" value="' + esc(value ?? '') + '" ' + attrs + '>' + prior + '</td>';
     dialog.innerHTML = '<h2>Bulk Edit Barang Masuk</h2><form><div class="table-wrap"><table><thead><tr>' +
-      '<th>Barang</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
+      '<th>Barang</th><th>Plat Mobil</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
       rows.map((r) => '<tr><td>' + esc(r.nama) + '<br>' + esc(r.sku) + '</td>' +
+        input('Plat', r.vehicle_plate_number || r.noPlat || '', 'maxlength="64"') +
         input('Dokumen', r.noDoc || r.po_delivery_number, 'maxlength="128"' + (r.inboundLineId ? ' disabled title="Terhubung ke Surat Jalan"' : '')) +
         input('Tanggal', r.tgl, 'type="date"') +
         input('Lokasi', r.lok, 'list="dl-lokasi"', '<small>Awal: ' + esc(r.lok || 'Belum diisi') + '</small>') +
@@ -906,12 +1548,13 @@ export function renderMasuk(root, d) {
       const current = curData();
       const active = new Map(filterActiveRecords(current.masuk).map((r) => [r.id, r]));
       const edits = Array.from(dialog.querySelectorAll('tbody tr')).map((tr, i) => {
-        const keys = ['noDoc', 'tgl', 'lok', 'exp', 'qty', 'ket'];
+        const keys = ['vehicle_plate_number', 'noDoc', 'tgl', 'lok', 'exp', 'qty', 'ket'];
         const convert = [
+          normalizeVehiclePlate,
           (v) => v.trim(),
           (v) => v,
           normLoc,
-          parseExpDate,
+          (v) => (v ? parseExpDate(v) : ''),
           (v) => Number(v.trim().replace(',', '.')),
           (v) => v.trim(),
         ];
@@ -923,19 +1566,19 @@ export function renderMasuk(root, d) {
         const original = rows[i];
         return { original, target: active.get(original.id), patch };
       });
-      if (edits.some(({ original, target }) => !target || (getEffectiveRole() === 'stockkeeper' && isMasukAncanthoDone(target)) ||
-        JSON.stringify(original) !== JSON.stringify(target))) {
-        showToast('Ada baris yang berubah atau terkunci. Buka ulang Bulk Edit.', 'warn');
+      if (edits.some(({ original, target }) => !target || JSON.stringify(original) !== JSON.stringify(target))) {
+        showToast('Ada baris yang berubah. Buka ulang Bulk Edit.', 'warn');
         return;
       }
       if (edits.some(({ patch }) => ('qty' in patch && (!(patch.qty > 0) || !Number.isFinite(patch.qty))) ||
-        ['tgl', 'exp', 'noDoc', 'lok'].some((key) => key in patch && !patch[key]))) {
-        showToast('Qty harus lebih dari 0. Isi kembali lokasi, tanggal, expiry, atau dokumen yang kamu ubah.', 'warn');
+        ['tgl'].some((key) => key in patch && !patch[key]))) {
+        showToast('Qty harus lebih dari 0 dan tanggal tidak boleh kosong.', 'warn');
         return;
       }
       let count = 0;
       for (const { target, patch } of edits) {
         if (target.inboundLineId) delete patch.noDoc;
+        if ('vehicle_plate_number' in patch) patch.noPlat = patch.vehicle_plate_number;
         if (patch.noDoc === (target.noDoc || target.po_delivery_number || '')) delete patch.noDoc;
         if (Object.entries(patch).every(([k, v]) => (target[k] ?? '') === v)) continue;
         const before = { ...target };
@@ -961,11 +1604,9 @@ export function renderMasuk(root, d) {
     dialog.showModal();
   };
 
-  // =========================================================================
-  // MANUAL FORM HANDLERS (ONLY WHEN MANUAL MODE RENDERED)
-  // =========================================================================
   if (masukMode === 'manual') {
     var skNameEl = byId<HTMLInputElement>('in-sk-name')!;
+    var plateAdminEl = byId<HTMLInputElement>('in-plate')!;
     var bcEl = byId<HTMLInputElement>('in-bc')!;
     var productEl = byId<HTMLInputElement>('in-product')!;
     var skuEl = byId<HTMLInputElement>('in-sku')!;
@@ -980,6 +1621,10 @@ export function renderMasuk(root, d) {
     skNameEl.addEventListener('input', function () {
       if (!editItem) appState.masukStockkeeperName = skNameEl.value;
     });
+    plateAdminEl.addEventListener('blur', function () {
+      plateAdminEl.value = normalizeVehiclePlate(plateAdminEl.value);
+      if (!editItem) sessionVehiclePlate = plateAdminEl.value;
+    });
     lockChk.addEventListener('change', function () {
       appState.scanPref.lockLoc = lockChk.checked;
       appState.scanPref.lastLoc = normLoc(lokEl.value);
@@ -988,7 +1633,7 @@ export function renderMasuk(root, d) {
       appState.soundEnabled = soundChk.checked;
       safeSet(SOUND_KEY, appState.soundEnabled);
     });
-    function checkInputExpiry() {
+    function checkInputExpiryAdmin() {
       var ev = parseExpDate(expEl.value);
       if (!ev) { expWarnEl.innerHTML = ''; return null; }
       var info = classifyExpiry(ev, expMonths);
@@ -1002,7 +1647,7 @@ export function renderMasuk(root, d) {
       return info;
     }
 
-    function lookupBarcode() {
+    function lookupBarcodeAdmin() {
       var barcode = normBarcode(bcEl.value);
       var product = findMasterByBarcode(activeMaster, barcode) || findMasterBySku(activeMaster, barcode);
       skuEl.value = product ? normSku(product.sku) : '';
@@ -1011,13 +1656,13 @@ export function renderMasuk(root, d) {
       return product;
     }
 
-    checkInputExpiry();
+    checkInputExpiryAdmin();
     expEl.addEventListener('click', openExpiryPicker);
-    expEl.addEventListener('input', checkInputExpiry);
-    bcEl.addEventListener('input', lookupBarcode);
+    expEl.addEventListener('input', checkInputExpiryAdmin);
+    bcEl.addEventListener('input', lookupBarcodeAdmin);
 
-    function handleBarcodeScanComplete() {
-      var product = lookupBarcode();
+    function handleBarcodeScanCompleteAdmin() {
+      var product = lookupBarcodeAdmin();
       playBeep(Boolean(product));
       (product ? lokEl : skuEl).focus();
     }
@@ -1025,17 +1670,17 @@ export function renderMasuk(root, d) {
     byId('in-cam-btn')?.addEventListener('click', function () {
       openCameraScanner(function (code) {
         bcEl.value = code;
-        handleBarcodeScanComplete();
+        handleBarcodeScanCompleteAdmin();
       });
     });
     bcEl.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') {
         e.preventDefault();
-        handleBarcodeScanComplete();
+        handleBarcodeScanCompleteAdmin();
       }
     });
 
-    var latestRowManual = isSkRole ? allMasuk.find(function (r) { return !isMasukAncanthoDone(r); }) : (allMasuk[0] || null);
+    var latestRowManual = allMasuk[0] || null;
     var editLastBtn = byId('in-edit-last-btn');
     if (editLastBtn && latestRowManual) {
       editLastBtn.addEventListener('click', function () {
@@ -1059,20 +1704,21 @@ export function renderMasuk(root, d) {
     byId('form-masuk')!.addEventListener('submit', function (e) {
       e.preventDefault();
       var skName = String(skNameEl.value || '').trim();
+      var plate = normalizeVehiclePlate(plateAdminEl.value);
       var bc = normBarcode(bcEl.value);
       var noDoc = byId<HTMLInputElement>('in-doc')!.value.trim();
-      if (!noDoc) { showToast('Isi No. Dokumen dulu', 'warn'); return; }
       var lok = normLoc(lokEl.value);
-      var exp = parseExpDate(expEl.value);
+      var exp = expEl.value ? parseExpDate(expEl.value) : '';
       var qty = parseQty(qtyEl.value);
 
-      if (!skName) { playBeep(false); showToast('PIC Stockkeeper wajib diisi', 'warn'); skNameEl.focus(); return; }
+      if (!skName) { playBeep(false); showToast('PIC wajib diisi', 'warn'); skNameEl.focus(); return; }
       if (!bc) { playBeep(false); showToast('Barcode wajib diisi', 'warn'); bcEl.focus(); return; }
       if (!(qty > 0)) { playBeep(false); showToast('Qty harus lebih dari 0', 'warn'); qtyEl.focus(); return; }
 
       appState.masukStockkeeperName = skName;
       appState.W.user = skName;
       saveRegistry();
+      if (!editItem && plate) sessionVehiclePlate = plate;
       if (appState.scanPref.lockLoc) appState.scanPref.lastLoc = lok;
 
       var dNow = curData();
@@ -1080,8 +1726,8 @@ export function renderMasuk(root, d) {
       var nama = productEl.value.trim();
       var tgl = byId<HTMLInputElement>('in-tgl')!.value;
       var ket = byId<HTMLInputElement>('in-ket')!.value.trim();
-      if (!sku || !nama || !tgl || !exp) {
-        showToast('Tanggal, SKU, Nama Barang, dan Expiry Date wajib diisi', 'warn');
+      if (!sku || !nama || !tgl) {
+        showToast('Tanggal, SKU, dan Nama Barang wajib diisi', 'warn');
         return;
       }
 
@@ -1091,10 +1737,19 @@ export function renderMasuk(root, d) {
           var target = dNow.masuk[idx];
           var beforeSnap = Object.assign({}, target);
           if (target.inboundLineId) {
-            // Preserve immutable arrival/document fields when editing an arrival-linked receipt
             Object.assign(target, { tgl: tgl, by: skName, ket: ket, lok: lok, exp: exp, qty: qty });
           } else {
-            Object.assign(target, { noDoc, tgl: tgl, by: skName, barcode: bc, sku: sku, nama: nama, ket: ket });
+            Object.assign(target, {
+              noDoc,
+              vehicle_plate_number: plate,
+              noPlat: plate,
+              tgl: tgl,
+              by: skName,
+              barcode: bc,
+              sku: sku,
+              nama: nama,
+              ket: ket,
+            });
             target.lok = lok;
             target.exp = exp;
             target.qty = qty;
@@ -1131,6 +1786,8 @@ export function renderMasuk(root, d) {
       var createdRow = stampCreateMetadata({
         id: newId,
         noDoc,
+        vehicle_plate_number: plate,
+        noPlat: plate,
         tgl: tgl,
         barcode: bc,
         sku: sku,
@@ -1161,17 +1818,17 @@ export function renderMasuk(root, d) {
         entityId: createdRow.id,
         entityLabel: (createdRow.sku || '') + ' · ' + (createdRow.nama || ''),
         actor: skName,
-        summary: 'Input Barang Masuk ' + createdRow.nama + ' (' + createdRow.lok + ', +' + createdRow.qty + ')',
+        summary: 'Input Barang Masuk ' + createdRow.nama + ' (' + (plate || createdRow.lok || '-') + ', +' + createdRow.qty + ')',
         after: createdRow,
       });
 
       writeWarehouseData(appState.W.cur, dNow);
       if (expAlertHit) {
         playBeep(false);
-        showToast('Tersimpan (+' + fmtNum(qty) + ' PCS, ' + (createdRow.tx_at || formatWibDateTime()) + ' WIB) — PERHATIAN: Expire < ' + (dNow.expMonths || 7) + ' bulan!', 'warn');
+        showToast('Tersimpan (+' + fmtNum(qty) + ' PCS) — PERHATIAN: Expire < ' + (dNow.expMonths || 7) + ' bulan!', 'warn');
       } else {
         playBeep(true);
-        showToast('Barang masuk dicatat oleh ' + skName + ' (+' + fmtNum(qty) + ' PCS · ' + (createdRow.tx_at || formatWibDateTime()) + ' WIB)', 'ok');
+        showToast('Barang masuk dicatat oleh ' + skName + ' (+' + fmtNum(qty) + ' PCS)', 'ok');
       }
       renderApp();
       setTimeout(function () {
@@ -1181,9 +1838,6 @@ export function renderMasuk(root, d) {
     });
   }
 
-  // =========================================================================
-  // RIWAYAT ROW ACTIONS, SEARCH, FILTERS, EXPORT (PRESERVED)
-  // =========================================================================
   root.querySelectorAll('form[data-assign-lokasi]').forEach(function (form: any) {
     form.addEventListener('submit', function (event: Event) {
       event.preventDefault();
@@ -1201,7 +1855,7 @@ export function renderMasuk(root, d) {
       var before = Object.assign({}, row);
       row.lok = lokasi;
       stampUpdateMetadata(row, before);
-      syncMasukBatchQty(current, row);
+      if (row.exp) syncMasukBatchQty(current, row);
       recordAuditEvent(current, {
         module: 'BARANG_MASUK',
         action: 'UPDATE',
@@ -1333,7 +1987,7 @@ export function renderMasuk(root, d) {
         rowsSk.map(function (r) {
           return [
             getRecordTxTimestamp(r),
-            getRecordCreator(r),
+            r.by || getRecordCreator(r),
             r.tgl,
             r.vehicle_plate_number || r.noPlat || '',
             r.sjNumber || r.noDoc || '',

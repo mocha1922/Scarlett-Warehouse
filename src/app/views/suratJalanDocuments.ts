@@ -25,15 +25,12 @@ import {
   type VehicleArrivalDraftInput,
   type VehicleArrivalSummary,
 } from '../core/vehicleArrival.ts';
-import { curData, getWhMeta, writeWarehouseData } from '../core/warehouseRegistry.ts';
+import type { ForceCompleteInspection } from '../core/forceCompleteSuratJalan.ts';
+import { curData, getWhMeta, pullSharedWarehouseState, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { confirmDialog, iconSvg, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { esc, fmtNum, normBarcode, normSku, parseDate, todayISO } from '../utils/format.ts';
-import {
-  invalidateBulkReconciliationCache,
-  renderBulkReconciliationPanel,
-} from './bulkReconciliationPanel.ts';
 
 export function compareDocuments(data) {
   const receiptKey = receiptKeyFor(filterActiveRecords(data.inboundRegister));
@@ -63,7 +60,7 @@ function hasSupplierMismatch(registerRows, receiptRows) {
   return new Set(suppliers).size > 1;
 }
 
-type SuratJalanTab = 'aktif' | 'selesai' | 'riwayat' | 'reconciliation';
+type SuratJalanTab = 'aktif' | 'selesai' | 'riwayat';
 type HistoryQueueFilter = 'pending' | 'resolved' | 'review' | 'failed' | 'all';
 
 let suratJalanTab: SuratJalanTab = 'aktif';
@@ -190,9 +187,64 @@ function lineStatusBadge(status: 'BELUM' | 'PARSIAL' | 'COCOK' | 'LEBIH', allDon
   }
 }
 
+function renderForceCompletedBannerHtml(meta: {
+  type?: string;
+  statusLabel?: string;
+  by?: string;
+  at?: string;
+  reason?: string;
+  snapshot?: Record<string, unknown>;
+}): string {
+  const snap = meta.snapshot && typeof meta.snapshot === 'object' ? meta.snapshot : {};
+  const cond = String(meta.type || snap.condition || '');
+  const isWarn = cond === 'WITHOUT_RECEIPT' || cond === 'PARTIAL_RECEIPT';
+  const condNote =
+    cond === 'WITHOUT_RECEIPT'
+      ? 'Penerimaan belum tercatat — ditutup secara administratif tanpa penerimaan barang dan tanpa menambah stok.'
+      : cond === 'PARTIAL_RECEIPT'
+        ? 'Ditutup secara administratif dengan penerimaan parsial — quantity diterima aktual dipertahankan (' +
+          fmtNum(Number(snap.qtyReceived || 0)) +
+          ' PCS), sisa belum diterima: ' +
+          fmtNum(Number(snap.qtyUnreceived || 0)) +
+          ' PCS.'
+        : 'Barang sudah pernah diterima sebelumnya — ditutup secara administratif tanpa menambahkan stok kembali.';
+  const qtyDetails =
+    snap.qtySj !== undefined
+      ? '<span>Qty PO/SJ: <strong>' +
+        fmtNum(Number(snap.qtySj || 0)) +
+        '</strong> · Diterima: <strong>' +
+        fmtNum(Number(snap.qtyReceived || 0)) +
+        '</strong> · Belum Diterima: <strong>' +
+        fmtNum(Number(snap.qtyUnreceived || 0)) +
+        '</strong> PCS</span>'
+      : '';
+  return (
+    '<div class="sj-fc-banner' +
+    (isWarn ? ' is-warn' : '') +
+    '">' +
+    '<div class="sj-fc-banner-title">' +
+    '<span class="badge ' +
+    (isWarn ? 'badge-warn' : 'badge-info') +
+    '">' +
+    esc(meta.statusLabel || 'Selesai Administratif') +
+    '</span>' +
+    '<span>Penyelesaian Administratif Super Admin</span>' +
+    '</div>' +
+    '<div>' +
+    esc(condNote) +
+    '</div>' +
+    '<div class="sj-fc-banner-meta">' +
+    qtyDetails +
+    (meta.by ? '<span>Super Admin: <strong>' + esc(meta.by) + '</strong></span>' : '') +
+    (meta.at ? '<span>Waktu: <strong class="mono">' + esc(meta.at) + ' WIB</strong></span>' : '') +
+    (meta.reason ? '<span>Alasan: <strong>' + esc(meta.reason) + '</strong></span>' : '') +
+    '</div></div>'
+  );
+}
+
 function buildArrivalCardsHtml(
   list: VehicleArrivalSummary[],
-  opts: { allowOperationalActions: boolean; emptyTitle: string; emptyDesc: string }
+  opts: { allowOperationalActions: boolean; isSuperAdmin: boolean; emptyTitle: string; emptyDesc: string }
 ): string {
   if (list.length === 0) {
     return (
@@ -282,20 +334,37 @@ function buildArrivalCardsHtml(
           '<span class="va-pill is-sj">SJ: ' + esc(sj.sjNumber) + '</span>' +
           '<span style="font-size:12.5px;color:var(--text-muted)">Supplier: <strong>' + esc(sj.supplier || '—') + '</strong></span>' +
           '<span class="va-pill">' + fmtNum(sj.pos.length) + ' PO</span>' +
-          (sj.allDone
-            ? '<span class="badge badge-ok">✓ Selesai</span>'
-            : sj.canSubmitDone
-              ? '<span class="badge badge-ok">Cocok · Siap Submit</span>'
-              : sj.totalReceivedQty === 0
-                ? '<span class="badge badge-muted">Menunggu</span>'
-                : '<span class="badge badge-warn">Selisih / Proses</span>') +
+          (sj.forceCompleted
+            ? '<span class="badge badge-info">✓ ' + esc(sj.forceCompletedStatusLabel || 'Selesai Administratif') + '</span>'
+            : sj.allDone
+              ? '<span class="badge badge-ok">✓ Selesai</span>'
+              : sj.canSubmitDone
+                ? '<span class="badge badge-ok">Cocok · Siap Submit</span>'
+                : sj.totalReceivedQty === 0
+                  ? '<span class="badge badge-muted">Menunggu</span>'
+                  : '<span class="badge badge-warn">Selisih / Proses</span>') +
           '</div>' +
-          '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">' +
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
           '<span style="font-size:12.5px">Dok: <strong>' + fmtNum(sj.totalExpectedQty) + '</strong> · Aktual: <strong>' + fmtNum(sj.totalReceivedQty) + '</strong> · <span class="' + sjVarCls + '">Selisih: ' + (sj.variance > 0 ? '+' : '') + fmtNum(sj.variance) + '</span></span>' +
           (opts.allowOperationalActions && sj.canSubmitDone
             ? '<button type="button" class="btn btn-primary btn-sm" data-done="' + esc(sj.datedDocKey) + '">Submit Selesai</button>'
             : '') +
-          '</div></div>';
+          (opts.allowOperationalActions && opts.isSuperAdmin && !sj.allDone
+            ? '<button type="button" class="btn btn-sm btn-force-complete" data-force-complete-sj="' + esc(sj.datedDocKey) + '">Paksa Selesaikan Surat Jalan</button>'
+            : '') +
+          '</div></div>' +
+          (sj.forceCompleted
+            ? '<div style="padding:10px 14px 0">' +
+              renderForceCompletedBannerHtml({
+                type: sj.forceCompletedType,
+                statusLabel: sj.forceCompletedStatusLabel,
+                by: sj.forceCompletedBy,
+                at: sj.forceCompletedAt,
+                reason: sj.forceCompletedReason,
+                snapshot: sj.forceCompletedSnapshot,
+              }) +
+              '</div>'
+            : '');
 
         for (const po of sj.pos) {
           html +=
@@ -374,10 +443,6 @@ export function renderDocumentComparison(root, d, _legacy) {
   }
 
   const isSuperAdmin = role === 'super_admin';
-  // Enforce Super Admin only on Bulk Reconciliation tab even if state/URL was manipulated
-  if (suratJalanTab === 'reconciliation' && !isSuperAdmin) {
-    suratJalanTab = 'aktif';
-  }
 
   const warehouse = appState.W.cur;
   const warehouseName = getWhMeta(warehouse).nama;
@@ -486,20 +551,17 @@ export function renderDocumentComparison(root, d, _legacy) {
   let html = pageHeaderHtml(
     'Surat Jalan',
     isSuperAdmin
-      ? 'Kelola operasional Surat Jalan aktif, arsip selesai, riwayat lengkap, dan Bulk Reconciliation Surat Jalan lama.'
+      ? 'Kelola operasional Surat Jalan aktif, arsip selesai, riwayat lengkap, dan penyelesaian administratif Surat Jalan tertahan.'
       : 'Buat dan pantau Surat Jalan aktif, periksa kecocokan penerimaan Barang Masuk, serta telusuri riwayat dokumen.',
     headerActions
   );
 
-  // EXACT 4-TAB STRUCTURE INSIDE SURAT JALAN (3 Tabs for Admin, 4 Tabs for Super Admin)
+  // CLEAN 3-TAB STRUCTURE INSIDE SURAT JALAN (Aktif, Selesai, Riwayat — Bulk Reconciliation removed)
   html +=
     '<div class="seg-group sj-main-tabs" role="tablist" aria-label="Navigasi Surat Jalan" style="margin-bottom:16px">' +
     '<button type="button" role="tab" aria-selected="' + (suratJalanTab === 'aktif') + '" class="seg-btn' + (suratJalanTab === 'aktif' ? ' active' : '') + '" data-sj-tab="aktif">Aktif (' + fmtNum(activeArrivalsAll.length) + ')</button>' +
     '<button type="button" role="tab" aria-selected="' + (suratJalanTab === 'selesai') + '" class="seg-btn' + (suratJalanTab === 'selesai' ? ' active' : '') + '" data-sj-tab="selesai">Selesai (' + fmtNum(completedArrivalsAll.length) + ')</button>' +
     '<button type="button" role="tab" aria-selected="' + (suratJalanTab === 'riwayat') + '" class="seg-btn' + (suratJalanTab === 'riwayat' ? ' active' : '') + '" data-sj-tab="riwayat">Riwayat (' + fmtNum(docs.size) + ')</button>' +
-    (isSuperAdmin
-      ? '<button type="button" role="tab" aria-selected="' + (suratJalanTab === 'reconciliation') + '" class="seg-btn' + (suratJalanTab === 'reconciliation' ? ' active' : '') + '" data-sj-tab="reconciliation">Bulk Reconciliation</button>'
-      : '') +
     '</div>';
 
   // Shared datalists
@@ -553,6 +615,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     '</div>' +
     buildArrivalCardsHtml(filteredActive, {
       allowOperationalActions: true,
+      isSuperAdmin,
       emptyTitle: 'Tidak ada Surat Jalan aktif yang cocok',
       emptyDesc: 'Klik "+ Buat Surat Jalan" untuk mencatat Surat Jalan baru, atau buka tab Selesai / Riwayat untuk melihat arsip.',
     }) +
@@ -620,8 +683,9 @@ export function renderDocumentComparison(root, d, _legacy) {
     '</div>' +
     buildArrivalCardsHtml(filteredCompleted, {
       allowOperationalActions: false,
+      isSuperAdmin,
       emptyTitle: 'Belum ada Surat Jalan selesai yang cocok',
-      emptyDesc: 'Surat Jalan yang sudah selesai di-submit atau direkonsiliasi akan tampil di tab ini.',
+      emptyDesc: 'Surat Jalan yang sudah selesai di-submit atau diselesaikan secara administratif akan tampil di tab ini.',
     }) +
     '</div></div>';
 
@@ -714,23 +778,29 @@ export function renderDocumentComparison(root, d, _legacy) {
     const matched = !supplierMismatch && rows.every(([, v]) => v.expected > 0 && v.expected === v.received);
     const pending = pendingDocuments.has(doc);
     const documentLines = registerByDocument.get(doc) || [];
+    const isForceClosed = documentLines.length > 0 && documentLines.every((r) => r.forceCompleted === true);
+    const forceLine = isForceClosed ? documentLines[0] : null;
+    const isClosedDoc = isForceClosed || (matched && !pending);
     const plates = [...new Set(documentLines.map((r) => normalizeVehiclePlate(r.vehicle_plate_number || r.noPlat)).filter(Boolean))];
     const pos = [...new Set(documentLines.map((r) => normalizeDocRef(r.poNumber || r.po_delivery_number)).filter(Boolean))];
     const missingRegister = rows.every(([, v]) => !v.expected);
-    const statusText = supplierMismatch
-      ? 'Supplier berbeda'
-      : matched
-        ? pending
-          ? 'Cocok · Siap Submit'
-          : 'Selesai'
-        : missingRegister
-          ? 'Belum ada Surat Jalan'
-          : rows.every(([, v]) => !v.received)
-            ? 'Menunggu Barang Masuk'
-            : 'Selisih · ' + gapCount + ' SKU';
+    const statusText = isForceClosed
+      ? String(forceLine?.forceCompletedStatusLabel || 'Selesai Administratif')
+      : supplierMismatch
+        ? 'Supplier berbeda'
+        : matched
+          ? pending
+            ? 'Cocok · Siap Submit'
+            : 'Selesai'
+          : missingRegister
+            ? 'Belum ada Surat Jalan'
+            : rows.every(([, v]) => !v.received)
+              ? 'Menunggu Barang Masuk'
+              : 'Selisih · ' + gapCount + ' SKU';
 
-    const statusBadge =
-      matched && !pending
+    const statusBadge = isForceClosed
+      ? '<span class="badge ' + (forceLine?.forceCompletedType === 'ALREADY_RECEIVED' ? 'badge-info' : 'badge-warn') + '">' + esc(statusText) + '</span>'
+      : matched && !pending
         ? '<span class="badge badge-ok">Selesai</span>'
         : matched && pending
           ? '<span class="badge badge-ok">Cocok · Siap Submit</span>'
@@ -740,14 +810,13 @@ export function renderDocumentComparison(root, d, _legacy) {
               ? '<span class="badge badge-muted">Menunggu</span>'
               : '<span class="badge badge-warn">' + esc(statusText) + '</span>';
 
-    const queueBucket: HistoryQueueFilter =
-      matched && !pending
-        ? 'resolved'
-        : missingRegister || supplierMismatch
-          ? 'failed'
-          : matched || rows.every(([, v]) => !v.received)
-            ? 'pending'
-            : 'review';
+    const queueBucket: HistoryQueueFilter = isClosedDoc
+      ? 'resolved'
+      : missingRegister || supplierMismatch
+        ? 'failed'
+        : matched || rows.every(([, v]) => !v.received)
+          ? 'pending'
+          : 'review';
 
     html +=
       '<tr data-sj-doc="' + esc(doc) + '" data-sj-queue="' + queueBucket + '">' +
@@ -757,11 +826,23 @@ export function renderDocumentComparison(root, d, _legacy) {
       '<td class="mono">' + displayDates(receiptDates.get(doc), '—') + '</td>' +
       '<td>' + statusBadge + '</td></tr>' +
       '<tr hidden><td colspan="5" style="background:var(--bg);padding:12px 14px">' +
-      (documentLines.length && !(matched && !pending)
-        ? '<div class="toolbar" style="margin-bottom:8px"><div style="display:flex;gap:6px"><button type="button" class="btn btn-sm" data-sj-edit="' + esc(doc) + '">Edit SJ</button>' +
+      (isForceClosed && forceLine
+        ? renderForceCompletedBannerHtml({
+            type: forceLine.forceCompletedType,
+            statusLabel: forceLine.forceCompletedStatusLabel,
+            by: forceLine.forceCompletedBy,
+            at: forceLine.forceCompletedAt,
+            reason: forceLine.forceCompletedReason,
+            snapshot: forceLine.forceCompletedSnapshot,
+          })
+        : '') +
+      (documentLines.length && !isClosedDoc
+        ? '<div class="toolbar" style="margin-bottom:8px"><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn btn-sm" data-sj-edit="' + esc(doc) + '">Edit SJ</button>' +
           '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="' + esc(doc) + '">Hapus SJ</button></div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
           (matched && pending ? '<button type="button" class="btn btn-primary btn-sm" data-done="' + esc(doc) + '">Submit Selesai</button>' : '') +
-          '</div>'
+          (isSuperAdmin ? '<button type="button" class="btn btn-sm btn-force-complete" data-force-complete-sj="' + esc(doc) + '">Paksa Selesaikan Surat Jalan</button>' : '') +
+          '</div></div>'
         : '') +
       [...new Set(documentLines.filter((r) => r.created_by).map((r) => String(r.created_by)))]
         .map((name) => '<p class="muted" style="margin:0 0 6px;font-size:12px">Admin penginput: <strong>' + esc(name) + '</strong></p>')
@@ -780,32 +861,12 @@ export function renderDocumentComparison(root, d, _legacy) {
   }
   html += '</tbody></table></div></div>';
 
-  // =========================================================================
-  // TAB 4: BULK RECONCILIATION (SUPER ADMIN ONLY)
-  // =========================================================================
-  if (isSuperAdmin) {
-    html +=
-      '<div id="va-bulk-recon-mount" data-sj-panel="reconciliation"' +
-      (suratJalanTab !== 'reconciliation' ? ' hidden' : '') +
-      '></div>';
-  }
-
   root.innerHTML = html;
-
-  // Mount Super Admin Bulk Reconciliation panel lazily when tab is active
-  if (isSuperAdmin && suratJalanTab === 'reconciliation') {
-    const mount = root.querySelector<HTMLElement>('#va-bulk-recon-mount');
-    if (mount) renderBulkReconciliationPanel(mount, warehouse);
-  }
 
   // =========================================================================
   // TAB & FORM TOGGLE HANDLERS
   // =========================================================================
   function switchTab(next: SuratJalanTab) {
-    if (next === 'reconciliation' && !isSuperAdmin) {
-      showToast('Tab Bulk Reconciliation hanya tersedia untuk Super Admin.', 'warn');
-      return;
-    }
     suratJalanTab = next;
     renderApp();
   }
@@ -970,7 +1031,6 @@ export function renderDocumentComparison(root, d, _legacy) {
         after: { ids: targets.map((row) => row.id) },
       });
     }
-    invalidateBulkReconciliationCache();
     writeWarehouseData(warehouse, data);
     renderApp();
     showToast(approvals.length + ' dokumen Surat Jalan ditandai Selesai', 'ok');
@@ -981,6 +1041,232 @@ export function renderDocumentComparison(root, d, _legacy) {
       if (button.dataset.done) submitDone([button.dataset.done]);
     };
   });
+
+  // =========================================================================
+  // SUPER ADMIN ONLY: PAKSA SELESAIKAN SURAT JALAN (ADMINISTRATIVE OVERRIDE)
+  // =========================================================================
+  function buildSuperAdminHeaders(withJson = false): Record<string, string> {
+    const h: Record<string, string> = {};
+    if (withJson) h['Content-Type'] = 'application/json';
+    if (appState.appAuthToken) h['X-App-Auth'] = appState.appAuthToken;
+    if (appState.pinSessionToken) h['X-Pin-Token'] = appState.pinSessionToken;
+    return h;
+  }
+
+  async function openForceCompleteDialog(docKey: string) {
+    if (getEffectiveRole() !== 'super_admin') {
+      showToast('Fitur Paksa Selesaikan Surat Jalan hanya dapat diakses oleh Super Admin.', 'warn');
+      return;
+    }
+    const dialog = document.createElement('dialog');
+    dialog.className = 'sj-fc-dialog';
+    dialog.innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">' +
+      '<h2 style="margin:0;font-size:17px">Paksa Selesaikan Surat Jalan</h2>' +
+      '<button type="button" class="btn btn-sm" data-fc-close>Tutup</button>' +
+      '</div>' +
+      '<p class="muted" style="margin:8px 0">Memeriksa kondisi transaksi Barang Masuk dan Surat Jalan di server…</p>';
+    root.append(dialog);
+    dialog.onclose = () => dialog.remove();
+    dialog.querySelector<HTMLButtonElement>('[data-fc-close]')!.onclick = () => dialog.close();
+    dialog.showModal();
+
+    let inspection: ForceCompleteInspection;
+    try {
+      const qs = new URLSearchParams({ warehouseId: warehouse, docKey }).toString();
+      const resp = await fetch('/api/surat-jalan/force-complete/preview?' + qs, {
+        method: 'GET',
+        credentials: 'include',
+        headers: buildSuperAdminHeaders(false),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || !json?.ok || !json?.inspection) {
+        const msg = String(json?.error || 'Gagal memeriksa kondisi Surat Jalan (HTTP ' + resp.status + ').');
+        dialog.innerHTML =
+          '<h2 style="margin:0 0 8px;font-size:17px">Paksa Selesaikan Surat Jalan</h2>' +
+          '<div class="inline-alert warn">' + esc(msg) + '</div>' +
+          '<div style="display:flex;justify-content:flex-end;margin-top:12px"><button type="button" class="btn" data-fc-close>Tutup</button></div>';
+        dialog.querySelector<HTMLButtonElement>('[data-fc-close]')!.onclick = () => dialog.close();
+        return;
+      }
+      inspection = json.inspection as ForceCompleteInspection;
+    } catch {
+      dialog.innerHTML =
+        '<h2 style="margin:0 0 8px;font-size:17px">Paksa Selesaikan Surat Jalan</h2>' +
+        '<div class="inline-alert warn">Gagal terhubung ke server. Periksa koneksi lalu coba lagi.</div>' +
+        '<div style="display:flex;justify-content:flex-end;margin-top:12px"><button type="button" class="btn" data-fc-close>Tutup</button></div>';
+      dialog.querySelector<HTMLButtonElement>('[data-fc-close]')!.onclick = () => dialog.close();
+      return;
+    }
+
+    if (inspection.alreadyClosed) {
+      dialog.innerHTML =
+        '<h2 style="margin:0 0 8px;font-size:17px">Surat Jalan Sudah Selesai</h2>' +
+        '<p class="muted">Dokumen <strong>' + esc(inspection.sjNumber) + '</strong> sudah berstatus Selesai dan terkunci.</p>' +
+        '<div style="display:flex;justify-content:flex-end;margin-top:12px"><button type="button" class="btn btn-primary" data-fc-close>Tutup</button></div>';
+      dialog.querySelector<HTMLButtonElement>('[data-fc-close]')!.onclick = () => dialog.close();
+      return;
+    }
+
+    const condBannerCls = inspection.condition === 'ALREADY_RECEIVED' ? 'sj-fc-banner' : 'sj-fc-banner is-warn';
+    const receiptsTableHtml = inspection.verifiedReceipts.length
+      ? '<div style="margin:10px 0">' +
+        '<div style="font-size:12px;font-weight:700;margin-bottom:6px">Verifikasi Transaksi Barang Masuk Sebelumnya (' + fmtNum(inspection.verifiedReceipts.length) + ' transaksi — qty tidak akan diubah):</div>' +
+        '<div class="table-wrap" style="max-height:170px;overflow:auto"><table><thead><tr><th>Tanggal</th><th>SKU</th><th>Nama Barang</th><th>Lokasi</th><th class="right">Qty Diterima</th><th>PIC</th></tr></thead><tbody>' +
+        inspection.verifiedReceipts
+          .map(
+            (r) =>
+              '<tr><td class="mono">' + esc(r.tgl || '—') + '</td><td class="mono">' + esc(r.sku) + '</td><td>' + esc(r.nama) + '</td><td>' + esc(r.lok || '—') + '</td><td class="right num"><strong>' + fmtNum(r.qty) + '</strong></td><td>' + esc(r.by || '—') + '</td></tr>'
+          )
+          .join('') +
+        '</tbody></table></div></div>'
+      : '';
+
+    const linesTableHtml =
+      '<div style="margin:10px 0">' +
+      '<div style="font-size:12px;font-weight:700;margin-bottom:6px">Rincian PO &amp; SKU Surat Jalan:</div>' +
+      '<div class="table-wrap" style="max-height:180px;overflow:auto"><table><thead><tr><th>No. PO</th><th>SKU</th><th>Nama Barang</th><th class="right">Qty SJ/PO</th><th class="right">Diterima</th><th class="right">Belum Diterima</th></tr></thead><tbody>' +
+      inspection.lines
+        .map(
+          (ln) =>
+            '<tr><td class="mono">' + esc(ln.poNumber || '—') + '</td><td class="mono">' + esc(ln.sku) + '</td><td>' + esc(ln.nama) + '</td><td class="right num">' + fmtNum(ln.qtySj) + '</td><td class="right num"><strong>' + fmtNum(ln.qtyReceived) + '</strong></td><td class="right num">' + (ln.qtyUnreceived > 0 ? '<strong class="va-diff-neg">' + fmtNum(ln.qtyUnreceived) + '</strong>' : '0') + '</td></tr>'
+        )
+        .join('') +
+      '</tbody></table></div></div>';
+
+    const signedInUser = window.__sgpCloud?.getUser?.();
+    const superAdminName =
+      String((signedInUser && signedInUser.displayName) || appState.masukAdminName || appState.W.user || '').trim() ||
+      'Super Admin';
+
+    dialog.innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px">' +
+      '<div><h2 style="margin:0;font-size:17px">Paksa Selesaikan Surat Jalan</h2>' +
+      '<div class="muted" style="font-size:12.5px;margin-top:2px">Penyelesaian Administratif Khusus Super Admin (Override Validasi Normal)</div></div>' +
+      '<button type="button" class="btn btn-sm" data-fc-close>Batal</button>' +
+      '</div>' +
+      '<div class="inline-alert warn" style="margin:0 0 10px"><strong>Penting — Tidak Mengubah Stok:</strong> ' + esc(inspection.stockImpactNotice) + '</div>' +
+      '<div class="' + condBannerCls + '">' +
+      '<div class="sj-fc-banner-title">' + esc(inspection.conditionTitle) + '</div>' +
+      '<div>' + esc(inspection.conditionDescription) + '</div>' +
+      '<div class="sj-fc-banner-meta">' +
+      '<span>No. SJ: <strong class="mono">' + esc(inspection.sjNumber) + '</strong></span>' +
+      '<span>No. PO: <strong class="mono">' + esc(inspection.poNumbers.join(', ') || '—') + '</strong></span>' +
+      '<span>Tanggal: <strong>' + esc(formatDateId(inspection.tgl)) + '</strong></span>' +
+      '<span>Plat: <strong class="mono">' + esc(inspection.vehiclePlate || '—') + '</strong></span>' +
+      '<span>Status Sebelumnya: <strong>' + esc(inspection.previousStatus) + '</strong></span>' +
+      '<span>Status Baru: <strong>' + esc(inspection.targetStatusLabel) + '</strong></span>' +
+      '</div></div>' +
+      '<div class="sj-fc-qty-grid">' +
+      '<div class="sj-fc-qty-box"><label>Qty PO</label><strong>' + fmtNum(inspection.qtyPo) + '</strong></div>' +
+      '<div class="sj-fc-qty-box"><label>Qty SJ</label><strong>' + fmtNum(inspection.qtySj) + '</strong></div>' +
+      '<div class="sj-fc-qty-box"><label>Sudah Diterima</label><strong style="color:var(--ok-text)">' + fmtNum(inspection.qtyReceived) + '</strong></div>' +
+      '<div class="sj-fc-qty-box"><label>Belum Diterima</label><strong style="color:' + (inspection.qtyUnreceived > 0 ? 'var(--warn-text)' : 'var(--text-muted)') + '">' + fmtNum(inspection.qtyUnreceived) + '</strong></div>' +
+      '</div>' +
+      linesTableHtml +
+      receiptsTableHtml +
+      '<form id="sj-fc-form">' +
+      '<label class="field" style="margin-top:10px">Alasan Penyelesaian Administratif (Wajib, min. 5 karakter) *' +
+      '<textarea id="sj-fc-reason" class="input" rows="3" minlength="5" maxlength="500" required placeholder="Jelaskan alasan dokumen ditutup secara administratif (mis. dokumen lama periode sebelumnya, barang batal dikirim, atau selisih sudah diselesaikan di luar sistem)…"></textarea>' +
+      '</label>' +
+      (inspection.requiresWithoutReceiptConfirmation
+        ? '<label class="sj-fc-check is-critical">' +
+          '<input type="checkbox" id="sj-fc-confirm-no-receipt" required />' +
+          '<span><strong>Konfirmasi Penutupan Tanpa Penerimaan (Wajib):</strong> Saya mengonfirmasi bahwa barang pada Surat Jalan ini memang belum pernah diterima, dokumen perlu ditutup secara administratif tanpa penerimaan, dan sistem mencatat bahwa penerimaan belum tercatat tanpa menambahkan stok.</span>' +
+          '</label>'
+        : '') +
+      '<label class="sj-fc-check">' +
+      '<input type="checkbox" id="sj-fc-confirm-override" required />' +
+      '<span>Saya memahami bahwa <strong>Paksa Selesaikan Surat Jalan</strong> adalah penyelesaian administratif dengan override terhadap validasi normal, <strong>tidak menambahkan stok</strong>, <strong>tidak membuat transaksi Barang Masuk baru</strong>, dan dicatat permanen pada Audit Log atas nama Super Admin (<strong>' + esc(superAdminName) + '</strong>).</span>' +
+      '</label>' +
+      '<p id="sj-fc-err" style="color:var(--err);font-size:12.5px;margin:8px 0 0" role="alert"></p>' +
+      '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;flex-wrap:wrap">' +
+      '<button type="button" class="btn" data-fc-close>Batal</button>' +
+      '<button type="submit" class="btn btn-primary" id="sj-fc-submit">Konfirmasi Paksa Selesaikan</button>' +
+      '</div></form>';
+
+    dialog.querySelectorAll<HTMLButtonElement>('[data-fc-close]').forEach((b) => {
+      b.onclick = () => dialog.close();
+    });
+
+    const form = dialog.querySelector<HTMLFormElement>('#sj-fc-form')!;
+    const reasonEl = dialog.querySelector<HTMLTextAreaElement>('#sj-fc-reason')!;
+    const overrideChk = dialog.querySelector<HTMLInputElement>('#sj-fc-confirm-override')!;
+    const noRecChk = dialog.querySelector<HTMLInputElement>('#sj-fc-confirm-no-receipt');
+    const submitBtn = dialog.querySelector<HTMLButtonElement>('#sj-fc-submit')!;
+    const errEl = dialog.querySelector<HTMLElement>('#sj-fc-err')!;
+    const idempotencyKey = 'fc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      errEl.textContent = '';
+      const reason = reasonEl.value.trim();
+      if (reason.length < 5) {
+        errEl.textContent = 'Alasan penyelesaian wajib diisi minimal 5 karakter.';
+        reasonEl.focus();
+        return;
+      }
+      if (!overrideChk.checked) {
+        errEl.textContent = 'Centang konfirmasi override administratif terlebih dahulu.';
+        return;
+      }
+      if (inspection.requiresWithoutReceiptConfirmation && !noRecChk?.checked) {
+        errEl.textContent = 'Konfirmasi penutupan tanpa penerimaan wajib dicentang.';
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Memproses…';
+      try {
+        const resp = await fetch('/api/surat-jalan/force-complete', {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildSuperAdminHeaders(true),
+          body: JSON.stringify({
+            warehouseId: warehouse,
+            docKey,
+            reason,
+            confirmAdministrativeOverride: true,
+            confirmWithoutReceipt: Boolean(noRecChk?.checked),
+            actorName: superAdminName,
+            idempotencyKey,
+          }),
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok || !json?.ok) {
+          errEl.textContent = String(json?.error || 'Gagal menyelesaikan Surat Jalan (HTTP ' + resp.status + ').');
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Konfirmasi Paksa Selesaikan';
+          return;
+        }
+        dialog.close();
+        try {
+          await pullSharedWarehouseState(true);
+        } catch {
+          // fallback if sync already updated via SSE
+        }
+        renderApp();
+        showToast(
+          'Surat Jalan ' + inspection.sjNumber + ' selesai secara administratif (' + inspection.targetStatusLabel + '). Stok tidak berubah.',
+          'ok'
+        );
+      } catch {
+        errEl.textContent = 'Terjadi gangguan koneksi saat menghubungi server. Coba lagi.';
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Konfirmasi Paksa Selesaikan';
+      }
+    };
+  }
+
+  if (isSuperAdmin) {
+    root.querySelectorAll<HTMLButtonElement>('[data-force-complete-sj]').forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const dk = btn.dataset.forceCompleteSj || '';
+        if (dk) void openForceCompleteDialog(dk);
+      };
+    });
+  }
 
   // =========================================================================
   // AKTIF & SELESAI FILTERS + EXPAND/EDIT/DELETE/EXPORT HANDLERS
@@ -1097,7 +1383,6 @@ export function renderDocumentComparison(root, d, _legacy) {
             });
           }
           expandedArrivalKeys.delete(key);
-          invalidateBulkReconciliationCache();
           writeWarehouseData(warehouse, latest);
           showToast('Surat Jalan mobil ' + arr.vehiclePlate + ' dihapus', 'ok');
           renderApp();
@@ -1148,7 +1433,11 @@ export function renderDocumentComparison(root, d, _legacy) {
               ln.expectedQty,
               ln.receivedQty,
               ln.variance,
-              ln.allReceiptsDone && ln.lineStatus === 'COCOK' ? 'SELESAI' : ln.lineStatus,
+              sj.forceCompleted
+                ? sj.forceCompletedStatusLabel || 'SELESAI ADMINISTRATIF'
+                : ln.allReceiptsDone && ln.lineStatus === 'COCOK'
+                  ? 'SELESAI'
+                  : ln.lineStatus,
               [...new Set(ln.receipts.map((r) => r.by).filter(Boolean))].join(', '),
               [...new Set(ln.receipts.map((r) => r.lok).filter(Boolean))].join(', '),
             ];
@@ -1414,6 +1703,10 @@ export function renderDocumentComparison(root, d, _legacy) {
       return;
     }
     const lines = filterActiveRecords(data.inboundRegister).filter((r) => datedKey(r) === doc);
+    if (lines.some((r) => r.forceCompleted === true)) {
+      showToast('Dokumen ini sudah diselesaikan secara administratif oleh Super Admin dan terkunci.', 'warn');
+      return;
+    }
     if (lines.length) return { data, lines };
     showToast('Surat jalan sudah berubah. Muat ulang daftar.', 'warn');
   }
@@ -1437,7 +1730,6 @@ export function renderDocumentComparison(root, d, _legacy) {
           after: row,
         });
       }
-      invalidateBulkReconciliationCache();
       writeWarehouseData(warehouse, current.data);
       renderApp();
       showToast('Surat Jalan dihapus', 'ok');
@@ -1567,7 +1859,6 @@ export function renderDocumentComparison(root, d, _legacy) {
             after: row,
           });
         });
-        invalidateBulkReconciliationCache();
         writeWarehouseData(warehouse, latest.data);
         dialog.close();
         renderApp();
@@ -1996,7 +2287,6 @@ function bindCreateFormHandlers(
 
       const savedKey = res.arrivalId;
       const savedPlate = builderState.vehiclePlate;
-      invalidateBulkReconciliationCache();
       writeWarehouseData(warehouse, data);
       expandedArrivalKeys.add(savedKey);
       builderState = createEmptyBuilderState();
@@ -2160,7 +2450,6 @@ function bindCreateFormHandlers(
         summary: 'Impor ' + added.length + ' baris Surat Jalan',
         after: { ids: added.map((r) => r.id) },
       });
-      invalidateBulkReconciliationCache();
       writeWarehouseData(warehouse, data);
       showCreateForm = false;
       suratJalanTab = 'aktif';

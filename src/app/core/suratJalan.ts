@@ -38,6 +38,15 @@ export interface SuratJalanRecord {
   updated_by?: string;
   deleted_at?: string;
   deleted_by?: string;
+  forceCompleted?: boolean;
+  forceCompletedType?: 'ALREADY_RECEIVED' | 'WITHOUT_RECEIPT' | 'PARTIAL_RECEIPT';
+  forceCompletedStatusLabel?: string;
+  forceCompletedPreviousStatus?: string;
+  forceCompletedAt?: string;
+  forceCompletedBy?: string;
+  forceCompletedByEmail?: string;
+  forceCompletedReason?: string;
+  forceCompletedSnapshot?: Record<string, unknown>;
 }
 
 export interface SuratJalanInputPayload {
@@ -289,6 +298,17 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
     ...(src.updated_by ? { updated_by: String(src.updated_by) } : {}),
     ...(src.deleted_at ? { deleted_at: String(src.deleted_at) } : {}),
     ...(src.deleted_by ? { deleted_by: String(src.deleted_by) } : {}),
+    ...(src.forceCompleted === true ? { forceCompleted: true } : {}),
+    ...(src.forceCompletedType ? { forceCompletedType: src.forceCompletedType } : {}),
+    ...(src.forceCompletedStatusLabel ? { forceCompletedStatusLabel: String(src.forceCompletedStatusLabel) } : {}),
+    ...(src.forceCompletedPreviousStatus ? { forceCompletedPreviousStatus: String(src.forceCompletedPreviousStatus) } : {}),
+    ...(src.forceCompletedAt ? { forceCompletedAt: String(src.forceCompletedAt) } : {}),
+    ...(src.forceCompletedBy ? { forceCompletedBy: String(src.forceCompletedBy) } : {}),
+    ...(src.forceCompletedByEmail ? { forceCompletedByEmail: String(src.forceCompletedByEmail) } : {}),
+    ...(src.forceCompletedReason ? { forceCompletedReason: String(src.forceCompletedReason) } : {}),
+    ...(src.forceCompletedSnapshot && typeof src.forceCompletedSnapshot === 'object'
+      ? { forceCompletedSnapshot: src.forceCompletedSnapshot }
+      : {}),
   };
 }
 

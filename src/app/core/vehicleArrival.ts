@@ -49,6 +49,13 @@ export interface VehicleArrivalSjGroup {
   hasAnyDone: boolean;
   matched: boolean;
   canSubmitDone: boolean;
+  forceCompleted: boolean;
+  forceCompletedType?: 'ALREADY_RECEIVED' | 'WITHOUT_RECEIPT' | 'PARTIAL_RECEIPT';
+  forceCompletedStatusLabel?: string;
+  forceCompletedAt?: string;
+  forceCompletedBy?: string;
+  forceCompletedReason?: string;
+  forceCompletedSnapshot?: Record<string, unknown>;
   pos: VehicleArrivalPoGroup[];
 }
 
@@ -74,6 +81,7 @@ export interface VehicleArrivalSummary {
   status: ArrivalStatus;
   statusLabel: string;
   statusBadgeCls: string;
+  hasForceCompleted: boolean;
   canEdit: boolean;
   canSubmitAllDone: boolean;
   readySjDocKeys: string[];
@@ -458,8 +466,12 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         (r) => resolveReceiptKey(r) === sjDocKey
       );
       const supplierConflict = sjSuppliers.size > 1;
+      const sjForceCompleted = sjEntries.length > 0 && sjEntries.every((e) => e.line.forceCompleted === true);
+      const forceMetaLine = sjForceCompleted ? sjEntries[0].line : undefined;
       const matched = sjAllLinesMatched && unmatchedForSj.length === 0 && !supplierConflict;
-      const canSubmitDone = matched && sjHasAnyPendingReceipt;
+      const effectiveAllDone = sjForceCompleted || (sjAllDone && unmatchedForSj.length === 0 && !supplierConflict);
+      const effectiveHasAnyDone = sjForceCompleted || sjHasAnyDone;
+      const canSubmitDone = !sjForceCompleted && matched && sjHasAnyPendingReceipt;
       if (canSubmitDone && sjDocKey) readySjDocKeys.push(sjDocKey);
 
       totalExpectedQty += sjExpected;
@@ -473,10 +485,17 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         totalExpectedQty: sjExpected,
         totalReceivedQty: sjReceived,
         variance: sjReceived - sjExpected,
-        allDone: sjAllDone && unmatchedForSj.length === 0 && !supplierConflict,
-        hasAnyDone: sjHasAnyDone,
+        allDone: effectiveAllDone,
+        hasAnyDone: effectiveHasAnyDone,
         matched,
         canSubmitDone,
+        forceCompleted: sjForceCompleted,
+        ...(forceMetaLine?.forceCompletedType ? { forceCompletedType: forceMetaLine.forceCompletedType } : {}),
+        ...(forceMetaLine?.forceCompletedStatusLabel ? { forceCompletedStatusLabel: forceMetaLine.forceCompletedStatusLabel } : {}),
+        ...(forceMetaLine?.forceCompletedAt ? { forceCompletedAt: forceMetaLine.forceCompletedAt } : {}),
+        ...(forceMetaLine?.forceCompletedBy ? { forceCompletedBy: forceMetaLine.forceCompletedBy } : {}),
+        ...(forceMetaLine?.forceCompletedReason ? { forceCompletedReason: forceMetaLine.forceCompletedReason } : {}),
+        ...(forceMetaLine?.forceCompletedSnapshot ? { forceCompletedSnapshot: forceMetaLine.forceCompletedSnapshot } : {}),
         pos,
       });
     }
@@ -485,7 +504,12 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     const hasOverReceipt = sjs.some((sj) =>
       sj.pos.some((po) => po.lines.some((ln) => ln.lineStatus === 'LEBIH'))
     );
-    const allSjsDone = sjs.length > 0 && sjs.every((sj) => sj.allDone) && unmatchedReceipts.length === 0;
+    const hasForceCompleted = sjs.some((sj) => sj.forceCompleted);
+    const allSjsForceCompleted = sjs.length > 0 && sjs.every((sj) => sj.forceCompleted);
+    const allSjsDone =
+      sjs.length > 0 &&
+      sjs.every((sj) => sj.allDone) &&
+      (unmatchedReceipts.length === 0 || allSjsForceCompleted);
     const allSjsMatched = sjs.length > 0 && sjs.every((sj) => sj.matched) && unmatchedReceipts.length === 0;
 
     let status: ArrivalStatus;
@@ -502,6 +526,8 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     }
 
     const meta = getArrivalStatusMeta(status);
+    const effectiveStatusLabel =
+      status === 'SELESAI' && hasForceCompleted ? 'Selesai Administratif' : meta.label;
     const progressPct =
       totalExpectedQty > 0 ? Math.min(100, Math.round((totalReceivedQty / totalExpectedQty) * 100)) : 0;
 
@@ -525,8 +551,9 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       completedLines,
       doneLines,
       status,
-      statusLabel: meta.label,
+      statusLabel: effectiveStatusLabel,
       statusBadgeCls: meta.badgeCls,
+      hasForceCompleted,
       canEdit: !sjs.every((sj) => sj.hasAnyDone),
       canSubmitAllDone: readySjDocKeys.length > 0,
       readySjDocKeys,

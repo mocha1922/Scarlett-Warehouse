@@ -200,7 +200,7 @@ function isSuratJalanUrl(): boolean {
   }
 }
 
-function isBulkReconciliationUrl(): boolean {
+function isRemovedBulkReconciliationUrl(): boolean {
   if (typeof window === 'undefined') return false;
   try {
     var path = String(window.location.pathname || '').toLowerCase();
@@ -209,13 +209,9 @@ function isBulkReconciliationUrl(): boolean {
     var qTab = String(params.get('tab') || params.get('subtab') || params.get('menu') || params.get('page') || '').toLowerCase();
     return (
       path.includes('reconciliation') ||
-      path.includes('bulk-klop') ||
       hash.includes('reconciliation') ||
-      hash.includes('bulk-klop') ||
       qTab === 'reconciliation' ||
-      qTab === 'bulk-reconciliation' ||
-      qTab === 'bulk_klop' ||
-      qTab === 'bulk-klop'
+      qTab === 'bulk-reconciliation'
     );
   } catch {
     return false;
@@ -241,9 +237,9 @@ export function enforceRoleRouteGuard() {
       // ignore history errors
     }
   }
-  // Block direct URL navigation to Super Admin Bulk Reconciliation for Admin & Stockkeeper.
-  if (isBulkReconciliationUrl() && role !== 'super_admin') {
-    appState.currentTab = role === 'admin' ? 'inbound' : defaultTabForRole(role);
+  // Bulk Reconciliation has been removed for ALL roles — redirect obsolete URLs cleanly.
+  if (isRemovedBulkReconciliationUrl()) {
+    appState.currentTab = role === 'stockkeeper' ? defaultTabForRole(role) : 'inbound';
     try {
       var cleanReconUrl = new URL(window.location.href);
       cleanReconUrl.searchParams.delete('subtab');
@@ -251,7 +247,7 @@ export function enforceRoleRouteGuard() {
       cleanReconUrl.searchParams.delete('menu');
       cleanReconUrl.searchParams.delete('page');
       cleanReconUrl.hash = '';
-      if (/reconciliation|bulk-klop/i.test(cleanReconUrl.pathname)) {
+      if (/reconciliation/i.test(cleanReconUrl.pathname)) {
         cleanReconUrl.pathname = '/';
       }
       window.history.replaceState(null, '', cleanReconUrl.pathname + cleanReconUrl.search);

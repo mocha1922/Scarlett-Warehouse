@@ -1,39 +1,66 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_OVERTIME_HALF_HOUR_RATE,
   DEFAULT_OVERTIME_RATE,
   buildMonthlyPivot,
   calculateOvertimeTotal,
   computeDateRangePreset,
   csvSafeCell,
+  describeOvertimeRateBreakdown,
   formatHours,
   formatMonthYearId,
   formatRupiah,
   formatRupiahCompact,
   formatShortDateId,
   normalizeIsoDateInput,
+  normalizeOvertimeIntervalHours,
   normalizeOvertimeTeam,
   roundHours,
   sanitizeTeamsList,
 } from '../src/app/core/overtime.ts';
 
-test('default rate calculation matches specification examples including 2.5 hours', () => {
+test('tiered overtime rate table matches specification exactly', () => {
   assert.equal(DEFAULT_OVERTIME_RATE, 15000);
-  assert.equal(calculateOvertimeTotal(0.5, 15000), 7500);
-  assert.equal(calculateOvertimeTotal(1, 15000), 15000);
-  assert.equal(calculateOvertimeTotal(2, 15000), 30000);
-  assert.equal(calculateOvertimeTotal(2.5, 15000), 37500);
-  assert.equal(calculateOvertimeTotal(3, 15000), 45000);
-  assert.equal(calculateOvertimeTotal(4, 15000), 60000);
-  assert.equal(calculateOvertimeTotal(5, 15000), 75000);
-  assert.equal(calculateOvertimeTotal(8, 15000), 120000);
+  assert.equal(DEFAULT_OVERTIME_HALF_HOUR_RATE, 10000);
+  assert.equal(calculateOvertimeTotal(0.5, 15000, 10000), 10000);
+  assert.equal(calculateOvertimeTotal(1, 15000, 10000), 15000);
+  assert.equal(calculateOvertimeTotal(1.5, 15000, 10000), 25000);
+  assert.equal(calculateOvertimeTotal(2, 15000, 10000), 30000);
+  assert.equal(calculateOvertimeTotal(2.5, 15000, 10000), 40000);
+  assert.equal(calculateOvertimeTotal(3, 15000, 10000), 45000);
+  assert.equal(calculateOvertimeTotal(3.5, 15000, 10000), 55000);
+  assert.equal(calculateOvertimeTotal(4, 15000, 10000), 60000);
+  assert.equal(calculateOvertimeTotal(5, 15000, 10000), 75000);
+  assert.equal(calculateOvertimeTotal(8, 15000, 10000), 120000);
+});
+
+test('non-standard durations round up cleanly to 30-minute intervals without invalid amounts', () => {
+  assert.equal(normalizeOvertimeIntervalHours(0), 0);
+  assert.equal(normalizeOvertimeIntervalHours(-2), 0);
+  assert.equal(normalizeOvertimeIntervalHours(Number.NaN), 0);
+  assert.equal(normalizeOvertimeIntervalHours(0.25), 0.5);
+  assert.equal(calculateOvertimeTotal(0.25, 15000, 10000), 10000);
+  assert.equal(normalizeOvertimeIntervalHours(0.75), 1);
+  assert.equal(calculateOvertimeTotal(0.75, 15000, 10000), 15000);
+  assert.equal(normalizeOvertimeIntervalHours(1.2), 1.5);
+  assert.equal(calculateOvertimeTotal(1.2, 15000, 10000), 25000);
+  assert.equal(normalizeOvertimeIntervalHours(1.7), 2);
+  assert.equal(calculateOvertimeTotal(1.7, 15000, 10000), 30000);
+  assert.equal(calculateOvertimeTotal(0, 15000, 10000), 0);
+  assert.equal(calculateOvertimeTotal(-1, 15000, 10000), 0);
+
+  const bd = describeOvertimeRateBreakdown(1.2, 15000, 10000);
+  assert.equal(bd.rounded, true);
+  assert.equal(bd.billableHours, 1.5);
+  assert.equal(bd.totalAmount, 25000);
 });
 
 test('historical transaction rate is preserved when rate changes', () => {
-  const oldTxTotal = calculateOvertimeTotal(2.5, 15000);
-  const newTxTotal = calculateOvertimeTotal(2.5, 20000);
-  assert.equal(oldTxTotal, 37500);
-  assert.equal(newTxTotal, 50000);
+  const oldTxTotal = calculateOvertimeTotal(2.5, 15000, 10000);
+  const newTxTotal = calculateOvertimeTotal(2.5, 20000, 12000);
+  assert.equal(oldTxTotal, 40000);
+  assert.equal(newTxTotal, 52000);
   const report = buildMonthlyPivot(
     [
       {
@@ -62,7 +89,7 @@ test('historical transaction rate is preserved when rate changes', () => {
     '2026-12'
   );
   assert.equal(report.grandTotalHours, 5);
-  assert.equal(report.grandTotalAmount, 87500);
+  assert.equal(report.grandTotalAmount, 92000);
 });
 
 test('monthly pivot separates teams and preserves employee history after team transfer', () => {
@@ -162,8 +189,8 @@ test('dummy payload 80000637 AGUNG ANGGORO normalizes date and comma decimal hou
   const hours = roundHours('2,5');
   assert.equal(hours, 2.5);
   const total = calculateOvertimeTotal(hours, 15000);
-  assert.equal(total, 37500);
-  assert.equal(formatRupiah(total), 'Rp37.500');
+  assert.equal(total, 40000);
+  assert.equal(formatRupiah(total), 'Rp40.000');
 
   const pivot = buildMonthlyPivot(
     [
@@ -183,6 +210,6 @@ test('dummy payload 80000637 AGUNG ANGGORO normalizes date and comma decimal hou
   );
   assert.equal(pivot.grandTotalEmployees, 1);
   assert.equal(pivot.grandTotalHours, 2.5);
-  assert.equal(pivot.grandTotalAmount, 37500);
+  assert.equal(pivot.grandTotalAmount, 40000);
   assert.equal(pivot.rows[0].dailyHours[24], 2.5);
 });

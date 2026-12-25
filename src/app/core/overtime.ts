@@ -13,6 +13,7 @@ export const OVERTIME_STATUSES: readonly OvertimeStatus[] = [
 ] as const;
 
 export const DEFAULT_OVERTIME_RATE = 15000;
+export const DEFAULT_OVERTIME_HALF_HOUR_RATE = 10000;
 
 export const OVERTIME_ACTIVITY_PRESETS: readonly string[] = [
   'Bongkar muatan',
@@ -82,6 +83,7 @@ export interface OvertimeEntryDTO {
   overtimeDate: string; // YYYY-MM-DD
   hours: number;
   ratePerHour: number;
+  halfHourRate?: number;
   totalAmount: number;
   activity: string;
   notes: string;
@@ -103,6 +105,7 @@ export interface OvertimeAccessDTO {
   allowed: true;
   role: 'super_admin';
   hourlyRate: number;
+  halfHourRate?: number;
   revision: number;
   liveChannel: string | null;
   liveEnabled: boolean;
@@ -137,6 +140,7 @@ export interface OvertimeTopEmployee {
 export interface OvertimeDashboardDTO {
   revision: number;
   hourlyRate: number;
+  halfHourRate?: number;
   from: string;
   to: string;
   totalEmployees: number;
@@ -233,11 +237,86 @@ export function roundMoney(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-export function calculateOvertimeTotal(hours: number, ratePerHour: number): number {
+/**
+ * Membulatkan durasi lembur aktual ke atas ke interval 30 menit (0,5 jam).
+ * - 0,25 jam (15 mnt) -> 0,5 jam
+ * - 0,5  jam (30 mnt) -> 0,5 jam
+ * - 0,75 jam (45 mnt) -> 1,0 jam
+ * - 1,2  jam          -> 1,5 jam
+ * - 2,5  jam          -> 2,5 jam
+ */
+export function normalizeOvertimeIntervalHours(hours: number): number {
   const h = roundHours(hours);
+  if (!Number.isFinite(h) || h <= 0) return 0;
+  const halfSteps = Math.ceil(h * 2 - 1e-9);
+  return halfSteps / 2;
+}
+
+/**
+ * Perhitungan tarif lembur bertingkat:
+ * - Setiap 1 jam penuh = ratePerHour (default Rp15.000)
+ * - Sisa 30 menit (0,5 jam) = halfHourRate (default Rp10.000)
+ * Tabel default:
+ *   0,5 jam (30 mnt) = Rp10.000
+ *   1,0 jam          = Rp15.000
+ *   1,5 jam          = Rp25.000
+ *   2,0 jam          = Rp30.000
+ *   2,5 jam          = Rp40.000
+ *   3,0 jam          = Rp45.000
+ */
+export function calculateOvertimeTotal(
+  hours: number,
+  ratePerHour: number = DEFAULT_OVERTIME_RATE,
+  halfHourRate: number = DEFAULT_OVERTIME_HALF_HOUR_RATE
+): number {
+  const billableHours = normalizeOvertimeIntervalHours(hours);
   const r = Number(ratePerHour);
-  if (!Number.isFinite(h) || h < 0 || !Number.isFinite(r) || r < 0) return 0;
-  return roundMoney(h * r);
+  const hr = Number(halfHourRate);
+  if (billableHours <= 0 || !Number.isFinite(r) || r <= 0) return 0;
+  const safeHalfRate = Number.isFinite(hr) && hr >= 0 ? hr : DEFAULT_OVERTIME_HALF_HOUR_RATE;
+  const halfSteps = Math.round(billableHours * 2);
+  const fullHours = Math.floor(halfSteps / 2);
+  const hasHalfHour = halfSteps % 2 === 1;
+  return roundMoney(fullHours * r + (hasHalfHour ? safeHalfRate : 0));
+}
+
+export function describeOvertimeRateBreakdown(
+  hours: number,
+  ratePerHour: number = DEFAULT_OVERTIME_RATE,
+  halfHourRate: number = DEFAULT_OVERTIME_HALF_HOUR_RATE
+): {
+  actualHours: number;
+  billableHours: number;
+  rounded: boolean;
+  fullHours: number;
+  hasHalfHour: boolean;
+  totalAmount: number;
+  label: string;
+} {
+  const actual = roundHours(hours);
+  const safeActual = Number.isFinite(actual) && actual > 0 ? actual : 0;
+  const billableHours = normalizeOvertimeIntervalHours(safeActual);
+  const halfSteps = Math.round(billableHours * 2);
+  const fullHours = Math.floor(halfSteps / 2);
+  const hasHalfHour = halfSteps % 2 === 1;
+  const totalAmount = calculateOvertimeTotal(safeActual, ratePerHour, halfHourRate);
+  const rounded = safeActual > 0 && Math.abs(billableHours - safeActual) > 1e-6;
+  const parts: string[] = [];
+  if (fullHours > 0) parts.push(`${fullHours} jam × ${formatRupiah(ratePerHour)}`);
+  if (hasHalfHour) parts.push(`30 mnt × ${formatRupiah(halfHourRate)}`);
+  const baseLabel = parts.length ? parts.join(' + ') : '—';
+  const label = rounded
+    ? `Interval ${formatHours(billableHours)} jam (${baseLabel})`
+    : baseLabel;
+  return {
+    actualHours: safeActual,
+    billableHours,
+    rounded,
+    fullHours,
+    hasHalfHour,
+    totalAmount,
+    label,
+  };
 }
 
 export function formatRupiah(amount: unknown): string {

@@ -3,6 +3,7 @@ import type { Express, NextFunction, Request, RequestHandler, Response } from 'e
 import { Client, type Pool, type PoolClient } from 'pg';
 import { z } from 'zod';
 import {
+  DEFAULT_OVERTIME_HALF_HOUR_RATE,
   DEFAULT_OVERTIME_RATE,
   OVERTIME_TEAMS,
   buildMonthlyPivot,
@@ -83,6 +84,8 @@ const OVERTIME_DDL_STATEMENTS: readonly string[] = [
     updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS hourly_rate NUMERIC(12,2) NOT NULL DEFAULT 15000`,
+  `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS half_hour_rate NUMERIC(12,2) NOT NULL DEFAULT 10000`,
   `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS admin_access_enabled BOOLEAN NOT NULL DEFAULT FALSE`,
   `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS admin_allowed_teams JSONB NOT NULL DEFAULT '[]'::jsonb`,
   `ALTER TABLE overtime_settings ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1`,
@@ -117,6 +120,7 @@ const OVERTIME_DDL_STATEMENTS: readonly string[] = [
     deleted_by VARCHAR(120) NULL
   )`,
   `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(120) NULL`,
+  `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS half_hour_rate_snapshot NUMERIC(12,2) NULL`,
   `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL`,
   `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(120) NULL`,
@@ -352,25 +356,29 @@ function overtimeRevisionChannel(secret: Buffer, day: number): string {
 // === DB helpers & row mappers ===
 async function readSettingsRow(client: Pool | PoolClient): Promise<{
   hourlyRate: number;
+  halfHourRate: number;
   revision: number;
   updatedBy: string;
   updatedAt: string;
 }> {
   const res = await client.query<Record<string, unknown>>(
-    `SELECT hourly_rate, revision, updated_by, updated_at
+    `SELECT hourly_rate, half_hour_rate, revision, updated_by, updated_at
      FROM overtime_settings WHERE id = 1 LIMIT 1`
   );
   if (!res.rows.length) {
     return {
       hourlyRate: DEFAULT_OVERTIME_RATE,
+      halfHourRate: DEFAULT_OVERTIME_HALF_HOUR_RATE,
       revision: 1,
       updatedBy: 'system',
       updatedAt: new Date().toISOString(),
     };
   }
   const r = res.rows[0];
+  const rawHalf = r.half_hour_rate !== null && r.half_hour_rate !== undefined ? Number(r.half_hour_rate) : NaN;
   return {
     hourlyRate: Number(r.hourly_rate || DEFAULT_OVERTIME_RATE),
+    halfHourRate: Number.isFinite(rawHalf) && rawHalf >= 0 ? rawHalf : DEFAULT_OVERTIME_HALF_HOUR_RATE,
     revision: Number(r.revision || 1),
     updatedBy: String(r.updated_by || 'system'),
     updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : new Date().toISOString(),
@@ -486,6 +494,10 @@ function mapEntryRow(r: Record<string, unknown>): OvertimeEntryDTO {
     overtimeDate: formatDateCol(r.overtime_date),
     hours: roundHours(r.hours),
     ratePerHour: roundMoney(Number(r.rate_per_hour || 0)),
+    halfHourRate:
+      r.half_hour_rate_snapshot !== null && r.half_hour_rate_snapshot !== undefined
+        ? roundMoney(Number(r.half_hour_rate_snapshot))
+        : DEFAULT_OVERTIME_HALF_HOUR_RATE,
     totalAmount: roundMoney(Number(r.total_amount || 0)),
     activity: String(r.activity || ''),
     notes: String(r.notes || ''),
@@ -591,7 +603,21 @@ const updateEntrySchema = z.object({
 });
 
 const settingsSchema = z.object({
-  hourlyRate: z.union([z.number(), z.string()]).transform((v) => Number(String(v).replace(/[^\d.,-]/g, '').replace(',', '.'))).refine((n) => Number.isFinite(n) && n > 0 && n <= 10_000_000, 'Tarif lembur harus di antara Rp1 sampai Rp10.000.000.'),
+  hourlyRate: z
+    .union([z.number(), z.string()])
+    .transform((v) => Number(String(v).replace(/[^\d.,-]/g, '').replace(',', '.')))
+    .refine(
+      (n) => Number.isFinite(n) && n > 0 && n <= 10_000_000,
+      'Tarif lembur per jam harus di antara Rp1 sampai Rp10.000.000.'
+    ),
+  halfHourRate: z
+    .union([z.number(), z.string()])
+    .transform((v) => Number(String(v).replace(/[^\d.,-]/g, '').replace(',', '.')))
+    .refine(
+      (n) => Number.isFinite(n) && n >= 0 && n <= 10_000_000,
+      'Tarif lembur 30 menit harus di antara Rp0 sampai Rp10.000.000.'
+    )
+    .optional(),
 });
 
 const importEmployeesSchema = z.object({
@@ -715,6 +741,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         allowed: true,
         role: 'super_admin',
         hourlyRate: settings.hourlyRate,
+        halfHourRate: settings.halfHourRate,
         revision: settings.revision,
         liveChannel,
         liveEnabled,
@@ -852,6 +879,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       const payload: OvertimeDashboardDTO = {
         revision: settings.revision,
         hourlyRate: settings.hourlyRate,
+        halfHourRate: settings.halfHourRate,
         from,
         to,
         totalEmployees: Number(agg.total_emp || 0),
@@ -987,6 +1015,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       const outcome = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const settings = await readSettingsRow(client);
         const rate = settings.hourlyRate;
+        const halfRate = settings.halfHourRate;
         const empPks = Array.from(new Set(data.items.map((it) => it.employeePk)));
         const empRes = await client.query<Record<string, unknown>>(
           `SELECT * FROM employees WHERE id = ANY($1::text[])`,
@@ -1038,7 +1067,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
           seenInBatch.add(dupKey);
           await assertOvertimePeriodUnlocked(client, itemDate, checkedMonths);
           const itemNotes = String(it.notes ?? data.notes ?? '').trim();
-          const totalAmount = calculateOvertimeTotal(hours, rate);
+          const totalAmount = calculateOvertimeTotal(hours, rate, halfRate);
           const idempKey =
             it.idempotencyKey || (data.idempotencyKey ? `${data.idempotencyKey}:${idx}:${emp.id}` : null);
           const entryId = `ot_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
@@ -1047,13 +1076,13 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
             `INSERT INTO overtime_entries (
                id, idempotency_key, employee_pk, employee_id_snapshot, employee_name_snapshot,
                position_snapshot, site_snapshot, team_snapshot, overtime_date, hours,
-               rate_per_hour, total_amount, activity, notes, status,
+               rate_per_hour, half_hour_rate_snapshot, total_amount, activity, notes, status,
                approved_at, approved_by, created_by, updated_by
              ) VALUES (
                $1, $2, $3, $4, $5,
                $6, $7, $8, $9::date, $10,
-               $11, $12, $13, $14, 'APPROVED',
-               NOW(), $15, $15, $15
+               $11, $12, $13, $14, $15, 'APPROVED',
+               NOW(), $16, $16, $16
              )
              ON CONFLICT (idempotency_key) DO NOTHING
              RETURNING *`,
@@ -1069,6 +1098,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
               itemDate,
               hours,
               rate,
+              halfRate,
               totalAmount,
               itemActivity,
               itemNotes,
@@ -1138,7 +1168,12 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
         }
         const nextActivity = data.activity !== undefined ? data.activity : before.activity;
         const nextNotes = data.notes !== undefined ? data.notes : before.notes;
-        const nextTotal = calculateOvertimeTotal(nextHours, before.ratePerHour);
+        const halfRateSnapshot = before.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
+        // Preserve existing historical totalAmount verbatim when hours are unchanged.
+        const nextTotal =
+          nextHours === before.hours
+            ? before.totalAmount
+            : calculateOvertimeTotal(nextHours, before.ratePerHour, halfRateSnapshot);
 
         const upd = await client.query<Record<string, unknown>>(
           `UPDATE overtime_entries
@@ -1389,7 +1424,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       const [entriesRes, sitesRes] = await Promise.all([
         pool.query<Record<string, unknown>>(
           `SELECT id, employee_pk, employee_id_snapshot, employee_name_snapshot, position_snapshot,
-                  site_snapshot, team_snapshot, overtime_date, hours, rate_per_hour, total_amount,
+                  site_snapshot, team_snapshot, overtime_date, hours, rate_per_hour, half_hour_rate_snapshot, total_amount,
                   activity, notes, status
            FROM overtime_entries
            WHERE ${conds.join(' AND ')}
@@ -1690,23 +1725,28 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       const nextRate = roundMoney(parsed.data.hourlyRate);
       const updatedSettings = await withSuperAdminTx(pool, auth.pinRole, async (client) => {
         const before = await readSettingsRow(client);
+        const nextHalfRate =
+          parsed.data.halfHourRate !== undefined
+            ? roundMoney(parsed.data.halfHourRate)
+            : before.halfHourRate;
         await client.query(
           `UPDATE overtime_settings
            SET hourly_rate = $1,
+               half_hour_rate = $2,
                admin_access_enabled = FALSE,
                admin_allowed_teams = '[]'::jsonb,
                revision = revision + 1,
-               updated_by = $2,
+               updated_by = $3,
                updated_at = NOW()
            WHERE id = 1`,
-          [nextRate, actor]
+          [nextRate, nextHalfRate, actor]
         );
         const after = await readSettingsRow(client);
         await insertAuditLogInTx(client, {
           action: 'RATE_CHANGE',
           entityId: 'overtime_settings',
           entityLabel: 'Tarif Lembur',
-          summary: `Ubah tarif lembur: ${before.hourlyRate} -> ${nextRate}/jam (transaksi lama tidak berubah)`,
+          summary: `Ubah tarif lembur: ${before.hourlyRate}/jam & ${before.halfHourRate}/30mnt -> ${nextRate}/jam & ${nextHalfRate}/30mnt (transaksi lama tidak berubah)`,
           actorName: actor,
           before,
           after,

@@ -12,6 +12,7 @@ import { appState } from '../state/store.ts';
 
 export interface OvertimeSettingsDTO {
   hourlyRate: number;
+  halfHourRate: number;
   revision: number;
   updatedBy: string;
   updatedAt: string;
@@ -277,10 +278,13 @@ export function fetchOvertimeSettings(signal?: AbortSignal): Promise<{ settings:
   return requestJson('/api/overtime/settings', { signal });
 }
 
-export function updateOvertimeSettings(hourlyRate: number): Promise<{ ok: boolean; settings: OvertimeSettingsDTO }> {
+export function updateOvertimeSettings(
+  hourlyRate: number,
+  halfHourRate?: number
+): Promise<{ ok: boolean; settings: OvertimeSettingsDTO }> {
   return requestJson('/api/overtime/settings', {
     method: 'PUT',
-    body: JSON.stringify({ hourlyRate }),
+    body: JSON.stringify(halfHourRate !== undefined ? { hourlyRate, halfHourRate } : { hourlyRate }),
   });
 }
 

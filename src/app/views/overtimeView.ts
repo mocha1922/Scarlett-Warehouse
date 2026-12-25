@@ -1,10 +1,12 @@
 import {
+  DEFAULT_OVERTIME_HALF_HOUR_RATE,
   DEFAULT_OVERTIME_RATE,
   OVERTIME_ACTIVITY_PRESETS,
   OVERTIME_TEAMS,
   calculateOvertimeTotal,
   computeDateRangePreset,
   csvSafeCell,
+  describeOvertimeRateBreakdown,
   formatHours,
   formatMonthYearId,
   formatRupiah,
@@ -464,7 +466,10 @@ async function loadSubTab(root: HTMLElement, silent: boolean): Promise<void> {
         controller.signal
       );
       state.dashboard = dash;
-      if (state.access) state.access.hourlyRate = dash.hourlyRate;
+      if (state.access) {
+        state.access.hourlyRate = dash.hourlyRate;
+        if (dash.halfHourRate !== undefined) state.access.halfHourRate = dash.halfHourRate;
+      }
     } else if (state.subTab === 'input') {
       const res = await fetchOvertimeEmployees({ status: 'active' }, controller.signal);
       state.inputEmployees = res.items;
@@ -510,7 +515,10 @@ async function loadSubTab(root: HTMLElement, silent: boolean): Promise<void> {
       ]);
       state.settings = sRes.settings;
       state.auditResult = aRes;
-      if (state.access) state.access.hourlyRate = sRes.settings.hourlyRate;
+      if (state.access) {
+        state.access.hourlyRate = sRes.settings.hourlyRate;
+        state.access.halfHourRate = sRes.settings.halfHourRate;
+      }
     }
   } catch (err: any) {
     if (err?.name === 'AbortError') return;
@@ -534,6 +542,7 @@ function getActivePeriodLabel(): string {
 
 function renderShell(root: HTMLElement, loading: boolean): void {
   const rate = state.access?.hourlyRate ?? DEFAULT_OVERTIME_RATE;
+  const halfRate = state.access?.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
   const contentHtml = loading
     ? renderLoadingSkeleton()
     : state.errorMsg
@@ -559,7 +568,7 @@ function renderShell(root: HTMLElement, loading: boolean): void {
         <div class="ot-header-meta">
           <span>Periode: <strong>${esc(getActivePeriodLabel())}</strong></span>
           <span class="ot-meta-sep">·</span>
-          <span>Tarif: <strong class="num">${esc(formatRupiah(rate))}/jam</strong></span>
+          <span>Tarif: <strong class="num">${esc(formatRupiah(rate))}/jam · 30 mnt ${esc(formatRupiah(halfRate))}</strong></span>
           <span class="ot-meta-sep">·</span>
           <span class="ot-live-indicator"><span id="ot-live-dot" class="ot-live-dot${state.liveConnected ? ' connected' : ''}"></span><span id="ot-live-txt">${state.liveConnected ? 'Live' : 'Auto Sync'}</span></span>
         </div>
@@ -802,6 +811,7 @@ function bindDashboardPage(root: HTMLElement): void {
 // === PAGE 2: INPUT LEMBUR (Single + Editable Bulk Table) ===
 function renderInputPage(): string {
   const rate = state.access?.hourlyRate ?? DEFAULT_OVERTIME_RATE;
+  const halfRate = state.access?.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
   const teamEmps = state.inputEmployees.filter((e) => e.team === state.inputTeam);
 
   if (!state.inputEmployees.length) {
@@ -828,7 +838,8 @@ function renderInputPage(): string {
   if (state.inputMode === 'single') {
     const picked = teamEmps.find((e) => e.id === state.inputSingleEmpPk) || null;
     const h = roundHours(state.inputSingleHours);
-    const estTotal = Number.isFinite(h) && h > 0 ? calculateOvertimeTotal(h, rate) : 0;
+    const breakdown = describeOvertimeRateBreakdown(h, rate, halfRate);
+    const estTotal = Number.isFinite(h) && h > 0 ? breakdown.totalAmount : 0;
 
     return `<div class="ot-panel">
       ${modeSwitch}
@@ -866,6 +877,9 @@ function renderInputPage(): string {
           <div class="ot-field">
             <label for="ot-s-hours">7. Jumlah Jam Lembur</label>
             <input type="text" inputmode="decimal" class="ot-input num" id="ot-s-hours" value="${esc(state.inputSingleHours)}" placeholder="Contoh: 2,5" required />
+            <div class="ot-chip-row">
+              ${[0.5, 1, 1.5, 2, 2.5, 3].map((dur) => `<button type="button" class="ot-chip" data-s-dur="${dur}">${formatHours(dur)} j</button>`).join('')}
+            </div>
           </div>
           <div class="ot-field ot-span-2">
             <label for="ot-s-activity">8. Deskripsi Pekerjaan</label>
@@ -882,8 +896,9 @@ function renderInputPage(): string {
 
         <div class="ot-total-banner">
           <div>
-            <div style="font-size:12px;color:var(--text-subtle);font-weight:600">9. Total Nominal Otomatis (${esc(formatRupiah(rate))}/jam)</div>
+            <div style="font-size:12px;color:var(--text-subtle);font-weight:600">9. Total Nominal Otomatis (1 jam ${esc(formatRupiah(rate))} · 30 mnt ${esc(formatRupiah(halfRate))})</div>
             <div class="ot-total-banner-val" id="ot-s-total">${esc(formatRupiah(estTotal))}</div>
+            <div style="font-size:11.5px;color:var(--text-subtle);margin-top:2px" id="ot-s-breakdown">${esc(breakdown.label)}</div>
           </div>
           <button type="submit" class="ot-btn ot-btn-primary" id="ot-s-submit"${state.inputSubmitting ? ' disabled' : ''}>Simpan Transaksi Lembur</button>
         </div>
@@ -899,7 +914,7 @@ function renderInputPage(): string {
       const picked = teamEmps.find((e) => e.id === r.employeePk) || null;
       const h = roundHours(r.hours);
       const validH = Number.isFinite(h) && h > 0 ? h : 0;
-      const amt = calculateOvertimeTotal(validH, rate);
+      const amt = calculateOvertimeTotal(validH, rate, halfRate);
       bulkHours += validH;
       bulkTotal += amt;
       return `<tr>
@@ -972,6 +987,7 @@ function renderInputPage(): string {
 
 function bindInputPage(root: HTMLElement): void {
   const rate = state.access?.hourlyRate ?? DEFAULT_OVERTIME_RATE;
+  const halfRate = state.access?.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
 
   root.querySelectorAll('[data-inp-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -997,12 +1013,25 @@ function bindInputPage(root: HTMLElement): void {
       state.inputSingleEmpPk = (e.target as HTMLSelectElement).value;
       renderShell(root, false);
     });
-    document.getElementById('ot-s-hours')?.addEventListener('input', (e) => {
-      state.inputSingleHours = (e.target as HTMLInputElement).value;
-      const h = roundHours(state.inputSingleHours);
-      const total = Number.isFinite(h) && h > 0 ? calculateOvertimeTotal(h, rate) : 0;
+    const updateSinglePreview = (rawVal: string) => {
+      state.inputSingleHours = rawVal;
+      const h = roundHours(rawVal);
+      const b = describeOvertimeRateBreakdown(h, rate, halfRate);
       const el = document.getElementById('ot-s-total');
-      if (el) el.textContent = formatRupiah(total);
+      const bl = document.getElementById('ot-s-breakdown');
+      if (el) el.textContent = formatRupiah(Number.isFinite(h) && h > 0 ? b.totalAmount : 0);
+      if (bl) bl.textContent = b.label;
+    };
+    document.getElementById('ot-s-hours')?.addEventListener('input', (e) => {
+      updateSinglePreview((e.target as HTMLInputElement).value);
+    });
+    root.querySelectorAll('[data-s-dur]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const val = chip.getAttribute('data-s-dur') || '';
+        const inp = document.getElementById('ot-s-hours') as HTMLInputElement | null;
+        if (inp) inp.value = val;
+        updateSinglePreview(val);
+      });
     });
     document.getElementById('ot-s-activity')?.addEventListener('input', (e) => {
       state.inputSingleActivity = (e.target as HTMLInputElement).value;
@@ -1074,7 +1103,7 @@ function bindInputPage(root: HTMLElement): void {
     state.bulkRows.forEach((r, i) => {
       const h = roundHours(r.hours);
       const validH = Number.isFinite(h) && h > 0 ? h : 0;
-      const amt = calculateOvertimeTotal(validH, rate);
+      const amt = calculateOvertimeTotal(validH, rate, halfRate);
       tH += validH;
       tA += amt;
       const cell = root.querySelector(`[data-b-sub="${i}"]`);
@@ -1710,26 +1739,31 @@ function bindLaporanPage(root: HTMLElement): void {
 function renderTarifPage(): string {
   const s = state.settings;
   const rate = s?.hourlyRate ?? DEFAULT_OVERTIME_RATE;
+  const halfRate = s?.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
   const ar = state.auditResult;
-  const examples = [1, 2, 2.5, 3, 4, 8];
+  const examples = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4];
 
   return `
     <div class="ot-settings-grid">
       <div class="ot-panel">
         <div class="ot-panel-head">
-          <div><h3 class="ot-panel-title">Tarif Lembur per Jam</h3><p class="ot-panel-sub">Perubahan tarif hanya berlaku untuk transaksi baru. Transaksi lama tetap menyimpan tarif historisnya.</p></div>
+          <div><h3 class="ot-panel-title">Skema Tarif Lembur Bertingkat</h3><p class="ot-panel-sub">Perubahan tarif hanya berlaku untuk transaksi baru. Transaksi lama tetap menyimpan nominal historisnya. Durasi non-kelipatan 30 menit dibulatkan ke atas per interval 30 menit.</p></div>
         </div>
         <form id="ot-tarif-form" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
           <div class="ot-field grow">
-            <label for="ot-tarif-inp">Nominal Tarif / Jam (Rp)</label>
+            <label for="ot-tarif-inp">Tarif / 1 Jam Penuh (Rp)</label>
             <input type="number" class="ot-input num" id="ot-tarif-inp" min="1" step="500" value="${rate}" required />
+          </div>
+          <div class="ot-field grow">
+            <label for="ot-tarif-half-inp">Tarif Tambahan 30 Menit (Rp)</label>
+            <input type="number" class="ot-input num" id="ot-tarif-half-inp" min="0" step="500" value="${halfRate}" required />
           </div>
           <button type="submit" class="ot-btn ot-btn-primary">Simpan Tarif</button>
         </form>
         <div class="ot-rate-preview">
           ${examples
             .map(
-              (h) => `<div class="ot-rate-pill"><span class="muted">${formatHours(h)} jam</span><strong class="num">${esc(formatRupiah(calculateOvertimeTotal(h, rate)))}</strong></div>`
+              (h) => `<div class="ot-rate-pill"><span class="muted">${h === 0.5 ? '30 menit' : `${formatHours(h)} jam`}</span><strong class="num">${esc(formatRupiah(calculateOvertimeTotal(h, rate, halfRate)))}</strong></div>`
             )
             .join('')}
         </div>
@@ -1794,10 +1828,11 @@ function bindTarifPage(root: HTMLElement): void {
   document.getElementById('ot-tarif-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const rate = Number((document.getElementById('ot-tarif-inp') as HTMLInputElement).value);
-    if (!Number.isFinite(rate) || rate <= 0) return;
+    const halfRate = Number((document.getElementById('ot-tarif-half-inp') as HTMLInputElement).value);
+    if (!Number.isFinite(rate) || rate <= 0 || !Number.isFinite(halfRate) || halfRate < 0) return;
     try {
-      await updateOvertimeSettings(rate);
-      showToast(`Tarif lembur diperbarui menjadi ${formatRupiah(rate)}/jam.`, 'ok');
+      await updateOvertimeSettings(rate, halfRate);
+      showToast(`Tarif lembur diperbarui: ${formatRupiah(rate)}/jam & ${formatRupiah(halfRate)}/30 mnt.`, 'ok');
       await loadSubTab(root, false);
     } catch (err: any) {
       showToast(err?.message || 'Gagal menyimpan tarif.', 'err');
@@ -1854,7 +1889,7 @@ function openDetailModal(e: OvertimeEntryDTO): void {
          <div><div class="ot-detail-label">Jabatan</div><div>${esc(e.position || '-')}</div></div>
          <div><div class="ot-detail-label">Site</div><div>${esc(e.site || '-')}</div></div>
          <div><div class="ot-detail-label">Jumlah Jam</div><div class="num"><strong>${esc(formatHours(e.hours))} jam</strong></div></div>
-         <div><div class="ot-detail-label">Tarif Tersimpan</div><div class="num">${esc(formatRupiah(e.ratePerHour))}/jam</div></div>
+         <div><div class="ot-detail-label">Tarif Tersimpan</div><div class="num">${esc(formatRupiah(e.ratePerHour))}/jam · ${esc(formatRupiah(e.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE))}/30 mnt</div></div>
          <div style="grid-column:1 / -1"><div class="ot-detail-label">Total Nominal</div><div class="num" style="font-size:18px;font-weight:700">${esc(formatRupiah(e.totalAmount))}</div></div>
          <div style="grid-column:1 / -1"><div class="ot-detail-label">Deskripsi Pekerjaan</div><div>${esc(e.activity)}</div></div>
          ${e.notes ? `<div style="grid-column:1 / -1"><div class="ot-detail-label">Catatan</div><div>${esc(e.notes)}</div></div>` : ''}
@@ -1867,11 +1902,12 @@ function openDetailModal(e: OvertimeEntryDTO): void {
 }
 
 function openEditModal(root: HTMLElement, entry: OvertimeEntryDTO): void {
+  const entryHalfRate = entry.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
   const modal = openModal(
     `<div class="ot-modal-head"><h3>Edit Lembur — ${esc(entry.employeeName)}</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
      <form id="ot-edit-form">
        <div class="ot-modal-body">
-         <div class="muted" style="font-size:12px">ID: <span class="mono">${esc(entry.employeeId)}</span> · Tim ${esc(entry.team)} · Tarif historis: <strong>${esc(formatRupiah(entry.ratePerHour))}/jam</strong></div>
+         <div class="muted" style="font-size:12px">ID: <span class="mono">${esc(entry.employeeId)}</span> · Tim ${esc(entry.team)} · Tarif historis: <strong>${esc(formatRupiah(entry.ratePerHour))}/jam · ${esc(formatRupiah(entryHalfRate))}/30 mnt</strong></div>
          <div class="ot-form-grid-2">
            <div class="ot-field"><label>Tanggal</label><input type="date" class="ot-input" id="ot-ed-date" value="${esc(entry.overtimeDate)}" required /></div>
            <div class="ot-field"><label>Jam Lembur</label><input type="text" inputmode="decimal" class="ot-input num" id="ot-ed-hrs" value="${esc(String(entry.hours))}" required /></div>
@@ -1893,7 +1929,13 @@ function openEditModal(root: HTMLElement, entry: OvertimeEntryDTO): void {
   const prev = modal.querySelector('#ot-ed-prev') as HTMLElement;
   hrsInp.addEventListener('input', () => {
     const h = roundHours(hrsInp.value);
-    prev.textContent = formatRupiah(Number.isFinite(h) && h > 0 ? calculateOvertimeTotal(h, entry.ratePerHour) : 0);
+    const est =
+      !Number.isFinite(h) || h <= 0
+        ? 0
+        : h === entry.hours
+          ? entry.totalAmount
+          : calculateOvertimeTotal(h, entry.ratePerHour, entryHalfRate);
+    prev.textContent = formatRupiah(est);
   });
   modal.querySelector('#ot-edit-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();

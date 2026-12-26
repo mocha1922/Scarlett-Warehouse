@@ -15,8 +15,11 @@ import {
 export interface SuratJalanRecord {
   id: string;
   arrivalId?: string;
+  receivingId?: string;
+  arrivalTime?: string;
   sjNumber?: string;
   poNumber?: string;
+  poTargetQty?: number;
   tgl: string;
   supplier: string;
   noDoc: string;
@@ -267,7 +270,10 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
   const poDelivery = rawPoDelivery || rawPo || rawNoDoc || rawSj;
   const sjNumber = rawSj || noDoc;
   const poNumber = rawPo || poDelivery;
-  const arrivalId = String(src.arrivalId ?? '').trim();
+  const arrivalId = String(src.arrivalId ?? src.receivingId ?? '').trim();
+  const receivingId = String(src.receivingId ?? src.arrivalId ?? '').trim();
+  const arrivalTime = String(src.arrivalTime ?? '').trim();
+  const poTargetNum = Number(src.poTargetQty ?? 0);
   const plate = normalizeVehiclePlate(src.vehicle_plate_number ?? src.noPlat ?? '');
   const driverName = String(src.driver_name ?? src.driver ?? '').trim();
   const qtyNum = Number(src.qty ?? 0);
@@ -275,8 +281,11 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
   return {
     id: String(src.id ?? ''),
     ...(arrivalId ? { arrivalId } : {}),
+    ...(receivingId ? { receivingId } : {}),
+    ...(arrivalTime ? { arrivalTime } : {}),
     ...(sjNumber ? { sjNumber } : {}),
     ...(poNumber ? { poNumber } : {}),
+    ...(Number.isFinite(poTargetNum) && poTargetNum > 0 ? { poTargetQty: poTargetNum } : {}),
     tgl: String(src.tgl ?? '').trim(),
     supplier: String(src.supplier ?? '').trim(),
     noDoc,
@@ -344,9 +353,6 @@ export function validateSuratJalanHeader(input: SuratJalanHeaderPayload): SuratJ
   }
   if (plate.length < 3 || plate.length > 64 || !/^[A-Z0-9][A-Z0-9\s\-./]{1,63}$/.test(plate) || !/[A-Z0-9]{2,}/.test(plate.replace(/\s+/g, ''))) {
     return { ok: false, error: 'Format Plat Nomor Kendaraan tidak valid (contoh: B 1234 ABC).', field: 'vehicle_plate_number' };
-  }
-  if (!driverName) {
-    return { ok: false, error: 'Nama Driver wajib diisi.', field: 'driver_name' };
   }
   if (driverName.length > 128) {
     return { ok: false, error: 'Nama Driver maksimal 128 karakter.', field: 'driver_name' };
@@ -430,8 +436,11 @@ export function upsertSuratJalanRegisterEntries(
 export function buildSuratJalanRecord(
   validated: {
     arrivalId?: string;
+    receivingId?: string;
+    arrivalTime?: string;
     sjNumber?: string;
     poNumber?: string;
+    poTargetQty?: number;
     tgl: string;
     supplier: string;
     noDoc: string;
@@ -444,15 +453,21 @@ export function buildSuratJalanRecord(
   existingRow?: any
 ): SuratJalanRecord {
   const existing = existingRow && typeof existingRow === 'object' ? existingRow : null;
-  const arrivalId = String(validated.arrivalId ?? existing?.arrivalId ?? '').trim();
+  const arrivalId = String(validated.arrivalId ?? validated.receivingId ?? existing?.arrivalId ?? existing?.receivingId ?? '').trim();
+  const receivingId = String(validated.receivingId ?? validated.arrivalId ?? existing?.receivingId ?? existing?.arrivalId ?? '').trim();
+  const arrivalTime = String(validated.arrivalTime ?? existing?.arrivalTime ?? '').trim();
+  const poTargetQty = Number(validated.poTargetQty ?? existing?.poTargetQty ?? 0);
   const sjNumber = String(validated.sjNumber ?? validated.noDoc ?? existing?.sjNumber ?? '').trim();
   const poNumber = String(validated.poNumber ?? validated.po_delivery_number ?? existing?.poNumber ?? '').trim();
   const record: SuratJalanRecord = {
     ...(existing || {}),
     id: existing && existing.id ? String(existing.id) : uid(),
     ...(arrivalId ? { arrivalId } : {}),
+    ...(receivingId ? { receivingId } : {}),
+    ...(arrivalTime ? { arrivalTime } : {}),
     ...(sjNumber ? { sjNumber } : {}),
     ...(poNumber ? { poNumber } : {}),
+    ...(Number.isFinite(poTargetQty) && poTargetQty > 0 ? { poTargetQty } : {}),
     tgl: validated.tgl,
     supplier: validated.supplier,
     noDoc: validated.noDoc,

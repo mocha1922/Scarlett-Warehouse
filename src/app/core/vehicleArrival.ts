@@ -1,4 +1,4 @@
-import { filterActiveRecords, stampCreateMetadata } from './auditTimestamp.ts';
+import { filterActiveRecords, formatWibDateTime, stampCreateMetadata } from './auditTimestamp.ts';
 import { isMasukAncanthoDone } from './cycleCountEngine.ts';
 import { datedKey, receiptKeyFor } from './documentDates.ts';
 import {
@@ -13,14 +13,24 @@ import { normBarcode, normLoc, normSku, parseDate, parseExpDate, uid } from '../
 
 export type ArrivalLineStatus = 'BELUM' | 'PARSIAL' | 'COCOK' | 'LEBIH';
 export type ArrivalStatus = 'MENUNGGU' | 'PROSES' | 'COCOK' | 'SELISIH' | 'SELESAI';
+export type SjDocumentStatus =
+  | 'SELESAI'
+  | 'SELESAI_ADMINISTRATIF'
+  | 'COCOK_SIAP_SUBMIT'
+  | 'PARSIAL'
+  | 'MENUNGGU'
+  | 'PERLU_PEMERIKSAAN';
+export type PoMatchStatus = 'BELUM' | 'PARSIAL' | 'COCOK' | 'SELISIH';
 
 export interface VehicleArrivalLineProgress {
   line: SuratJalanRecord;
   lineId: string;
   sjNumber: string;
   poNumber: string;
+  poTargetQty: number;
   expectedQty: number;
   receivedQty: number;
+  processedQty: number;
   remainingQty: number;
   variance: number;
   lineStatus: ArrivalLineStatus;
@@ -29,26 +39,53 @@ export interface VehicleArrivalLineProgress {
   hasAnyDone: boolean;
 }
 
+export interface PoCrossArrivalCumulative {
+  poNumber: string;
+  arrivalCount: number;
+  sjCount: number;
+  totalSjQty: number;
+  totalReceivedQty: number;
+  totalProcessedQty: number;
+  totalRemainingQty: number;
+  isMultiArrival: boolean;
+}
+
 export interface VehicleArrivalPoGroup {
   poNumber: string;
+  totalPoQty: number;
   totalExpectedQty: number;
   totalReceivedQty: number;
+  totalProcessedQty: number;
+  totalRemainingQty: number;
   variance: number;
+  poMatchStatus: PoMatchStatus;
+  poMatchLabel: string;
+  poMatchBadgeCls: string;
+  poCumulative?: PoCrossArrivalCumulative;
   lines: VehicleArrivalLineProgress[];
 }
 
 export interface VehicleArrivalSjGroup {
+  arrivalKey: string;
   sjNumber: string;
   datedDocKey: string;
+  sjInstanceKey: string;
   supplier: string;
   tgl: string;
   totalExpectedQty: number;
   totalReceivedQty: number;
+  totalProcessedQty: number;
+  totalRemainingQty: number;
   variance: number;
   allDone: boolean;
   hasAnyDone: boolean;
   matched: boolean;
   canSubmitDone: boolean;
+  sjDocStatus: SjDocumentStatus;
+  sjDocStatusLabel: string;
+  sjDocStatusBadgeCls: string;
+  receivingStatusLabel: string;
+  stockStatusLabel: string;
   forceCompleted: boolean;
   forceCompletedType?: 'ALREADY_RECEIVED' | 'WITHOUT_RECEIPT' | 'PARTIAL_RECEIPT';
   forceCompletedStatusLabel?: string;
@@ -59,9 +96,19 @@ export interface VehicleArrivalSjGroup {
   pos: VehicleArrivalPoGroup[];
 }
 
+export interface ArrivalSjStatusCounts {
+  selesai: number;
+  siapSubmit: number;
+  parsial: number;
+  menunggu: number;
+  perluPemeriksaan: number;
+}
+
 export interface VehicleArrivalSummary {
   arrivalKey: string;
   arrivalId: string;
+  receivingId: string;
+  arrivalTime: string;
   isLegacyGroup: boolean;
   tgl: string;
   vehiclePlate: string;
@@ -74,6 +121,8 @@ export interface VehicleArrivalSummary {
   totalLines: number;
   totalExpectedQty: number;
   totalReceivedQty: number;
+  totalProcessedQty: number;
+  totalRemainingQty: number;
   totalVariance: number;
   progressPct: number;
   completedLines: number;
@@ -81,6 +130,7 @@ export interface VehicleArrivalSummary {
   status: ArrivalStatus;
   statusLabel: string;
   statusBadgeCls: string;
+  sjStatusCounts: ArrivalSjStatusCounts;
   hasForceCompleted: boolean;
   canEdit: boolean;
   canSubmitAllDone: boolean;
@@ -95,6 +145,7 @@ export interface ArrivalDraftItemInput {
   sku: string;
   nama?: string;
   qty: number;
+  poTargetQty?: number;
 }
 
 export interface ArrivalDraftPoInput {
@@ -110,6 +161,8 @@ export interface ArrivalDraftSjInput {
 
 export interface VehicleArrivalDraftInput {
   arrivalId?: string;
+  receivingId?: string;
+  arrivalTime?: string;
   tgl: string;
   vehiclePlate: string;
   driverName: string;
@@ -117,6 +170,45 @@ export interface VehicleArrivalDraftInput {
   adminName: string;
   ket?: string;
   sjs: ArrivalDraftSjInput[];
+}
+
+export interface RepeatedSjCheckMatch {
+  sjNumber: string;
+  previousReceivingId: string;
+  previousTgl: string;
+  previousPlate: string;
+  previousPoNumbers: string[];
+  previousTotalQty: number;
+  previousReceivedQty: number;
+  previousStatusLabel: string;
+  sameDate: boolean;
+  samePlate: boolean;
+  exactLineOverlap: boolean;
+  classification: 'DIFFERENT_DELIVERY' | 'EXACT_DUPLICATE_CANDIDATE';
+  message: string;
+}
+
+export interface RepeatedArrivalInspection {
+  plateHistoryCount: number;
+  lastPlateArrival: {
+    receivingId: string;
+    tgl: string;
+    driverName: string;
+    supplier: string;
+    statusLabel: string;
+  } | null;
+  repeatedSjMatches: RepeatedSjCheckMatch[];
+  hasExactDuplicateWarning: boolean;
+}
+
+export function generateReceivingId(tglIso?: string, existingIds?: Set<string>): string {
+  const datePart = (parseDate(tglIso) || new Date().toISOString().slice(0, 10)).replace(/-/g, '');
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const suffix = uid().replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(-5).padStart(5, '0');
+    const candidate = `RCV-${datePart}-${suffix}`;
+    if (!existingIds || !existingIds.has(candidate)) return candidate;
+  }
+  return `RCV-${datePart}-${Date.now().toString(36).toUpperCase().slice(-6)}`;
 }
 
 export type VehicleArrivalDraftValidation =
@@ -154,11 +246,18 @@ export function getLinePoNumber(row: any): string {
 }
 
 export function getArrivalGroupKey(row: any): string {
-  const aid = String(row?.arrivalId || '').trim();
+  const aid = String(row?.arrivalId || row?.receivingId || '').trim();
   if (aid) return aid;
   const tgl = parseDate(row?.tgl) || String(row?.tgl || '').trim() || 'TANPA-TGL';
   const plate = normalizeVehiclePlate(row?.vehicle_plate_number || row?.noPlat || '') || 'TANPA-PLAT';
   return `legacy|${tgl}|${plate}`;
+}
+
+export function getDisplayReceivingId(arrivalKey: string, isLegacy: boolean, tgl: string): string {
+  if (!isLegacy && arrivalKey) return arrivalKey;
+  const datePart = (parseDate(tgl) || 'LEGACY').replace(/-/g, '');
+  const tail = arrivalKey.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(-6) || 'OLD';
+  return `LEG-${datePart}-${tail}`;
 }
 
 export function getArrivalStatusMeta(status: ArrivalStatus): { label: string; badgeCls: string } {
@@ -259,7 +358,8 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     }
   }
 
-  // Pass 2: fallback match by datedKey(noDoc) + SKU (plus optional poNumber / arrivalId hint)
+  // Pass 2: fallback match by datedKey(noDoc) + SKU (strictly respects Receiving ID / arrivalId when present;
+  // NEVER guesses blindly between two distinct arrivals that share the same SJ & date!)
   for (const r of deferredReceipts) {
     const skuKey = normSku(r?.sku || r?.barcode);
     if (!skuKey) continue;
@@ -267,16 +367,36 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     const dsKey = recDocKey ? JSON.stringify([recDocKey, skuKey]) : '';
     const candidates = dsKey ? linesByDocSku.get(dsKey) : undefined;
     if (candidates && candidates.length > 0) {
-      const rArrival = String(r?.arrivalId || '').trim();
+      const rArrival = String(r?.arrivalId || r?.receivingId || '').trim();
       const rPo = normalizeDocRef(r?.poNumber || (r?.po_delivery_number && r?.po_delivery_number !== r?.noDoc ? r?.po_delivery_number : ''));
+      const rPlate = normalizeVehiclePlate(r?.vehicle_plate_number || r?.noPlat || '');
       let pool = candidates;
       if (rArrival) {
         const byArr = pool.filter((c) => c.arrivalKey === rArrival);
-        if (byArr.length) pool = byArr;
+        if (byArr.length) {
+          pool = byArr;
+        } else {
+          // Receipt explicitly belongs to a different Receiving ID — never bleed into another arrival!
+          const list = unmatchedByArrival.get(rArrival) || [];
+          list.push(r);
+          unmatchedByArrival.set(rArrival, list);
+          continue;
+        }
       }
       if (rPo) {
         const byPo = pool.filter((c) => c.poNumber === rPo);
         if (byPo.length) pool = byPo;
+      }
+      // If multiple distinct arrivals still share this (SJ, date, SKU), narrow by plate; never mix across arrivals!
+      const distinctArrivalsInPool = new Set(pool.map((c) => c.arrivalKey));
+      if (distinctArrivalsInPool.size > 1 && rPlate) {
+        const byPlate = pool.filter((c) => arrivalMetaByKey.get(c.arrivalKey)?.plate === rPlate);
+        if (byPlate.length) pool = byPlate;
+      }
+      const remainingArrivals = new Set(pool.map((c) => c.arrivalKey));
+      if (remainingArrivals.size > 1) {
+        // Ambiguous across multiple arrivals on the same day without Receiving ID — do NOT silently mix quantities!
+        continue;
       }
       const qtyNum = Number(r.qty || 0);
       const chosen = pool.find((c) => c.receivedQty < Number(c.line.qty || 0)) || pool[pool.length - 1];
@@ -286,7 +406,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     }
 
     // Check if receipt references a known arrival or SJ document even though SKU wasn't listed on SJ
-    const rArrival = String(r?.arrivalId || '').trim();
+    const rArrival = String(r?.arrivalId || r?.receivingId || '').trim();
     if (rArrival && linesByArrival.has(rArrival)) {
       const list = unmatchedByArrival.get(rArrival) || [];
       list.push(r);
@@ -303,25 +423,40 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     }
   }
 
-  // Pass 3: plate-based matching for Stockkeeper manual Barang Masuk (with Nomor Plat, without No. Dokumen)
+  // Helper: identify arrivals already administratively closed or fully received & done before Pass 3
+  const isArrivalAlreadyClosed = (arrKey: string): boolean => {
+    const arrEntries = linesByArrival.get(arrKey) || [];
+    if (!arrEntries.length) return false;
+    return arrEntries.every((e) => {
+      if (e.line.forceCompleted === true) return true;
+      return e.receipts.length > 0 && e.receivedQty === Number(e.line.qty || 0) && e.receipts.every(isMasukAncanthoDone);
+    });
+  };
+
+  // Pass 3: plate-based matching for Stockkeeper manual Barang Masuk (with Nomor Plat, without No. Dokumen).
+  // STRICT ISOLATION RULES (prevents cross-arrival quantity mixing when same truck returns!):
+  //  - If receipt has arrivalId, match ONLY inside that exact arrivalId.
+  //  - Otherwise, NEVER match across different dates and NEVER match into an already-closed arrival.
+  //  - ONLY auto-match when there is EXACTLY ONE open arrival for that exact plate on that exact date!
   for (const r of plateFallbackReceipts) {
+    const rArrival = String(r?.arrivalId || r?.receivingId || '').trim();
     const rPlate = normalizeVehiclePlate(r?.vehicle_plate_number || r?.noPlat || '');
     const skuKey = normSku(r?.sku || r?.barcode);
-    if (!rPlate || !skuKey) continue;
-    const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
-    if (!candidateArrKeys.length) continue;
+    if (!skuKey) continue;
 
-    const rTgl = parseDate(r?.tgl) || String(r?.tgl || '').trim();
-    // Prefer exact same date; if none and only 1 arrival exists for this plate, match that arrival
-    const sameDateKeys = candidateArrKeys.filter((k) => arrivalMetaByKey.get(k)?.tgl === rTgl);
-    const matchedArrKey =
-      sameDateKeys.length === 1
-        ? sameDateKeys[0]
-        : sameDateKeys.length > 1
-          ? sameDateKeys[0]
-          : candidateArrKeys.length === 1
-            ? candidateArrKeys[0]
-            : '';
+    let matchedArrKey = '';
+    if (rArrival && linesByArrival.has(rArrival)) {
+      matchedArrKey = rArrival;
+    } else if (rPlate) {
+      const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
+      const rTgl = parseDate(r?.tgl) || String(r?.tgl || '').trim();
+      const sameDateOpenKeys = candidateArrKeys.filter(
+        (k) => arrivalMetaByKey.get(k)?.tgl === rTgl && !isArrivalAlreadyClosed(k)
+      );
+      if (sameDateOpenKeys.length === 1) {
+        matchedArrKey = sameDateOpenKeys[0];
+      }
+    }
     if (!matchedArrKey) continue;
 
     const arrEntries = linesByArrival.get(matchedArrKey) || [];
@@ -333,7 +468,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       continue;
     }
 
-    // Allocate across matching lines in order without double-counting
+    // Allocate across matching lines in order within this single arrival without double-counting
     let remaining = Number(r.qty || 0);
     for (let i = 0; i < skuLines.length && remaining > 0; i++) {
       const ln = skuLines[i];
@@ -352,8 +487,13 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
 
   for (const [arrivalKey, entries] of linesByArrival.entries()) {
     const first = entries[0].line;
-    const isLegacyGroup = !String(first.arrivalId || '').trim();
+    const isLegacyGroup = !String(first.arrivalId || first.receivingId || '').trim();
+    const receivingId = getDisplayReceivingId(arrivalKey, isLegacyGroup, first.tgl || '');
     const tgl = parseDate(first.tgl) || first.tgl || '';
+    const arrivalTime =
+      String(first.arrivalTime || '').trim() ||
+      String(first.created_at || first.tx_at || '').trim() ||
+      tgl;
     const vehiclePlate = normalizeVehiclePlate(first.vehicle_plate_number || first.noPlat || '');
     const driverName =
       entries.map((e) => e.line.driver_name || e.line.driver || '').find((v) => v.trim()) || '';
@@ -376,9 +516,18 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     let totalLines = 0;
     let totalExpectedQty = 0;
     let totalReceivedQty = 0;
+    let totalProcessedQty = 0;
+    let totalRemainingQty = 0;
     let completedLines = 0;
     let doneLines = 0;
     const readySjDocKeys: string[] = [];
+    const sjStatusCounts: ArrivalSjStatusCounts = {
+      selesai: 0,
+      siapSubmit: 0,
+      parsial: 0,
+      menunggu: 0,
+      perluPemeriksaan: 0,
+    };
 
     for (const [sjNumber, sjEntries] of sjMap.entries()) {
       const poMap = new Map<string, LineEntry[]>();
@@ -391,20 +540,32 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       const pos: VehicleArrivalPoGroup[] = [];
       let sjExpected = 0;
       let sjReceived = 0;
+      let sjProcessed = 0;
+      let sjRemaining = 0;
       let sjAllLinesMatched = true;
       let sjAllDone = true;
       let sjHasAnyDone = false;
       let sjHasAnyPendingReceipt = false;
+      let sjHasOverReceipt = false;
       const sjSuppliers = new Set<string>();
 
       for (const [poNumber, poEntries] of poMap.entries()) {
+        let poTargetTotal = 0;
         let poExpected = 0;
         let poReceived = 0;
+        let poProcessed = 0;
+        let poRemaining = 0;
+        let poHasOver = false;
+        let poAllMatched = true;
         const lineProgresses: VehicleArrivalLineProgress[] = [];
 
         for (const e of poEntries) {
           const expectedQty = Number(e.line.qty || 0);
+          const poTargetQty = Number(e.line.poTargetQty || 0) > 0 ? Number(e.line.poTargetQty) : expectedQty;
           const receivedQty = e.receivedQty;
+          const processedQty = e.receipts
+            .filter(isMasukAncanthoDone)
+            .reduce((sum, r) => sum + Number(r.qty || 0), 0);
           const remainingQty = Math.max(0, expectedQty - receivedQty);
           const variance = receivedQty - expectedQty;
           const lineStatus: ArrivalLineStatus =
@@ -425,12 +586,22 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
 
           if (lineStatus === 'COCOK') completedLines++;
           if (lineStatus === 'COCOK' && allReceiptsDone) doneLines++;
-          if (lineStatus !== 'COCOK') sjAllLinesMatched = false;
+          if (lineStatus !== 'COCOK') {
+            sjAllLinesMatched = false;
+            poAllMatched = false;
+          }
+          if (lineStatus === 'LEBIH') {
+            sjHasOverReceipt = true;
+            poHasOver = true;
+          }
           if (!allReceiptsDone || lineStatus !== 'COCOK') sjAllDone = false;
           if (hasAnyDone) sjHasAnyDone = true;
 
+          poTargetTotal += poTargetQty;
           poExpected += expectedQty;
           poReceived += receivedQty;
+          poProcessed += processedQty;
+          poRemaining += remainingQty;
           totalLines++;
 
           lineProgresses.push({
@@ -438,8 +609,10 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
             lineId: e.line.id,
             sjNumber,
             poNumber,
+            poTargetQty,
             expectedQty,
             receivedQty,
+            processedQty,
             remainingQty,
             variance,
             lineStatus,
@@ -449,19 +622,52 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
           });
         }
 
+        const poMatchStatus: PoMatchStatus = poAllMatched
+          ? 'COCOK'
+          : poHasOver
+            ? 'SELISIH'
+            : poReceived > 0
+              ? 'PARSIAL'
+              : 'BELUM';
+        const poMatchLabel =
+          poMatchStatus === 'COCOK'
+            ? 'PO Cocok'
+            : poMatchStatus === 'SELISIH'
+              ? 'PO Selisih'
+              : poMatchStatus === 'PARSIAL'
+                ? 'PO Parsial'
+                : 'PO Menunggu';
+        const poMatchBadgeCls =
+          poMatchStatus === 'COCOK'
+            ? 'badge-ok'
+            : poMatchStatus === 'SELISIH'
+              ? 'badge-err'
+              : poMatchStatus === 'PARSIAL'
+                ? 'badge-info'
+                : 'badge-muted';
+
         totalPo++;
         sjExpected += poExpected;
         sjReceived += poReceived;
+        sjProcessed += poProcessed;
+        sjRemaining += poRemaining;
         pos.push({
           poNumber,
+          totalPoQty: poTargetTotal,
           totalExpectedQty: poExpected,
           totalReceivedQty: poReceived,
+          totalProcessedQty: poProcessed,
+          totalRemainingQty: poRemaining,
           variance: poReceived - poExpected,
+          poMatchStatus,
+          poMatchLabel,
+          poMatchBadgeCls,
           lines: lineProgresses,
         });
       }
 
       const sjDocKey = datedKey({ noDoc: sjNumber, tgl: sjEntries[0].line.tgl || tgl });
+      const sjInstanceKey = `${arrivalKey}::${sjDocKey}`;
       const unmatchedForSj = (unmatchedByArrival.get(arrivalKey) || []).filter(
         (r) => resolveReceiptKey(r) === sjDocKey
       );
@@ -474,21 +680,86 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       const canSubmitDone = !sjForceCompleted && matched && sjHasAnyPendingReceipt;
       if (canSubmitDone && sjDocKey) readySjDocKeys.push(sjDocKey);
 
+      // Compute independent multi-dimension status for THIS SJ
+      let sjDocStatus: SjDocumentStatus;
+      let sjDocStatusLabel: string;
+      let sjDocStatusBadgeCls: string;
+      if (sjForceCompleted) {
+        sjDocStatus = 'SELESAI_ADMINISTRATIF';
+        sjDocStatusLabel = String(forceMetaLine?.forceCompletedStatusLabel || 'Selesai Administratif');
+        sjDocStatusBadgeCls = forceMetaLine?.forceCompletedType === 'ALREADY_RECEIVED' ? 'badge-info' : 'badge-warn';
+        sjStatusCounts.selesai++;
+      } else if (effectiveAllDone) {
+        sjDocStatus = 'SELESAI';
+        sjDocStatusLabel = 'Selesai';
+        sjDocStatusBadgeCls = 'badge-ok';
+        sjStatusCounts.selesai++;
+      } else if (canSubmitDone) {
+        sjDocStatus = 'COCOK_SIAP_SUBMIT';
+        sjDocStatusLabel = 'Cocok · Siap Submit';
+        sjDocStatusBadgeCls = 'badge-ok';
+        sjStatusCounts.siapSubmit++;
+      } else if (supplierConflict || sjHasOverReceipt || unmatchedForSj.length > 0) {
+        sjDocStatus = 'PERLU_PEMERIKSAAN';
+        sjDocStatusLabel = supplierConflict ? 'Perlu Pemeriksaan (Supplier)' : 'Perlu Pemeriksaan (Selisih)';
+        sjDocStatusBadgeCls = 'badge-err';
+        sjStatusCounts.perluPemeriksaan++;
+      } else if (sjReceived > 0) {
+        sjDocStatus = 'PARSIAL';
+        sjDocStatusLabel = 'Parsial';
+        sjDocStatusBadgeCls = 'badge-info';
+        sjStatusCounts.parsial++;
+      } else {
+        sjDocStatus = 'MENUNGGU';
+        sjDocStatusLabel = 'Menunggu Penerimaan';
+        sjDocStatusBadgeCls = 'badge-muted';
+        sjStatusCounts.menunggu++;
+      }
+
+      const receivingStatusLabel =
+        sjReceived <= 0
+          ? 'Belum Diterima'
+          : sjHasOverReceipt
+            ? 'Lebih Terima'
+            : sjRemaining === 0
+              ? 'Diterima Lengkap'
+              : 'Diterima Parsial';
+
+      const stockStatusLabel =
+        sjForceCompleted && sjReceived <= 0
+          ? 'Ditutup Tanpa Stok'
+          : sjReceived <= 0
+            ? 'Belum Masuk Stok'
+            : sjRemaining === 0 && !sjHasOverReceipt
+              ? 'Masuk Stok Penuh'
+              : 'Masuk Stok Aktual (' + sjReceived + ')';
+
       totalExpectedQty += sjExpected;
       totalReceivedQty += sjReceived;
+      totalProcessedQty += sjProcessed;
+      totalRemainingQty += sjRemaining;
 
       sjs.push({
+        arrivalKey,
         sjNumber,
         datedDocKey: sjDocKey,
+        sjInstanceKey,
         supplier: sjEntries[0].line.supplier || '',
         tgl: sjEntries[0].line.tgl || tgl,
         totalExpectedQty: sjExpected,
         totalReceivedQty: sjReceived,
+        totalProcessedQty: sjProcessed,
+        totalRemainingQty: sjRemaining,
         variance: sjReceived - sjExpected,
         allDone: effectiveAllDone,
         hasAnyDone: effectiveHasAnyDone,
         matched,
         canSubmitDone,
+        sjDocStatus,
+        sjDocStatusLabel,
+        sjDocStatusBadgeCls,
+        receivingStatusLabel,
+        stockStatusLabel,
         forceCompleted: sjForceCompleted,
         ...(forceMetaLine?.forceCompletedType ? { forceCompletedType: forceMetaLine.forceCompletedType } : {}),
         ...(forceMetaLine?.forceCompletedStatusLabel ? { forceCompletedStatusLabel: forceMetaLine.forceCompletedStatusLabel } : {}),
@@ -517,9 +788,9 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       status = 'SELESAI';
     } else if (allSjsMatched) {
       status = 'COCOK';
-    } else if (totalReceivedQty === 0 && unmatchedReceipts.length === 0) {
+    } else if (totalReceivedQty === 0 && unmatchedReceipts.length === 0 && sjStatusCounts.selesai === 0) {
       status = 'MENUNGGU';
-    } else if (hasOverReceipt || unmatchedReceipts.length > 0) {
+    } else if (hasOverReceipt || unmatchedReceipts.length > 0 || sjStatusCounts.perluPemeriksaan > 0) {
       status = 'SELISIH';
     } else {
       status = 'PROSES';
@@ -534,6 +805,8 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     summaries.push({
       arrivalKey,
       arrivalId: isLegacyGroup ? '' : arrivalKey,
+      receivingId,
+      arrivalTime,
       isLegacyGroup,
       tgl,
       vehiclePlate,
@@ -546,6 +819,8 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       totalLines,
       totalExpectedQty,
       totalReceivedQty,
+      totalProcessedQty,
+      totalRemainingQty,
       totalVariance: totalReceivedQty - totalExpectedQty,
       progressPct,
       completedLines,
@@ -553,6 +828,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       status,
       statusLabel: effectiveStatusLabel,
       statusBadgeCls: meta.badgeCls,
+      sjStatusCounts,
       hasForceCompleted,
       canEdit: !sjs.every((sj) => sj.hasAnyDone),
       canSubmitAllDone: readySjDocKeys.length > 0,
@@ -560,6 +836,60 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       sjs,
       unmatchedReceipts,
     });
+  }
+
+  // Compute cross-arrival cumulative PO progress WITHOUT merging separate arrivals!
+  const poAggMap = new Map<
+    string,
+    {
+      arrivals: Set<string>;
+      sjCount: number;
+      totalSjQty: number;
+      totalReceivedQty: number;
+      totalProcessedQty: number;
+      totalRemainingQty: number;
+    }
+  >();
+  for (const arr of summaries) {
+    for (const sj of arr.sjs) {
+      for (const po of sj.pos) {
+        if (!po.poNumber) continue;
+        const agg = poAggMap.get(po.poNumber) || {
+          arrivals: new Set<string>(),
+          sjCount: 0,
+          totalSjQty: 0,
+          totalReceivedQty: 0,
+          totalProcessedQty: 0,
+          totalRemainingQty: 0,
+        };
+        agg.arrivals.add(arr.arrivalKey);
+        agg.sjCount += 1;
+        agg.totalSjQty += po.totalExpectedQty;
+        agg.totalReceivedQty += po.totalReceivedQty;
+        agg.totalProcessedQty += po.totalProcessedQty;
+        agg.totalRemainingQty += po.totalRemainingQty;
+        poAggMap.set(po.poNumber, agg);
+      }
+    }
+  }
+  for (const arr of summaries) {
+    for (const sj of arr.sjs) {
+      for (const po of sj.pos) {
+        const agg = poAggMap.get(po.poNumber);
+        if (agg) {
+          po.poCumulative = {
+            poNumber: po.poNumber,
+            arrivalCount: agg.arrivals.size,
+            sjCount: agg.sjCount,
+            totalSjQty: agg.totalSjQty,
+            totalReceivedQty: agg.totalReceivedQty,
+            totalProcessedQty: agg.totalProcessedQty,
+            totalRemainingQty: agg.totalRemainingQty,
+            isMultiArrival: agg.arrivals.size > 1 || agg.sjCount > 1,
+          };
+        }
+      }
+    }
   }
 
   const statusOrder: Record<ArrivalStatus, number> = {
@@ -608,19 +938,29 @@ export function validateVehicleArrivalDraft(
     if (b) masterByBarcode.set(b, m);
   }
 
-  const arrivalId = String(draft.arrivalId || '').trim() || `arr_${uid()}`;
   const activeExisting = filterActiveRecords(existingRegisterRaw);
-  const otherRegister = activeExisting.filter((r) => getArrivalGroupKey(r) !== arrivalId);
+  const existingArrivalIds = new Set(activeExisting.map((r) => String(r.arrivalId || r.receivingId || '').trim()).filter(Boolean));
+  const isEditingExisting = Boolean(String(draft.arrivalId || draft.receivingId || '').trim()) && existingArrivalIds.has(String(draft.arrivalId || draft.receivingId || '').trim());
+  const arrivalId =
+    String(draft.arrivalId || draft.receivingId || '').trim() ||
+    generateReceivingId(tgl, existingArrivalIds);
+  const arrivalTime = String(draft.arrivalTime || '').trim() || (formatWibDateTime() + ' WIB');
   const existingById = new Map<string, any>(
     activeExisting
       .filter((r) => getArrivalGroupKey(r) === arrivalId && r.id)
       .map((r) => [String(r.id), r])
   );
-  const resolveExisting = receiptKeyFor(activeExisting);
-  const doneDocKeys = new Set(
-    filterActiveRecords(existingMasukRaw).filter(isMasukAncanthoDone).map(resolveExisting)
-  );
-  const otherDocKeys = new Set(otherRegister.map(datedKey).filter(Boolean));
+  // Only lock SJs already marked Done / ForceCompleted inside THIS SAME arrival when editing
+  const sameArrivalLockedSjs = new Set<string>();
+  if (isEditingExisting) {
+    const existingArrivals = buildVehicleArrivals(existingRegisterRaw, existingMasukRaw);
+    const currentArr = existingArrivals.find((a) => a.arrivalKey === arrivalId);
+    if (currentArr) {
+      for (const sj of currentArr.sjs) {
+        if (sj.hasAnyDone || sj.forceCompleted) sameArrivalLockedSjs.add(normalizeDocRef(sj.sjNumber));
+      }
+    }
+  }
 
   const records: SuratJalanRecord[] = [];
   const seenSj = new Set<string>();
@@ -636,21 +976,16 @@ export function validateVehicleArrivalDraft(
       return { ok: false, error: `Nomor Surat Jalan (SJ #${si + 1}) wajib diisi.` };
     }
     if (seenSj.has(sjNumber)) {
-      return { ok: false, error: `Nomor Surat Jalan "${sjNumber}" duplikat di dalam kedatangan mobil ini.` };
+      return { ok: false, error: `Nomor Surat Jalan "${sjNumber}" duplikat di dalam kedatangan mobil ini. Tambahkan PO lain di dalam blok SJ yang sama.` };
     }
     seenSj.add(sjNumber);
 
-    const sjDocKey = datedKey({ noDoc: sjNumber, tgl });
-    if (otherDocKeys.has(sjDocKey)) {
+    // IMPORTANT: Never reject a reused plate or SJ number from a DIFFERENT arrival!
+    // Only block editing an SJ that is already Done/Locked inside this same Receiving ID.
+    if (isEditingExisting && sameArrivalLockedSjs.has(sjNumber)) {
       return {
         ok: false,
-        error: `Nomor SJ "${sjNumber}" pada tanggal ${tgl} sudah terdaftar di kedatangan mobil lain.`,
-      };
-    }
-    if (doneDocKeys.has(sjDocKey)) {
-      return {
-        ok: false,
-        error: `Surat Jalan "${sjNumber}" sudah berstatus Done dan tidak dapat diubah.`,
+        error: `Surat Jalan "${sjNumber}" pada kedatangan ${arrivalId} sudah selesai/terkunci dan tidak dapat diubah.`,
       };
     }
 
@@ -718,8 +1053,11 @@ export function validateVehicleArrivalDraft(
         const built = buildSuratJalanRecord(
           {
             arrivalId,
+            receivingId: arrivalId,
+            arrivalTime,
             sjNumber,
             poNumber,
+            poTargetQty: Number(it.poTargetQty || 0) > 0 ? Number(it.poTargetQty) : undefined,
             tgl: headerRes.data.tgl,
             supplier: headerRes.data.supplier,
             noDoc: headerRes.data.noDoc,
@@ -751,6 +1089,109 @@ export function validateVehicleArrivalDraft(
       lineCount: records.length,
       totalQty,
     },
+  };
+}
+
+/**
+ * Inspect whether the vehicle plate or any SJ number in a draft has appeared in
+ * previous arrivals. Never rejects or auto-merges: classifies each match as either
+ * a safe separate/follow-up arrival or an exact duplicate candidate requiring review.
+ */
+export function inspectRepeatedSjMatches(
+  draft: VehicleArrivalDraftInput,
+  existingRegisterRaw: any[],
+  existingMasukRaw: any[],
+  masterRowsRaw?: any[]
+): RepeatedArrivalInspection {
+  const existingArrivals = buildVehicleArrivals(existingRegisterRaw, existingMasukRaw);
+  const currentEditKey = String(draft.arrivalId || draft.receivingId || '').trim();
+  const otherArrivals = existingArrivals.filter((a) => !currentEditKey || a.arrivalKey !== currentEditKey);
+  const normPlateVal = normalizeVehiclePlate(draft.vehiclePlate);
+  const draftTgl = parseDate(draft.tgl) || String(draft.tgl || '').trim();
+
+  const plateArrivals = normPlateVal ? otherArrivals.filter((a) => a.vehiclePlate === normPlateVal) : [];
+  const lastPlate = plateArrivals[0] || null;
+
+  const masterByCode = new Map<string, string>();
+  if (Array.isArray(masterRowsRaw)) {
+    for (const m of filterActiveRecords(masterRowsRaw)) {
+      const s = normSku(m.sku);
+      const b = normBarcode(m.barcode);
+      if (s) masterByCode.set(s, s);
+      if (b && s) masterByCode.set(b, s);
+    }
+  }
+
+  const repeatedSjMatches: RepeatedSjCheckMatch[] = [];
+  for (const sjDraft of draft.sjs || []) {
+    const sjNo = normalizeDocRef(sjDraft.sjNumber);
+    if (!sjNo) continue;
+
+    // Build draft signature lines: (PO, SKU, Qty)
+    const draftLineSigs = new Set<string>();
+    for (const po of sjDraft.pos || []) {
+      const poNo = normalizeDocRef(po.poNumber);
+      for (const it of po.items || []) {
+        const raw = String(it.sku || it.barcode || '').trim();
+        const sku = masterByCode.get(normSku(raw)) || masterByCode.get(normBarcode(raw)) || normSku(raw);
+        const qty = Number(it.qty || 0);
+        if (sku && qty > 0) {
+          draftLineSigs.add(`${poNo}|${sku}|${qty}`);
+        }
+      }
+    }
+
+    for (const arr of otherArrivals) {
+      for (const prevSj of arr.sjs) {
+        if (normalizeDocRef(prevSj.sjNumber) !== sjNo) continue;
+        const prevPos = prevSj.pos.map((p) => p.poNumber).filter(Boolean);
+        const prevLineSigs = new Set<string>();
+        for (const p of prevSj.pos) {
+          for (const ln of p.lines) {
+            prevLineSigs.add(`${normalizeDocRef(p.poNumber)}|${normSku(ln.line.sku)}|${ln.expectedQty}`);
+          }
+        }
+        const sameDate = Boolean(draftTgl && prevSj.tgl === draftTgl);
+        const samePlate = Boolean(normPlateVal && arr.vehiclePlate === normPlateVal);
+        const exactLineOverlap =
+          draftLineSigs.size > 0 &&
+          [...draftLineSigs].some((sig) => prevLineSigs.has(sig));
+
+        const isExactCandidate = exactLineOverlap && (sameDate || samePlate);
+        repeatedSjMatches.push({
+          sjNumber: sjNo,
+          previousReceivingId: arr.receivingId,
+          previousTgl: prevSj.tgl,
+          previousPlate: arr.vehiclePlate,
+          previousPoNumbers: prevPos,
+          previousTotalQty: prevSj.totalExpectedQty,
+          previousReceivedQty: prevSj.totalReceivedQty,
+          previousStatusLabel: prevSj.sjDocStatusLabel,
+          sameDate,
+          samePlate,
+          exactLineOverlap,
+          classification: isExactCandidate ? 'EXACT_DUPLICATE_CANDIDATE' : 'DIFFERENT_DELIVERY',
+          message: isExactCandidate
+            ? `Peringatan: No. SJ ${sjNo} dengan rincian PO/SKU/Qty identik sudah ada pada kedatangan ${arr.receivingId} (${prevSj.tgl}, Plat ${arr.vehiclePlate}, status: ${prevSj.sjDocStatusLabel}). Periksa apakah ini duplikat atau pengiriman terpisah.`
+            : `Info: No. SJ ${sjNo} pernah dipakai pada kedatangan berbeda (${arr.receivingId}, ${prevSj.tgl}, Plat ${arr.vehiclePlate}) dengan rincian berbeda — akan disimpan terpisah dengan Receiving ID baru.`,
+        });
+      }
+    }
+  }
+
+  return {
+    plateHistoryCount: plateArrivals.length,
+    lastPlateArrival: lastPlate
+      ? {
+          receivingId: lastPlate.receivingId,
+          tgl: lastPlate.tgl,
+          driverName: lastPlate.driverName,
+          supplier: lastPlate.suppliers[0] || '',
+          statusLabel: lastPlate.statusLabel,
+        }
+      : null,
+    repeatedSjMatches,
+    hasExactDuplicateWarning: repeatedSjMatches.some((m) => m.classification === 'EXACT_DUPLICATE_CANDIDATE'),
   };
 }
 
@@ -805,19 +1246,18 @@ export function buildUnregisteredPlateRecaps(
   const activeMasuk = filterActiveRecords(masukRaw);
   const resolveReceiptKey = receiptKeyFor(activeRegister);
 
-  const registeredPlatesByDate = new Set<string>();
-  const registeredArrivalsByPlate = new Map<string, Set<string>>();
+  const openArrivalsByDatePlate = new Map<string, Set<string>>();
   const registeredDocKeys = new Set<string>();
-  for (const r of activeRegister) {
-    const plate = normalizeVehiclePlate(r.vehicle_plate_number || r.noPlat || '');
-    const tgl = parseDate(r.tgl) || String(r.tgl || '').trim();
-    if (plate) {
-      registeredPlatesByDate.add(`${tgl}|${plate}`);
-      if (!registeredArrivalsByPlate.has(plate)) registeredArrivalsByPlate.set(plate, new Set());
-      registeredArrivalsByPlate.get(plate)!.add(getArrivalGroupKey(r));
+  const builtArrivals = buildVehicleArrivals(inboundRegisterRaw, masukRaw);
+  for (const arr of builtArrivals) {
+    if (arr.vehiclePlate && arr.status !== 'SELESAI') {
+      const key = `${arr.tgl}|${arr.vehiclePlate}`;
+      if (!openArrivalsByDatePlate.has(key)) openArrivalsByDatePlate.set(key, new Set());
+      openArrivalsByDatePlate.get(key)!.add(arr.arrivalKey);
     }
-    const dk = datedKey(r);
-    if (dk) registeredDocKeys.add(dk);
+    for (const sj of arr.sjs) {
+      if (sj.datedDocKey) registeredDocKeys.add(sj.datedDocKey);
+    }
   }
 
   const groups = new Map<string, UnregisteredPlateRecap>();
@@ -826,14 +1266,11 @@ export function buildUnregisteredPlateRecaps(
     if (!plate) continue;
     const tgl = parseDate(row?.tgl) || String(row?.tgl || '').trim();
     const recDocKey = resolveReceiptKey(row);
-    // Skip rows already matched to an existing Surat Jalan document or registered plate on the same date / unique plate
+    // Skip rows already matched to an existing Surat Jalan line/document or uniquely matched to 1 open arrival on the exact same date
     if (row.inboundLineId) continue;
+    if (row.arrivalId && builtArrivals.some((a) => a.arrivalKey === row.arrivalId)) continue;
     if (recDocKey && registeredDocKeys.has(recDocKey)) continue;
-    if (
-      !recDocKey &&
-      (registeredPlatesByDate.has(`${tgl}|${plate}`) ||
-        (registeredArrivalsByPlate.get(plate)?.size || 0) === 1)
-    ) {
+    if (!recDocKey && (openArrivalsByDatePlate.get(`${tgl}|${plate}`)?.size || 0) === 1) {
       continue;
     }
 

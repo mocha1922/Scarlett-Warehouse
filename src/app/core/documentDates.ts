@@ -28,3 +28,62 @@ export function receiptKeyFor(register: any[]) {
     return single.get(number) || datedKey(row);
   };
 }
+
+/**
+ * Compute an arrival-scoped document key when the same (SJ, date) appears across
+ * multiple distinct vehicle arrivals (Receiving IDs). When only one arrival has
+ * that (SJ, date), returns the standard datedKey for 100% legacy compatibility.
+ */
+export function multiArrivalDocKeysFrom(register: any[]): Set<string> {
+  const arrivalsPerDoc = new Map<string, Set<string>>();
+  for (const row of register) {
+    if (!row || row.deleted_at) continue;
+    const dk = datedKey(row);
+    if (!dk) continue;
+    const aid = String(row.arrivalId || row.receivingId || '').trim() || '__legacy__';
+    if (!arrivalsPerDoc.has(dk)) arrivalsPerDoc.set(dk, new Set());
+    arrivalsPerDoc.get(dk)!.add(aid);
+  }
+  const multi = new Set<string>();
+  for (const [dk, set] of arrivalsPerDoc.entries()) {
+    if (set.size > 1) multi.add(dk);
+  }
+  return multi;
+}
+
+export function arrivalScopedDocKey(row: any, multiDocKeys?: Set<string>): string {
+  const dk = datedKey(row);
+  if (!dk) return '';
+  const aid = String(row?.arrivalId || row?.receivingId || '').trim();
+  if (aid && multiDocKeys?.has(dk)) {
+    const parsed = JSON.parse(dk);
+    return JSON.stringify([parsed[0], parsed[1], aid]);
+  }
+  return dk;
+}
+
+export function extractBaseDatedKey(scopedKey: string): string {
+  if (!scopedKey) return '';
+  try {
+    const arr = JSON.parse(scopedKey);
+    if (Array.isArray(arr) && arr.length >= 2) {
+      return JSON.stringify([arr[0], arr[1]]);
+    }
+  } catch {
+    // ignore
+  }
+  return scopedKey;
+}
+
+export function extractArrivalIdFromScopedKey(scopedKey: string): string {
+  if (!scopedKey) return '';
+  try {
+    const arr = JSON.parse(scopedKey);
+    if (Array.isArray(arr) && arr.length >= 3 && typeof arr[2] === 'string') {
+      return arr[2];
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}

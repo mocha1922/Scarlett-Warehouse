@@ -39,6 +39,7 @@ export interface ForceCompleteVerifiedReceipt {
 }
 
 export interface ForceCompleteSnapshot {
+  receivingId?: string;
   sjNumber: string;
   poNumbers: string[];
   previousStatus: string;
@@ -61,6 +62,7 @@ export interface ForceCompleteSnapshot {
 
 export interface ForceCompleteInspection {
   warehouseId: string;
+  receivingId?: string;
   docKey: string;
   sjNumber: string;
   tgl: string;
@@ -87,6 +89,7 @@ export interface ForceCompleteInspection {
 }
 
 export interface ForceCompleteExecutionOptions {
+  arrivalId?: string;
   superAdminName: string;
   superAdminEmail: string;
   reason: string;
@@ -218,7 +221,8 @@ interface InternalMatchState {
 
 function analyzeTargetSuratJalan(
   whData: Record<string, unknown>,
-  docKey: string
+  docKey: string,
+  arrivalIdFilter?: string
 ): InternalMatchState | null {
   const allRegister = (Array.isArray(whData.inboundRegister) ? whData.inboundRegister : []).filter(
     (r): r is Record<string, unknown> => isObj(r) && !r.deleted_at
@@ -227,7 +231,12 @@ function analyzeTargetSuratJalan(
     (r): r is Record<string, unknown> => isObj(r) && !r.deleted_at
   );
 
-  const targetRegisterRows = allRegister.filter((r) => datedKey(r) === docKey);
+  const cleanArrivalFilter = String(arrivalIdFilter ?? '').trim();
+  const targetRegisterRows = allRegister.filter((r) => {
+    if (datedKey(r) !== docKey) return false;
+    if (cleanArrivalFilter && getArrivalKey(r) !== cleanArrivalFilter) return false;
+    return true;
+  });
   if (!targetRegisterRows.length) return null;
 
   const resolveReceipt = receiptKeyFor(allRegister);
@@ -314,7 +323,7 @@ function analyzeTargetSuratJalan(
     }
   }
 
-  // Pass 2: datedKey(noDoc) + SKU match
+  // Pass 2: datedKey(noDoc) + SKU match (respects Receiving ID / arrivalId strictly)
   for (const m of deferred) {
     const skuKey = normSku(m.sku || m.barcode);
     if (!skuKey) continue;
@@ -322,19 +331,26 @@ function analyzeTargetSuratJalan(
     const dsKey = recDocKey ? JSON.stringify([recDocKey, skuKey]) : '';
     const candidates = dsKey ? linesByDocSku.get(dsKey) : undefined;
     if (candidates && candidates.length > 0) {
-      const rArr = String(m.arrivalId ?? '').trim();
+      const rArr = String(m.arrivalId ?? m.receivingId ?? '').trim();
       const rPo = normRef(
         m.poNumber || (m.po_delivery_number && m.po_delivery_number !== m.noDoc ? m.po_delivery_number : '')
       );
+      const rPlate = normPlate(m.vehicle_plate_number || m.noPlat || '');
       let pool = candidates;
       if (rArr) {
         const byArr = pool.filter((c) => c.arrivalKey === rArr);
         if (byArr.length) pool = byArr;
+        else continue;
       }
       if (rPo) {
         const byPo = pool.filter((c) => c.poNumber === rPo);
         if (byPo.length) pool = byPo;
       }
+      if (new Set(pool.map((c) => c.arrivalKey)).size > 1 && rPlate) {
+        const byPlate = pool.filter((c) => arrivalMetaByKey.get(c.arrivalKey)?.plate === rPlate);
+        if (byPlate.length) pool = byPlate;
+      }
+      if (new Set(pool.map((c) => c.arrivalKey)).size > 1) continue;
       const q = Number(m.qty || 0);
       const chosen = pool.find((c) => c.receivedQty < c.expectedQty) || pool[pool.length - 1];
       chosen.receivedQty += q;
@@ -346,21 +362,33 @@ function analyzeTargetSuratJalan(
     }
   }
 
-  // Pass 3: plate-based matching (Stockkeeper manual input with vehicle plate & empty noDoc)
+  const isArrivalClosed = (arrKey: string): boolean => {
+    const slots = linesByArrival.get(arrKey) || [];
+    if (!slots.length) return false;
+    return slots.every(
+      (s) =>
+        s.row.forceCompleted === true ||
+        (s.receipts.length > 0 && s.receivedQty === s.expectedQty && s.receipts.every((e) => isReceiptDone(e.row)))
+    );
+  };
+
+  // Pass 3: plate-based matching (strict same-date & single open arrival — never bleeds across arrivals!)
   for (const m of plateFallback) {
+    const rArr = String(m.arrivalId ?? m.receivingId ?? '').trim();
     const rPlate = normPlate(m.vehicle_plate_number || m.noPlat || '');
     const skuKey = normSku(m.sku || m.barcode);
-    if (!rPlate || !skuKey) continue;
-    const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
-    if (!candidateArrKeys.length) continue;
-    const rTgl = parseDate(m.tgl) || String(m.tgl ?? '').trim();
-    const sameDateKeys = candidateArrKeys.filter((k) => arrivalMetaByKey.get(k)?.tgl === rTgl);
-    const matchedArrKey =
-      sameDateKeys.length >= 1
-        ? sameDateKeys[0]
-        : candidateArrKeys.length === 1
-          ? candidateArrKeys[0]
-          : '';
+    if (!skuKey) continue;
+    let matchedArrKey = '';
+    if (rArr && linesByArrival.has(rArr)) {
+      matchedArrKey = rArr;
+    } else if (rPlate) {
+      const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
+      const rTgl = parseDate(m.tgl) || String(m.tgl ?? '').trim();
+      const sameDateOpen = candidateArrKeys.filter(
+        (k) => arrivalMetaByKey.get(k)?.tgl === rTgl && !isArrivalClosed(k)
+      );
+      if (sameDateOpen.length === 1) matchedArrKey = sameDateOpen[0];
+    }
     if (!matchedArrKey) continue;
 
     const arrSlots = (linesByArrival.get(matchedArrKey) || []).filter((s) => s.skuKey === skuKey);
@@ -532,10 +560,14 @@ function analyzeTargetSuratJalan(
 export function inspectSuratJalanForForceComplete(
   whData: Record<string, unknown>,
   warehouseId: string,
-  docKey: string
+  docKey: string,
+  arrivalIdFilter?: string
 ): ForceCompleteInspection | null {
-  const analysis = analyzeTargetSuratJalan(whData, docKey);
+  const analysis = analyzeTargetSuratJalan(whData, docKey, arrivalIdFilter);
   if (!analysis) return null;
+
+  const firstReg = analysis.targetRegisterRows[0];
+  const receivingId = String(firstReg?.receivingId || firstReg?.arrivalId || getArrivalKey(firstReg) || '');
 
   const qtyPo = analysis.lineSummaries.reduce((sum, l) => sum + l.qtyPo, 0);
   const qtySj = analysis.lineSummaries.reduce((sum, l) => sum + l.qtySj, 0);
@@ -555,6 +587,7 @@ export function inspectSuratJalanForForceComplete(
 
   return {
     warehouseId,
+    receivingId,
     docKey,
     sjNumber: analysis.sjNumber,
     tgl: analysis.tgl,
@@ -647,8 +680,8 @@ export function executeForceCompleteSuratJalan(
     };
   }
 
-  const inspection = inspectSuratJalanForForceComplete(whData, warehouseId, docKey);
-  const analysis = analyzeTargetSuratJalan(whData, docKey);
+  const inspection = inspectSuratJalanForForceComplete(whData, warehouseId, docKey, opts.arrivalId);
+  const analysis = analyzeTargetSuratJalan(whData, docKey, opts.arrivalId);
   if (!inspection || !analysis) {
     return {
       ok: false,
@@ -684,6 +717,7 @@ export function executeForceCompleteSuratJalan(
   const superAdminEmail = String(opts.superAdminEmail || '').trim().slice(0, 160);
 
   const snapshot: ForceCompleteSnapshot = {
+    receivingId: inspection.receivingId,
     sjNumber: inspection.sjNumber,
     poNumbers: inspection.poNumbers,
     previousStatus: inspection.previousStatus,

@@ -1,4 +1,10 @@
-import { datedKey, receiptKeyFor, label as documentLabel } from '../src/app/core/documentDates.js';
+import {
+  arrivalScopedDocKey,
+  datedKey,
+  label as documentLabel,
+  multiArrivalDocKeysFrom,
+  receiptKeyFor,
+} from '../src/app/core/documentDates.js';
 import { applyBulkKlopSubmission } from '../src/app/core/bulkKlop.js';
 import {
   executeForceCompleteSuratJalan,
@@ -3899,7 +3905,22 @@ export function createApp(options?: CreateAppOptions) {
       const after = next[warehouse] || {};
       const active = (value: unknown) => (Array.isArray(value) ? value : []).filter(isPlainObject).filter(row => !row.deleted_at);
       const oldById = new Map(active(before.masuk).map(row => [row.id, row]));
-      const resolve = receiptKeyFor(active(after.inboundRegister));
+      const activeRegister = active(after.inboundRegister);
+      const multiArrivalDocs = multiArrivalDocKeysFrom(activeRegister);
+      const resolve = receiptKeyFor(activeRegister);
+      const scopedForRegister = (row: Record<string, unknown>) => arrivalScopedDocKey(row, multiArrivalDocs);
+      const scopedForReceipt = (row: Record<string, unknown>, baseKey: string) => {
+        const aid = String(row.arrivalId || row.receivingId || '').trim();
+        if (aid && multiArrivalDocs.has(baseKey)) {
+          try {
+            const p = JSON.parse(baseKey);
+            return JSON.stringify([p[0], p[1], aid]);
+          } catch {
+            return baseKey;
+          }
+        }
+        return baseKey;
+      };
       const targetDocs = new Set<string>();
       for (const row of receipts) {
         const prior = oldById.get(row.id);
@@ -3907,14 +3928,16 @@ export function createApp(options?: CreateAppOptions) {
         const resolvedApprovedKey = resolve(row);
         const key = resolve({...row, sjApprovalDate: undefined});
         if (key !== resolvedApprovedKey) return 'Tanggal penerimaan tidak cocok dengan Surat Jalan. Periksa kembali.';
-        targetDocs.add(key);
+        targetDocs.add(scopedForReceipt(row, key));
       }
       if (!targetDocs.size) continue;
       const docs = new Map<string, { expected: Map<string, number>; actual: Map<string, number>; suppliers: Set<string> }>();
       for (const doc of targetDocs) docs.set(doc,{expected:new Map(),actual:new Map(),suppliers:new Set()});
       for (const [collection, side] of [['masuk','actual'],['inboundRegister','expected']] as const) {
         for (const row of active(after[collection])) {
-          const details = docs.get(collection === 'masuk' ? resolve(row) : datedKey(row));
+          const docKeyVal =
+            collection === 'masuk' ? scopedForReceipt(row, resolve(row)) : scopedForRegister(row);
+          const details = docs.get(docKeyVal);
           if (!details) continue;
           const sku = normSku(row.sku || row.barcode);
           details[side].set(sku,(details[side].get(sku) || 0) + Number(row.qty || 0));
@@ -4255,6 +4278,7 @@ export function createApp(options?: CreateAppOptions) {
   const forceCompleteSchema = z.object({
     warehouseId: z.string().trim().min(1).max(64).default('gp1'),
     docKey: z.string().trim().min(1).max(256),
+    arrivalId: z.string().trim().max(128).optional().default(''),
     reason: z.string().trim().min(5).max(500),
     confirmAdministrativeOverride: z.literal(true),
     confirmWithoutReceipt: z.boolean().optional().default(false),
@@ -4302,6 +4326,10 @@ export function createApp(options?: CreateAppOptions) {
             typeof req.query.docKey === 'string' && req.query.docKey.trim()
               ? req.query.docKey.trim().slice(0, 256)
               : '';
+          const arrivalId =
+            typeof req.query.arrivalId === 'string' && req.query.arrivalId.trim()
+              ? req.query.arrivalId.trim().slice(0, 128)
+              : '';
           if (!docKey) {
             res.status(400).json({ error: 'Parameter docKey wajib diisi.' });
             return;
@@ -4312,7 +4340,7 @@ export function createApp(options?: CreateAppOptions) {
             res.status(404).json({ error: `Gudang ${warehouseId} tidak ditemukan.` });
             return;
           }
-          const inspection = inspectSuratJalanForForceComplete(wh, warehouseId, docKey);
+          const inspection = inspectSuratJalanForForceComplete(wh, warehouseId, docKey, arrivalId || undefined);
           if (!inspection) {
             res.status(404).json({ error: 'Dokumen Surat Jalan tidak ditemukan pada gudang ini.' });
             return;
@@ -4337,6 +4365,7 @@ export function createApp(options?: CreateAppOptions) {
           const {
             warehouseId,
             docKey,
+            arrivalId,
             reason,
             confirmAdministrativeOverride,
             confirmWithoutReceipt,
@@ -4375,6 +4404,7 @@ export function createApp(options?: CreateAppOptions) {
             };
 
             const outcome = executeForceCompleteSuratJalan(nextWh, warehouseId, docKey, {
+              arrivalId: arrivalId || undefined,
               superAdminName: effectiveActor,
               superAdminEmail: actorEmail,
               reason,

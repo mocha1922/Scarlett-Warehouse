@@ -5,6 +5,7 @@ import {
   buildUnregisteredPlateRecaps,
   buildVehicleArrivals,
   findMatchingArrivalLinesByScan,
+  inspectRepeatedSjMatches,
   validateVehicleArrivalDraft,
 } from '../src/app/core/vehicleArrival.ts';
 
@@ -67,7 +68,7 @@ test('Admin can create 1 vehicle arrival with multiple SJs, multiple POs, and ov
     assert.equal(res.summary.poCount, 3);
     assert.equal(res.summary.lineCount, 4);
     assert.equal(res.summary.totalQty, 140);
-    assert.ok(res.arrivalId.startsWith('arr_'));
+    assert.ok(res.arrivalId.startsWith('RCV-'));
     assert.equal(res.records[0].vehicle_plate_number, 'B 1234 ABC');
     assert.equal(res.records[0].noDoc, 'SJ-2026-001');
     assert.equal(res.records[0].po_delivery_number, 'PO-101');
@@ -283,4 +284,173 @@ test('Stockkeeper manual plate-based Barang Masuk (without noDoc) reconciles aut
   // Unregistered recap is now empty because B 5555 KLM is matched to SJ
   const afterRecap = buildUnregisteredPlateRecaps(draftRes.records, manualMasuk);
   assert.equal(afterRecap.length, 0);
+});
+
+test('Same vehicle plate can return on different dates and even reuse SJ number without rejection or quantity mixing', () => {
+  // Arrival 1: 20 Dec, Plate B 1234 ABC, SJ-001 (PO-1001: 700) & SJ-002 (PO-1002: 300) — optional driver allowed
+  const arr1 = validateVehicleArrivalDraft(
+    {
+      tgl: '2026-12-20',
+      vehiclePlate: 'B 1234 ABC',
+      driverName: '',
+      supplier: 'OPTO LUMBUNG SEJAHTERA',
+      adminName: 'Admin Rina',
+      sjs: [
+        { sjNumber: 'SJ-001', pos: [{ poNumber: 'PO-1001', items: [{ sku: 'SCR-001', qty: 700 }] }] },
+        { sjNumber: 'SJ-002', pos: [{ poNumber: 'PO-1002', items: [{ sku: 'SCR-002', qty: 300 }] }] },
+      ],
+    },
+    MASTER,
+    [],
+    []
+  );
+  assert.equal(arr1.ok, true);
+  if (!arr1.ok) return;
+
+  // Receive & close Arrival 1 completely
+  const built1 = buildVehicleArrivals(arr1.records, []);
+  const m1a = buildArrivalReceivingEntry({
+    lineProgress: built1[0].sjs[0].pos[0].lines[0],
+    arrival: built1[0],
+    qtyAktual: 700,
+    tgl: '2026-12-20',
+    exp: '',
+    lok: 'A-01',
+    stockkeeperName: 'Agung',
+  });
+  m1a.ancanthoDone = true;
+  const m1b = buildArrivalReceivingEntry({
+    lineProgress: built1[0].sjs[1].pos[0].lines[0],
+    arrival: built1[0],
+    qtyAktual: 300,
+    tgl: '2026-12-20',
+    exp: '',
+    lok: 'A-02',
+    stockkeeperName: 'Agung',
+  });
+  m1b.ancanthoDone = true;
+  const masuk = [m1a, m1b];
+
+  // Arrival 2: 25 Dec, SAME Plate B 1234 ABC, REUSED SJ-001 (PO-1001: 500 partial continuation) & SJ-003 (PO-1003: 100)
+  const draft2 = {
+    tgl: '2026-12-25',
+    vehiclePlate: 'B 1234 ABC',
+    driverName: 'Budi',
+    supplier: 'OPTO LUMBUNG SEJAHTERA',
+    adminName: 'Admin Rina',
+    sjs: [
+      { sjNumber: 'SJ-001', pos: [{ poNumber: 'PO-1001', items: [{ sku: 'SCR-001', qty: 500 }] }] },
+      { sjNumber: 'SJ-003', pos: [{ poNumber: 'PO-1003', items: [{ sku: 'SCR-003', qty: 100 }] }] },
+    ],
+  };
+
+  // Inspection recognizes returning plate & different delivery (NOT exact duplicate)
+  const repeatCheck = inspectRepeatedSjMatches(draft2, arr1.records, masuk, MASTER);
+  assert.equal(repeatCheck.plateHistoryCount, 1);
+  assert.equal(repeatCheck.repeatedSjMatches.length, 1);
+  assert.equal(repeatCheck.repeatedSjMatches[0].classification, 'DIFFERENT_DELIVERY');
+  assert.equal(repeatCheck.hasExactDuplicateWarning, false);
+
+  const arr2 = validateVehicleArrivalDraft(draft2, MASTER, arr1.records, masuk);
+  assert.equal(arr2.ok, true);
+  if (!arr2.ok) return;
+  assert.notEqual(arr1.arrivalId, arr2.arrivalId);
+
+  const allRegister = [...arr1.records, ...arr2.records];
+
+  // Stockkeeper receives partial 200 on Arrival 2 SJ-001 (NOT full 500) -> independent SJ statuses!
+  const beforeRec2 = buildVehicleArrivals(allRegister, masuk);
+  const a2Summary = beforeRec2.find((a) => a.arrivalKey === arr2.arrivalId)!;
+  const m2a = buildArrivalReceivingEntry({
+    lineProgress: a2Summary.sjs[0].pos[0].lines[0],
+    arrival: a2Summary,
+    qtyAktual: 200,
+    tgl: '2026-12-25',
+    exp: '',
+    lok: 'B-01',
+    stockkeeperName: 'Agung',
+  });
+  masuk.push(m2a);
+
+  const afterAll = buildVehicleArrivals(allRegister, masuk);
+  assert.equal(afterAll.length, 2);
+
+  const finalArr1 = afterAll.find((a) => a.arrivalKey === arr1.arrivalId)!;
+  const finalArr2 = afterAll.find((a) => a.arrivalKey === arr2.arrivalId)!;
+
+  // Arrival 1 remains SELESAI with exact 700 + 300 = 1000 (ZERO leakage from Arrival 2!)
+  assert.equal(finalArr1.status, 'SELESAI');
+  assert.equal(finalArr1.totalExpectedQty, 1000);
+  assert.equal(finalArr1.totalReceivedQty, 1000);
+
+  // Arrival 2 remains PROSES with independent SJ statuses: SJ-001 PARSIAL (200/500), SJ-003 MENUNGGU (0/100)
+  assert.equal(finalArr2.status, 'PROSES');
+  assert.equal(finalArr2.sjs[0].sjDocStatus, 'PARSIAL');
+  assert.equal(finalArr2.sjs[0].totalReceivedQty, 200);
+  assert.equal(finalArr2.sjs[0].totalRemainingQty, 300);
+  assert.equal(finalArr2.sjs[1].sjDocStatus, 'MENUNGGU');
+
+  // Cross-arrival cumulative PO-1001 progress tracks 700 + 500 = 1200 SJ, 700 + 200 = 900 actual received!
+  const po1001Cum = finalArr2.sjs[0].pos[0].poCumulative!;
+  assert.equal(po1001Cum.isMultiArrival, true);
+  assert.equal(po1001Cum.arrivalCount, 2);
+  assert.equal(po1001Cum.totalSjQty, 1200);
+  assert.equal(po1001Cum.totalReceivedQty, 900);
+  assert.equal(po1001Cum.totalRemainingQty, 300);
+});
+
+test('Same-day repeated plate/SJ with identical details triggers EXACT_DUPLICATE_CANDIDATE warning and never mixes plate-only receipts', () => {
+  const arr1 = validateVehicleArrivalDraft(
+    {
+      tgl: '2026-12-27',
+      vehiclePlate: 'B 7777 ZZZ',
+      driverName: 'Dedi',
+      supplier: 'GP1',
+      adminName: 'Admin',
+      sjs: [{ sjNumber: 'SJ-DUP-1', pos: [{ poNumber: 'PO-777', items: [{ sku: 'SCR-001', qty: 100 }] }] }],
+    },
+    MASTER,
+    [],
+    []
+  );
+  assert.equal(arr1.ok, true);
+  if (!arr1.ok) return;
+
+  // Draft with identical SJ + PO + SKU + Qty on same date -> warns user (EXACT_DUPLICATE_CANDIDATE) without hard blocking!
+  const dupDraft = {
+    tgl: '2026-12-27',
+    vehiclePlate: 'B 7777 ZZZ',
+    driverName: 'Dedi',
+    supplier: 'GP1',
+    adminName: 'Admin',
+    sjs: [{ sjNumber: 'SJ-DUP-1', pos: [{ poNumber: 'PO-777', items: [{ sku: 'SCR-001', qty: 100 }] }] }],
+  };
+  const check = inspectRepeatedSjMatches(dupDraft, arr1.records, [], MASTER);
+  assert.equal(check.hasExactDuplicateWarning, true);
+  assert.equal(check.repeatedSjMatches[0].classification, 'EXACT_DUPLICATE_CANDIDATE');
+
+  // Even if confirmed and saved as a 2nd open arrival on the same day, a plate-only receipt MUST NOT blindly dump into arrival #1!
+  const arr2 = validateVehicleArrivalDraft(dupDraft, MASTER, arr1.records, []);
+  assert.equal(arr2.ok, true);
+  if (!arr2.ok) return;
+
+  const plateOnlyReceipt = {
+    id: 'm_ambig_1',
+    noDoc: '',
+    vehicle_plate_number: 'B 7777 ZZZ',
+    noPlat: 'B 7777 ZZZ',
+    tgl: '2026-12-27',
+    sku: 'SCR-001',
+    nama: 'Scarlett Body Lotion Jolly',
+    qty: 50,
+    by: 'Agung',
+    ancanthoDone: false,
+  };
+  const combined = buildVehicleArrivals([...arr1.records, ...arr2.records], [plateOnlyReceipt]);
+  assert.equal(combined.length, 2);
+  assert.equal(combined[0].totalReceivedQty, 0);
+  assert.equal(combined[1].totalReceivedQty, 0);
+  // Remains cleanly visible in unregistered recap instead of silently corrupting arrival #1
+  const unreg = buildUnregisteredPlateRecaps([...arr1.records, ...arr2.records], [plateOnlyReceipt]);
+  assert.equal(unreg.length, 1);
 });

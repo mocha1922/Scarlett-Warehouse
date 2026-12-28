@@ -120,6 +120,7 @@ const OVERTIME_DDL_STATEMENTS: readonly string[] = [
     deleted_at TIMESTAMPTZ NULL,
     deleted_by VARCHAR(120) NULL
   )`,
+  `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS input_done BOOLEAN NOT NULL DEFAULT FALSE`,
   `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(120) NULL`,
   `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS half_hour_rate_snapshot NUMERIC(12,2) NULL`,
   `ALTER TABLE overtime_entries ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT ''`,
@@ -659,6 +660,7 @@ function formatDateCol(val: unknown): string {
 function mapEntryRow(r: Record<string, unknown>): OvertimeEntryDTO {
   return {
     id: String(r.id),
+    inputDone: r.input_done === true,
     idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
     employeePk: String(r.employee_pk),
     employeeId: String(r.employee_id_snapshot),
@@ -1332,6 +1334,36 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       });
     })
   );
+
+  // Independent of approval and payment. Do not recalculate hours or tariff here.
+  app.put('/api/overtime/entries/:id/input-done', wrap(async (req, res) => {
+    const { auth, pool, actor } = await requireSuperAdmin(req);
+    const parsed = z.object({ done: z.boolean(), updatedAt: z.string().datetime() }).strict().safeParse(req.body);
+    if (!parsed.success) throw new AppHttpError(400, 'Status input lembur tidak valid.');
+    const { done, updatedAt } = parsed.data;
+    const outcome = await withSuperAdminTx(pool, auth.pinRole, async client => {
+      const found = await client.query<Record<string, unknown>>(
+        'SELECT * FROM overtime_entries WHERE id = $1 AND deleted_at IS NULL FOR UPDATE', [req.params.id]);
+      if (!found.rows.length) throw new AppHttpError(404, 'Data lembur tidak ditemukan.');
+      const before = mapEntryRow(found.rows[0]);
+      if (before.inputDone === done) return {item:before, revision:null};
+      if (before.updatedAt !== updatedAt) throw new AppHttpError(409, 'Data lembur berubah. Periksa ulang sebelum mencentang.');
+      await assertOvertimePeriodUnlocked(client, before.overtimeDate);
+      const result = await client.query<Record<string, unknown>>(
+        'UPDATE overtime_entries SET input_done = $1, updated_by = $2, updated_at = NOW() WHERE id = $3 RETURNING *',
+        [done, actor, before.id]);
+      const item = mapEntryRow(result.rows[0]);
+      const revision = await bumpRevisionInTx(client, actor);
+      await insertAuditLogInTx(client, {
+        action:'UPDATE', entityId:item.id, entityLabel:`${item.employeeId} · ${item.employeeName}`,
+        summary:`${done ? 'Done Input' : 'Batalkan Done Input'} · ${item.overtimeDate}`,
+        actorName:actor, statusLabel:item.status, qtyDelta:0, before, after:item
+      });
+      return {item, revision};
+    });
+    if (outcome.revision !== null) await notifyRevision(pool, outcome.revision);
+    res.json({ok:true, item:outcome.item});
+  }));
 
   // 6. Update Entry (preserves original rate snapshot!)
   app.put(

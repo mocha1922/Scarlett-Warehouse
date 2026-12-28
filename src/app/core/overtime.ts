@@ -72,6 +72,7 @@ export interface EmployeeDTO {
 }
 
 export interface OvertimeEntryDTO {
+  inputDone?: boolean;
   id: string;
   idempotencyKey: string | null;
   employeePk: string;

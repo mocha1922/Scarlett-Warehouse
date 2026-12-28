@@ -196,6 +196,12 @@ export function createOvertimeBatch(payload: {
   });
 }
 
+export function setOvertimeInputDone(id: string, done: boolean, updatedAt: string): Promise<{item: OvertimeEntryDTO}> {
+  return requestJson(`/api/overtime/entries/${encodeURIComponent(id)}/input-done`, {
+    method: 'PUT', body: JSON.stringify({done, updatedAt}),
+  });
+}
+
 export function updateOvertimeEntry(
   id: string,
   payload: {

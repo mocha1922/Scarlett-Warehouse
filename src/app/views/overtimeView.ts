@@ -45,6 +45,7 @@ import {
   startOvertimeLiveWatcher,
   updateOvertimeEmployee,
   updateOvertimeEntry,
+  setOvertimeInputDone,
   updateOvertimeSettings,
   type OvertimeAuditItem,
   type OvertimeSettingsDTO,
@@ -100,6 +101,7 @@ interface ViewState {
   dataLimit: number;
   dataEmployeesList: EmployeeDTO[];
   dataResult: {
+    page: number;
     totalItems: number;
     totalPages: number;
     filteredHours: number;
@@ -139,6 +141,7 @@ interface ViewState {
   auditPage: number;
   auditAction: string;
   auditResult: {
+    page: number;
     totalItems: number;
     totalPages: number;
     items: OvertimeAuditItem[];
@@ -1226,6 +1229,15 @@ function bindInputPage(root: HTMLElement): void {
 }
 
 // === PAGE 3: DATA LEMBUR (Desktop Table + Mobile Cards) ===
+const savingInput = new Set<string>();
+
+function doneCheckbox(entry: OvertimeEntryDTO) {
+  return `<input type="checkbox" data-ot-done="${esc(entry.id)}"
+    aria-label="Done Input ${esc(entry.employeeName)} ${esc(entry.overtimeDate)}"
+    style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer"
+    ${entry.inputDone ? 'checked' : ''} ${savingInput.has(entry.id) ? 'disabled' : ''}>`;
+}
+
 function renderDataPage(): string {
   const dr = state.dataResult;
   const items = dr?.items || [];
@@ -1266,6 +1278,7 @@ function renderDataPage(): string {
               <th>Site</th>
               <th class="num-col"><button type="button" class="ot-sort-btn" data-dt-sort="hours">Jam${sortInd('hours')}</button></th>
               <th class="num-col"><button type="button" class="ot-sort-btn" data-dt-sort="total">Nominal${sortInd('total')}</button></th>
+              <th style="text-align:center">Done Input</th>
               <th>Aksi</th>
             </tr>
           </thead>
@@ -1280,6 +1293,7 @@ function renderDataPage(): string {
                   <td>${esc(r.site || '-')}</td>
                   <td class="num-col">${esc(formatHours(r.hours))} j</td>
                   <td class="num-col"><strong>${esc(formatRupiah(r.totalAmount))}</strong></td>
+                  <td style="text-align:center">${doneCheckbox(r)}</td>
                   <td style="white-space:nowrap">
                     <div class="ot-btn-group">
                       <button type="button" class="ot-btn ot-btn-sm" data-dt-detail="${esc(r.id)}">Detail</button>
@@ -1310,6 +1324,7 @@ function renderDataPage(): string {
                 <div><span class="muted">Jam:</span> <strong class="num">${esc(formatHours(r.hours))} jam</strong></div>
                 <div style="grid-column:1 / -1"><span class="muted">Nominal:</span> <strong class="num">${esc(formatRupiah(r.totalAmount))}</strong></div>
               </div>
+              <label style="display:flex;align-items:center;gap:8px;padding:8px 0">${doneCheckbox(r)} Done Input</label>
               <div class="ot-btn-group">
                 <button type="button" class="ot-btn ot-btn-sm" data-dt-detail="${esc(r.id)}">Detail</button>
                 <button type="button" class="ot-btn ot-btn-sm" data-dt-edit="${esc(r.id)}">Edit</button>
@@ -1332,6 +1347,35 @@ function renderDataPage(): string {
 }
 
 function bindDataPage(root: HTMLElement): void {
+  root.querySelectorAll<HTMLInputElement>('[data-ot-done]').forEach(box => {
+    box.onchange = async () => {
+      const id = box.dataset.otDone;
+      const entry = state.dataResult?.items.find(item => item.id === id);
+      if (!entry || savingInput.has(id)) return;
+      const done = box.checked;
+      savingInput.add(id);
+      const paint = (checked: boolean) => {
+        root.querySelectorAll<HTMLInputElement>('[data-ot-done]').forEach(el => {
+          if (el.dataset.otDone !== id) return;
+          el.checked = checked;
+          el.disabled = savingInput.has(id);
+        });
+      };
+      paint(done);
+      try {
+        const {item} = await setOvertimeInputDone(id, done, entry.updatedAt);
+        const current = state.dataResult?.items.find(row => row.id === id);
+        if (current && current.updatedAt <= item.updatedAt) Object.assign(current, item);
+        showToast(done ? 'Done Input tersimpan.' : 'Done Input dibatalkan.', 'ok');
+      } catch (error: any) {
+        showToast(error?.message || 'Gagal menyimpan status input.', 'err');
+        if (box.isConnected) void loadSubTab(root, true);
+      } finally {
+        savingInput.delete(id);
+        paint(!!state.dataResult?.items.find(row => row.id === id)?.inputDone);
+      }
+    };
+  });
   const applyNow = () => {
     state.dataPage = 1;
     void loadSubTab(root, false);

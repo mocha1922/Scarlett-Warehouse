@@ -13,25 +13,53 @@ import { setWarehouseLiveToken } from './warehouseLive.ts';
 import { setRevisionChannel } from './warehouseRevision.ts';
 import { syncServerClockOffset } from './app/core/auditTimestamp.ts';
 import type { WarehouseSnapshotDelta } from './app/core/warehouseDelta.ts';
-import { auth } from './firebase.ts';
-import {
-  deleteRoleAssignment,
-  ensureUserProfile,
-  getFirestorePinStatus,
-  isBootstrappedSuperAdminEmail,
-  listRoleAssignments,
-  pullAllWarehousesFromFirestore,
-  pushWarehouseSnapshotDiffToFirestore,
-  saveRoleAssignment,
-  setupFirestorePins,
-  signInWithGoogle,
-  signOutFromFirebase,
-  stopFirestoreRealtime,
-  subscribeFirebaseAuthState,
-  subscribeFirestoreRealtime,
-  verifyFirestorePin,
-  type CloudWarehouseSnapshot,
-} from './firestoreSync.ts';
+import type { CloudWarehouseSnapshot } from './firestoreSync.ts';
+
+// Lazy-load Firebase SDK (~300KB+) only when optional Google Cloud Sync is explicitly enabled or used.
+const FIREBASE_OPT_IN_KEY = 'sgp_firebase_enabled';
+let fbModulesPromise: Promise<{
+  fb: typeof import('./firebase.ts');
+  fs: typeof import('./firestoreSync.ts');
+}> | null = null;
+let loadedFb: typeof import('./firebase.ts') | null = null;
+let loadedFs: typeof import('./firestoreSync.ts') | null = null;
+
+function loadFirebaseModules() {
+  if (!fbModulesPromise) {
+    fbModulesPromise = Promise.all([import('./firebase.ts'), import('./firestoreSync.ts')])
+      .then(([fb, fs]) => {
+        loadedFb = fb;
+        loadedFs = fs;
+        return { fb, fs };
+      })
+      .catch((err) => {
+        fbModulesPromise = null;
+        throw err;
+      });
+  }
+  return fbModulesPromise;
+}
+
+function getCurrentFirebaseUser() {
+  return loadedFb?.auth?.currentUser || null;
+}
+
+function setFirebaseOptInFlag(enabled: boolean): void {
+  try {
+    if (enabled) localStorage.setItem(FIREBASE_OPT_IN_KEY, '1');
+    else localStorage.removeItem(FIREBASE_OPT_IN_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function hasFirebaseOptInFlag(): boolean {
+  try {
+    return localStorage.getItem(FIREBASE_OPT_IN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export type StorageMode = 'firestore' | 'postgres' | 'redis' | 'file' | 'ephemeral';
 
@@ -527,16 +555,20 @@ export function initCloudBridge(): void {
   let lastFirestoreSnap: CloudWarehouseSnapshot | null = null;
   let localSyncSeq = 0;
 
+  if (hasFirebaseOptInFlag()) {
+    void loadFirebaseModules().catch(() => {});
+  }
+
   const cloudApi = {
     getUser() {
-      const u = auth.currentUser;
+      const u = getCurrentFirebaseUser();
       if (!u) return null;
       return {
         uid: u.uid,
         email: u.email || '',
         displayName: u.displayName || u.email || 'Operator Gudang',
         emailVerified: Boolean(u.emailVerified),
-        isBootstrappedSuperAdmin: isBootstrappedSuperAdminEmail(u.email),
+        isBootstrappedSuperAdmin: loadedFs ? loadedFs.isBootstrappedSuperAdminEmail(u.email) : false,
       };
     },
 
@@ -549,10 +581,37 @@ export function initCloudBridge(): void {
     },
 
     firebaseAuth: {
-      signInWithGoogle,
-      signOut: signOutFromFirebase,
-      onAuthStateChanged: subscribeFirebaseAuthState,
-      ensureProfile: ensureUserProfile,
+      async signInWithGoogle(interactive?: boolean) {
+        const { fs } = await loadFirebaseModules();
+        const user = await fs.signInWithGoogle(interactive);
+        setFirebaseOptInFlag(true);
+        return user;
+      },
+      async signOut() {
+        setFirebaseOptInFlag(false);
+        if (!loadedFs) return;
+        await loadedFs.signOutFromFirebase();
+      },
+      onAuthStateChanged(cb: (user: unknown) => void) {
+        if (!hasFirebaseOptInFlag() && !loadedFs) {
+          return () => {};
+        }
+        let unsub: (() => void) | null = null;
+        let cancelled = false;
+        void loadFirebaseModules()
+          .then(({ fs }) => {
+            if (!cancelled) unsub = fs.subscribeFirebaseAuthState(cb as any);
+          })
+          .catch(() => {});
+        return () => {
+          cancelled = true;
+          unsub?.();
+        };
+      },
+      async ensureProfile(user: any) {
+        const { fs } = await loadFirebaseModules();
+        return fs.ensureUserProfile(user);
+      },
     },
 
     appAuth: {
@@ -655,14 +714,15 @@ export function initCloudBridge(): void {
         envUsers: OperatorUserInfo[];
         users: OperatorUserInfo[];
       }> {
-        const curUser = auth.currentUser;
+        const curUser = getCurrentFirebaseUser();
         if (!curUser) {
           return requestJson('/api/auth/users', {
             method: 'GET',
             headers: buildAuthHeaders(authToken, pinToken),
           });
         }
-        const records = await listRoleAssignments();
+        const { fs } = await loadFirebaseModules();
+        const records = await fs.listRoleAssignments();
         return {
           storageMode: 'firestore',
           primaryEmail: curUser?.email || null,
@@ -691,7 +751,7 @@ export function initCloudBridge(): void {
         pinToken?: string | null,
         authToken?: string | null
       ): Promise<{ ok: boolean; storageMode: StorageMode; users: OperatorUserInfo[] }> {
-        if (!auth.currentUser) {
+        if (!getCurrentFirebaseUser()) {
           return requestJson('/api/auth/users', {
             method: 'POST',
             headers: {
@@ -705,7 +765,8 @@ export function initCloudBridge(): void {
             }),
           });
         }
-        const records = await saveRoleAssignment({
+        const { fs } = await loadFirebaseModules();
+        const records = await fs.saveRoleAssignment({
           email: payload.email,
           displayName: payload.name,
           role: payload.role || 'stockkeeper',
@@ -731,7 +792,7 @@ export function initCloudBridge(): void {
         pinToken?: string | null,
         authToken?: string | null
       ): Promise<{ ok: boolean; storageMode: StorageMode; users: OperatorUserInfo[] }> {
-        if (!auth.currentUser) {
+        if (!getCurrentFirebaseUser()) {
           return requestJson('/api/auth/users', {
             method: 'DELETE',
             headers: {
@@ -741,7 +802,8 @@ export function initCloudBridge(): void {
             body: JSON.stringify({ email }),
           });
         }
-        const records = await deleteRoleAssignment(email);
+        const { fs } = await loadFirebaseModules();
+        const records = await fs.deleteRoleAssignment(email);
         return {
           ok: true,
           storageMode: 'firestore',
@@ -769,7 +831,8 @@ export function initCloudBridge(): void {
         sessionValid: boolean;
         sessionRole: 'admin' | 'super_admin' | null;
       }> {
-        if (!auth.currentUser) {
+        const curFbUser = getCurrentFirebaseUser();
+        if (!curFbUser) {
           type PinStatusRes = {
             configured: boolean;
             envManaged: boolean;
@@ -795,8 +858,9 @@ export function initCloudBridge(): void {
           rememberResponse(ttlKey, { expiresAt: Date.now() + 5000, data: res },generation);
           return res;
         }
-        const st = await getFirestorePinStatus();
-        const sessionRole = getPinSessionRoleFromToken(pinToken, auth.currentUser?.email);
+        const { fs } = await loadFirebaseModules();
+        const st = await fs.getFirestorePinStatus();
+        const sessionRole = getPinSessionRoleFromToken(pinToken, curFbUser.email);
         return {
           configured: st.configured,
           envManaged: false,
@@ -813,7 +877,8 @@ export function initCloudBridge(): void {
         authToken?: string | null
       ): Promise<{ token: string; role: 'admin' | 'super_admin'; expiresAt: number }> {
         clearBridgeCaches('pin_status');
-        if (!auth.currentUser) {
+        const curFbUser = getCurrentFirebaseUser();
+        if (!curFbUser) {
           return requestJson('/api/pin/setup', {
             method: 'POST',
             headers: {
@@ -823,8 +888,9 @@ export function initCloudBridge(): void {
             body: JSON.stringify(payload),
           });
         }
-        const sessionRole = getPinSessionRoleFromToken(pinToken, auth.currentUser?.email);
-        return setupFirestorePins({
+        const { fs } = await loadFirebaseModules();
+        const sessionRole = getPinSessionRoleFromToken(pinToken, curFbUser.email);
+        return fs.setupFirestorePins({
           superAdminPin: payload.superAdminPin,
           adminPin: payload.adminPin,
           currentSuperAdminPin: payload.currentSuperAdminPin,
@@ -838,7 +904,7 @@ export function initCloudBridge(): void {
         authToken?: string | null
       ): Promise<{ token: string; role: 'admin' | 'super_admin'; expiresAt: number }> {
         clearBridgeCaches('pin_status');
-        if (!auth.currentUser) {
+        if (!getCurrentFirebaseUser()) {
           return requestJson('/api/pin/verify', {
             method: 'POST',
             headers: {
@@ -848,7 +914,8 @@ export function initCloudBridge(): void {
             body: JSON.stringify({ targetRole, pin }),
           });
         }
-        return verifyFirestorePin(targetRole, pin);
+        const { fs } = await loadFirebaseModules();
+        return fs.verifyFirestorePin(targetRole, pin);
       },
     },
 
@@ -865,7 +932,8 @@ export function initCloudBridge(): void {
         authToken?: string | null,
         options?: { pinToken?: string | null; warehouseId?: string | null }
       ): Promise<SharedWarehouseStateResponse> {
-        if (!auth.currentUser) {
+        const curFbUser = getCurrentFirebaseUser();
+        if (!curFbUser) {
           const sp = new URLSearchParams();
           sp.set('compact', '1');
           if (typeof since === 'number' && Number.isFinite(since) && since >= 0) {
@@ -890,7 +958,8 @@ export function initCloudBridge(): void {
           }
           return stateRes;
         }
-        const snap = await pullAllWarehousesFromFirestore();
+        const { fs } = await loadFirebaseModules();
+        const snap = await fs.pullAllWarehousesFromFirestore();
         lastFirestoreSnap = JSON.parse(JSON.stringify(snap)) as CloudWarehouseSnapshot;
         localSyncSeq += 1;
         return {
@@ -898,7 +967,7 @@ export function initCloudBridge(): void {
           mode: 'full',
           revision: localSyncSeq,
           updatedAt: Date.now(),
-          updatedBy: auth.currentUser?.email || '',
+          updatedBy: curFbUser.email || '',
           warehousesMeta: snap.warehousesMeta,
           warehouses: snap.warehouses as unknown as Record<string, Record<string, unknown>>,
           storageMode: 'firestore',
@@ -1060,7 +1129,8 @@ export function initCloudBridge(): void {
         authToken?: string | null,
         pinToken?: string | null
       ): Promise<SaveWarehouseStateResult> {
-        if (!auth.currentUser) {
+        const curFbUser = getCurrentFirebaseUser();
+        if (!curFbUser) {
           const bodyObj =
             payload.mode === 'delta' && payload.delta
               ? {
@@ -1087,6 +1157,7 @@ export function initCloudBridge(): void {
           clearBridgeCaches('/api/warehouse/');
           return saved;
         }
+        const { fs } = await loadFirebaseModules();
         const nextSnap: CloudWarehouseSnapshot = {
           warehousesMeta: (payload.warehousesMeta || []).map((m, idx) => ({
             id: m.id,
@@ -1096,28 +1167,30 @@ export function initCloudBridge(): void {
           })),
           warehouses: (payload.warehouses || {}) as unknown as CloudWarehouseSnapshot['warehouses'],
         };
-        await pushWarehouseSnapshotDiffToFirestore(lastFirestoreSnap, nextSnap);
+        await fs.pushWarehouseSnapshotDiffToFirestore(lastFirestoreSnap, nextSnap);
         lastFirestoreSnap = JSON.parse(JSON.stringify(nextSnap)) as CloudWarehouseSnapshot;
         localSyncSeq += 1;
         return {
           ok: true,
           revision: localSyncSeq,
           updatedAt: Date.now(),
-          updatedBy: auth.currentUser?.email || '',
+          updatedBy: curFbUser.email || '',
           storageMode: 'firestore',
         };
       },
 
       subscribeRealtime(warehouseIds: string[], onRemoteUpdate: () => void): void {
-        if (!auth.currentUser) {
-          stopFirestoreRealtime();
+        if (!getCurrentFirebaseUser()) {
+          loadedFs?.stopFirestoreRealtime();
           return;
         }
-        subscribeFirestoreRealtime(warehouseIds, onRemoteUpdate);
+        void loadFirebaseModules()
+          .then(({ fs }) => fs.subscribeFirestoreRealtime(warehouseIds, onRemoteUpdate))
+          .catch(() => {});
       },
 
       stopRealtime(): void {
-        stopFirestoreRealtime();
+        loadedFs?.stopFirestoreRealtime();
       },
     },
 

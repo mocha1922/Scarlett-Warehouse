@@ -266,7 +266,7 @@ export function renderCycleCount(root, d, an) {
         '</tr></thead><tbody>';
 
       if (filteredAdminRows.length === 0) {
-        html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">' +
+        html += '<tr><td colspan="12" class="muted" style="text-align:center;padding:24px">' +
           (metrics.totalItems === 0 ? 'Belum ada produk di jadwal ini. Klik "+ Tambah Lokasi" untuk menentukan produk yang mau di-cycle count.' : 'Tidak ada baris yang cocok dengan pencarian.') +
           '</td></tr>';
       } else {
@@ -305,7 +305,7 @@ export function renderCycleCount(root, d, an) {
     } else {
       var trend = overview.trend.slice(-14);
       html += '<div class="card"><div class="card-header"><h2 class="card-title">Grafik Tren Akurasi Cycle Count</h2>' +
-        '<div style="display:flex;gap:12px;font-size:12px"><span style="color:#16a34a;font-weight:600">● Akurasi Unit (%)</span><span style="color:#b5154f;font-weight:600">● Akurasi SKU Tepat (%)</span></div></div>';
+        '<div class="viz-legend"><span class="viz-legend-item"><span class="viz-swatch" style="background:var(--ok)"></span>Akurasi Unit (%)</span><span class="viz-legend-item"><span class="viz-swatch" style="background:var(--accent)"></span>Akurasi SKU Tepat (%)</span></div></div>';
       if (trend.length === 0) {
         html += '<p class="muted" style="margin:0">Belum ada data hitung fisik untuk menampilkan grafik tren akurasi.</p>';
       } else {
@@ -327,16 +327,16 @@ export function renderCycleCount(root, d, an) {
           svgChart += '<text x="' + x + '" y="' + (sh - 12) + '" text-anchor="middle" font-size="10" fill="var(--text-subtle)">' + esc(t.tgl.slice(5)) + '</text>';
         });
         if (skuPts.length > 1) {
-          svgChart += '<polyline fill="none" stroke="#b5154f" stroke-width="2.2" points="' + skuPts.map(function (p) { return p.x + ',' + p.y; }).join(' ') + '"/>';
+          svgChart += '<polyline fill="none" stroke="var(--accent)" stroke-width="2.2" points="' + skuPts.map(function (p) { return p.x + ',' + p.y; }).join(' ') + '"/>';
         }
         if (unitPts.length > 1) {
-          svgChart += '<polyline fill="none" stroke="#16a34a" stroke-width="2.5" points="' + unitPts.map(function (p) { return p.x + ',' + p.y; }).join(' ') + '"/>';
+          svgChart += '<polyline fill="none" stroke="var(--ok)" stroke-width="2.5" points="' + unitPts.map(function (p) { return p.x + ',' + p.y; }).join(' ') + '"/>';
         }
         skuPts.forEach(function (p) {
-          svgChart += '<circle cx="' + p.x + '" cy="' + p.y + '" r="4" fill="#b5154f"><title>' + esc(p.tgl) + ' Akurasi SKU: ' + p.v.toFixed(1) + '%</title></circle>';
+          svgChart += '<circle cx="' + p.x + '" cy="' + p.y + '" r="4" fill="var(--accent)"><title>' + esc(p.tgl) + ' Akurasi SKU: ' + p.v.toFixed(1) + '%</title></circle>';
         });
         unitPts.forEach(function (p) {
-          svgChart += '<circle cx="' + p.x + '" cy="' + p.y + '" r="4.5" fill="#16a34a"><title>' + esc(p.tgl) + ' Akurasi Unit: ' + p.v.toFixed(1) + '%</title></circle>';
+          svgChart += '<circle cx="' + p.x + '" cy="' + p.y + '" r="4.5" fill="var(--ok)"><title>' + esc(p.tgl) + ' Akurasi Unit: ' + p.v.toFixed(1) + '%</title></circle>';
         });
         svgChart += '</svg>';
         html += '<div class="chart-box">' + svgChart + '</div>';

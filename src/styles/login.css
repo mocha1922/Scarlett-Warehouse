@@ -1,4 +1,4 @@
-/* === LAYAR LOGIN APLIKASI === */
+/* === LAYAR LOGIN APLIKASI (UNIFIED ENTERPRISE WMS) === */
 body.auth-locked .app-header,
 body.auth-locked .app-shell,
 body.auth-locked .mobile-dock {
@@ -11,11 +11,8 @@ body.auth-locked .mobile-dock {
   min-height: 100dvh;
   align-items: center;
   justify-content: center;
-  padding: 28px 20px;
-  background:
-    radial-gradient(ellipse 68% 55% at 14% 12%, var(--accent-soft), transparent 60%),
-    radial-gradient(ellipse 52% 48% at 88% 90%, var(--accent-soft), transparent 62%),
-    var(--bg);
+  padding: 28px 18px;
+  background: var(--bg);
 }
 
 body.auth-locked .login-gate {
@@ -24,21 +21,19 @@ body.auth-locked .login-gate {
 
 .login-card {
   width: 100%;
-  max-width: 440px;
+  max-width: 432px;
   display: flex;
   flex-direction: column;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 18px;
+  border-radius: 16px;
   box-shadow: var(--shadow-md);
   overflow: hidden;
 }
 
 .login-showcase {
-  padding: 26px 30px 22px;
-  background:
-    radial-gradient(circle at 0% 0%, var(--accent-soft), transparent 68%),
-    var(--surface-2);
+  padding: 24px 28px 20px;
+  background: var(--surface-2);
   border-bottom: 1px solid var(--border);
 }
 
@@ -49,21 +44,20 @@ body.auth-locked .login-gate {
 }
 
 .login-logo-mark {
-  width: 44px;
-  height: 44px;
+  width: 42px;
+  height: 42px;
   flex-shrink: 0;
-  border-radius: 12px;
+  border-radius: 10px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(145deg, #c91859 0%, #980f41 100%);
-  box-shadow: 0 8px 18px -6px rgba(181, 21, 79, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  background: var(--accent);
   color: #ffffff;
 }
 
 .login-logo-mark svg {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   display: block;
 }
 
@@ -86,17 +80,17 @@ body.auth-locked .login-gate {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: 26px 30px 30px;
+  padding: clamp(20px, 4vw, 28px);
   background: var(--surface);
 }
 
 .login-form-head {
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 
 .login-form-title {
   margin: 0;
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--text);
@@ -118,21 +112,14 @@ body.auth-locked .login-gate {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-muted);
-  margin-bottom: 6px;
+  margin-bottom: 5px;
   display: block;
 }
 
 .login-gate .input {
   min-height: 44px;
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   font-size: 14px;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
-}
-
-.login-gate .input:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .login-pw-wrap {
@@ -155,8 +142,8 @@ body.auth-locked .login-gate {
   font-weight: 600;
   cursor: pointer;
   padding: 6px 10px;
-  border-radius: 7px;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  border-radius: 6px;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
 .login-pw-toggle:hover {
@@ -187,38 +174,21 @@ body.auth-locked .login-gate {
 
 .login-submit-cta {
   width: 100%;
-  min-height: 46px;
+  min-height: 44px;
   font-size: 14px;
   font-weight: 600;
-  border-radius: 10px;
-  transition: background-color 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
-}
-
-.login-submit-cta:hover:not(:disabled) {
-  transform: translateY(-1px);
-  box-shadow: 0 8px 18px -6px rgba(181, 21, 79, 0.42);
-}
-
-.login-submit-cta:active:not(:disabled) {
-  transform: translateY(0);
+  border-radius: var(--radius-sm);
 }
 
 @media (max-width: 640px) {
   .login-gate {
     padding: 16px;
-    align-items: center;
-  }
-  .login-card {
-    border-radius: 16px;
   }
   .login-showcase {
-    padding: 20px 20px 16px;
+    padding: 18px 20px 15px;
   }
   .login-form-pane {
     padding: 20px;
-  }
-  .login-form-head {
-    margin-bottom: 16px;
   }
   .login-gate .input {
     font-size: 16px;
@@ -228,16 +198,5 @@ body.auth-locked .login-gate {
   }
   .login-brand-title {
     font-size: 17px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .login-gate .input,
-  .login-pw-toggle,
-  .login-submit-cta {
-    transition: none;
-  }
-  .login-submit-cta:hover:not(:disabled) {
-    transform: none;
   }
 }

@@ -2,7 +2,13 @@ import {inboundBatch,submitInbound} from './archiveInbound.ts';
 import { partitionRejected, reconcileCounts, reconcileMovements, recoverableRows } from './directSync.ts';
 import { reviewPrefix, saveReviewDraft, showDraftButton } from './syncReview.ts';
 import { isWarehouseLiveConnected, onWarehouseLiveRevision } from '../../warehouseLive.ts';
-import { hasRevisionChannel, checkWarehouseRevision, setRevisionChannel } from '../../warehouseRevision.ts';
+import {
+  broadcastLocalWarehouseRevision,
+  checkWarehouseRevision,
+  hasRevisionChannel,
+  setRevisionChannel,
+  subscribeSharedWarehouseRevision,
+} from '../../warehouseRevision.ts';
 import { FIELDS, REG_KEY, SYNC_BASE_KEY, SYNC_META_KEY, appState, renderApp, safeDel, safeGet, safeGetRaw, safeSet } from '../state/store.ts';
 import { syncAppAuthStatus } from '../ui/authGate.ts';
 import { showToast } from '../ui/feedback.ts';
@@ -687,10 +693,13 @@ const PULL_BACKGROUND_COOLDOWN_MS = 10000;
 let adaptivePollDelayMs = POLL_BASE_MS;
 let lastBackgroundPullAt = 0;
 let lastAuthenticatedReadAttemptAt = 0;
-const AUTHENTICATED_READ_INTERVAL_MS = 10 * 60 * 1000;
-const REVISION_POLL_MIN_MS = 7000;
-const REVISION_POLL_MAX_MS = 10000;
+const AUTHENTICATED_READ_INTERVAL_MS = 30 * 60 * 1000;
+// Adaptive CDN-cached revision polling: 15s when active, backing off up to 45s while idle; paused completely when tab is hidden.
+const REVISION_POLL_MIN_MS = 15000;
+const REVISION_POLL_STEP_MS = 5000;
+const REVISION_POLL_MAX_MS = 45000;
 let revisionPollDelayMs = REVISION_POLL_MIN_MS;
+let stopSharedRevSub: (() => void) | null = null;
 let pollRunning = false;
 let syncLoopActive = false;
 export function isSharedSyncLoopActive(): boolean {
@@ -978,6 +987,10 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       appState.sharedSyncState.retryDelayMs = 2000;
       appState.sharedSyncState.lastError = '';
       adaptivePollDelayMs = POLL_BASE_MS;
+      revisionPollDelayMs = REVISION_POLL_MIN_MS;
+      if (appState.sharedSyncState.revision > 0) {
+        broadcastLocalWarehouseRevision(appState.sharedSyncState.revision);
+      }
       if (res.storageMode) appState.sharedSyncState.storageMode = res.storageMode;
       targetLabel = appState.sharedSyncState.storageMode === 'firestore'
         ? 'Firebase'
@@ -1513,14 +1526,17 @@ function scheduleNextPoll(delay?: number) {
   const state = appState.sharedSyncState;
   if (!syncLoopActive || pollRunning || !appState.appAuthStatusCache.authenticated ||
       navigator.onLine === false || (state.storageMode === 'firestore' && !state.pending)) return;
+  // Zero background invocations while tab is hidden (unless pending offline writes must flush).
+  if (document.hidden && !state.pending) return;
 
   const interval = document.hidden ? 90000
-    : isWarehouseLiveConnected() ? 55000
+    : isWarehouseLiveConnected() ? 90000
     : hasRevisionChannel() ? revisionPollDelayMs : adaptivePollDelayMs;
-  const jitter = document.hidden ? 15000 : 2000;
+  const jitter = document.hidden ? 15000 : 3000;
   state.pollTimer = setTimeout(async () => {
     state.pollTimer = null;
     if (!syncLoopActive || !appState.appAuthStatusCache.authenticated || navigator.onLine === false) return;
+    if (document.hidden && !state.pending) return;
     pollRunning = true;
     lastPollAt = Date.now();
     try {
@@ -1541,7 +1557,7 @@ function scheduleNextPoll(delay?: number) {
           await pullSharedWarehouseState('revision');
         } else {
           if(archiveNextTry && Date.now()>=archiveNextTry) resumeTransactions();
-          revisionPollDelayMs = Math.min(REVISION_POLL_MAX_MS, revisionPollDelayMs + 1000);
+          revisionPollDelayMs = Math.min(REVISION_POLL_MAX_MS, revisionPollDelayMs + REVISION_POLL_STEP_MS);
         }
       }
     } finally {
@@ -1565,15 +1581,18 @@ export function refreshSharedSyncSchedule(event: 'visibility' | 'online' | 'offl
   if (event === 'online') {
     archiveNextTry=0;
     resumeTransactions();
+    revisionPollDelayMs = REVISION_POLL_MIN_MS;
     scheduleNextPoll(0);
   } else if (document.hidden) {
     flushSharedSyncPush();
-    scheduleNextPoll();
+    clearSyncPoll();
+    if (appState.sharedSyncState.pending) scheduleNextPoll();
   } else {
     resumeTransactions();
     // Returning to a tab shortly after a check should not create a second request.
     drainRealtimeUpdate();
-    scheduleNextPoll(Math.max(0, REVISION_POLL_MIN_MS - (Date.now() - Math.max(lastPollAt, lastAuthenticatedReadAttemptAt))));
+    const elapsed = Date.now() - Math.max(lastPollAt, lastAuthenticatedReadAttemptAt);
+    scheduleNextPoll(elapsed >= 10000 ? 0 : Math.max(0, 10000 - elapsed));
   }
 }
 
@@ -1586,6 +1605,12 @@ export function startSharedSyncLoop() {
     liveRevision = Math.max(liveRevision, revision);
     drainRealtimeUpdate();
   }, updateSyncStatusUI);
+  stopSharedRevSub = subscribeSharedWarehouseRevision(revision => {
+    if (revision > Number(appState.sharedSyncState.revision || 0)) {
+      liveRevision = Math.max(liveRevision, revision);
+      drainRealtimeUpdate();
+    }
+  });
   revisionPollDelayMs = REVISION_POLL_MIN_MS;
   lastPollAt = 0;
   lastAuthenticatedReadAttemptAt = 0;
@@ -1605,6 +1630,7 @@ export function stopSharedSyncLoop(resetState?: boolean) {
   realtimePending = false;
   liveRevision = 0;
   onWarehouseLiveRevision(null);
+  if (stopSharedRevSub) { stopSharedRevSub(); stopSharedRevSub = null; }
   setRevisionChannel(null);
   if (window.__sgpCloud && window.__sgpCloud.warehouse && window.__sgpCloud.warehouse.stopRealtime) {
     window.__sgpCloud.warehouse.stopRealtime();

@@ -14,6 +14,12 @@ import {
 
 export interface SuratJalanRecord {
   id: string;
+  arrivalId?: string;
+  receivingId?: string;
+  arrivalTime?: string;
+  sjNumber?: string;
+  poNumber?: string;
+  poTargetQty?: number;
   tgl: string;
   supplier: string;
   noDoc: string;
@@ -35,6 +41,15 @@ export interface SuratJalanRecord {
   updated_by?: string;
   deleted_at?: string;
   deleted_by?: string;
+  forceCompleted?: boolean;
+  forceCompletedType?: 'ALREADY_RECEIVED' | 'WITHOUT_RECEIPT' | 'PARTIAL_RECEIPT';
+  forceCompletedStatusLabel?: string;
+  forceCompletedPreviousStatus?: string;
+  forceCompletedAt?: string;
+  forceCompletedBy?: string;
+  forceCompletedByEmail?: string;
+  forceCompletedReason?: string;
+  forceCompletedSnapshot?: Record<string, unknown>;
 }
 
 export interface SuratJalanInputPayload {
@@ -247,16 +262,30 @@ export function normalizeVehiclePlate(raw: unknown): string {
 
 export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const rawSj = String(src.sjNumber ?? '').trim();
+  const rawPo = String(src.poNumber ?? '').trim();
   const rawNoDoc = String(src.noDoc ?? '').trim();
   const rawPoDelivery = String(src.po_delivery_number ?? src.poNumber ?? src.noPo ?? '').trim();
-  const poDelivery = rawPoDelivery || rawNoDoc;
-  const noDoc = rawNoDoc || rawPoDelivery;
+  const noDoc = rawNoDoc || rawSj || rawPoDelivery;
+  const poDelivery = rawPoDelivery || rawPo || rawNoDoc || rawSj;
+  const sjNumber = rawSj || noDoc;
+  const poNumber = rawPo || poDelivery;
+  const arrivalId = String(src.arrivalId ?? src.receivingId ?? '').trim();
+  const receivingId = String(src.receivingId ?? src.arrivalId ?? '').trim();
+  const arrivalTime = String(src.arrivalTime ?? '').trim();
+  const poTargetNum = Number(src.poTargetQty ?? 0);
   const plate = normalizeVehiclePlate(src.vehicle_plate_number ?? src.noPlat ?? '');
   const driverName = String(src.driver_name ?? src.driver ?? '').trim();
   const qtyNum = Number(src.qty ?? 0);
 
   return {
     id: String(src.id ?? ''),
+    ...(arrivalId ? { arrivalId } : {}),
+    ...(receivingId ? { receivingId } : {}),
+    ...(arrivalTime ? { arrivalTime } : {}),
+    ...(sjNumber ? { sjNumber } : {}),
+    ...(poNumber ? { poNumber } : {}),
+    ...(Number.isFinite(poTargetNum) && poTargetNum > 0 ? { poTargetQty: poTargetNum } : {}),
     tgl: String(src.tgl ?? '').trim(),
     supplier: String(src.supplier ?? '').trim(),
     noDoc,
@@ -278,6 +307,17 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
     ...(src.updated_by ? { updated_by: String(src.updated_by) } : {}),
     ...(src.deleted_at ? { deleted_at: String(src.deleted_at) } : {}),
     ...(src.deleted_by ? { deleted_by: String(src.deleted_by) } : {}),
+    ...(src.forceCompleted === true ? { forceCompleted: true } : {}),
+    ...(src.forceCompletedType ? { forceCompletedType: src.forceCompletedType } : {}),
+    ...(src.forceCompletedStatusLabel ? { forceCompletedStatusLabel: String(src.forceCompletedStatusLabel) } : {}),
+    ...(src.forceCompletedPreviousStatus ? { forceCompletedPreviousStatus: String(src.forceCompletedPreviousStatus) } : {}),
+    ...(src.forceCompletedAt ? { forceCompletedAt: String(src.forceCompletedAt) } : {}),
+    ...(src.forceCompletedBy ? { forceCompletedBy: String(src.forceCompletedBy) } : {}),
+    ...(src.forceCompletedByEmail ? { forceCompletedByEmail: String(src.forceCompletedByEmail) } : {}),
+    ...(src.forceCompletedReason ? { forceCompletedReason: String(src.forceCompletedReason) } : {}),
+    ...(src.forceCompletedSnapshot && typeof src.forceCompletedSnapshot === 'object'
+      ? { forceCompletedSnapshot: src.forceCompletedSnapshot }
+      : {}),
   };
 }
 
@@ -291,8 +331,8 @@ export function validateSuratJalanHeader(input: SuratJalanHeaderPayload): SuratJ
   const supplier = String(input.supplier ?? '').trim();
   const rawPo = String(input.po_delivery_number ?? '').trim();
   const rawNoDoc = String(input.noDoc ?? '').trim();
+  const noDoc = rawNoDoc || rawPo;
   const poDelivery = rawPo || rawNoDoc;
-  const noDoc = poDelivery;
   const plate = normalizeVehiclePlate(input.vehicle_plate_number);
   const driverName = String(input.driver_name ?? '').trim();
 
@@ -313,9 +353,6 @@ export function validateSuratJalanHeader(input: SuratJalanHeaderPayload): SuratJ
   }
   if (plate.length < 3 || plate.length > 64 || !/^[A-Z0-9][A-Z0-9\s\-./]{1,63}$/.test(plate) || !/[A-Z0-9]{2,}/.test(plate.replace(/\s+/g, ''))) {
     return { ok: false, error: 'Format Plat Nomor Kendaraan tidak valid (contoh: B 1234 ABC).', field: 'vehicle_plate_number' };
-  }
-  if (!driverName) {
-    return { ok: false, error: 'Nama Driver wajib diisi.', field: 'driver_name' };
   }
   if (driverName.length > 128) {
     return { ok: false, error: 'Nama Driver maksimal 128 karakter.', field: 'driver_name' };
@@ -398,6 +435,12 @@ export function upsertSuratJalanRegisterEntries(
 
 export function buildSuratJalanRecord(
   validated: {
+    arrivalId?: string;
+    receivingId?: string;
+    arrivalTime?: string;
+    sjNumber?: string;
+    poNumber?: string;
+    poTargetQty?: number;
     tgl: string;
     supplier: string;
     noDoc: string;
@@ -410,9 +453,21 @@ export function buildSuratJalanRecord(
   existingRow?: any
 ): SuratJalanRecord {
   const existing = existingRow && typeof existingRow === 'object' ? existingRow : null;
+  const arrivalId = String(validated.arrivalId ?? validated.receivingId ?? existing?.arrivalId ?? existing?.receivingId ?? '').trim();
+  const receivingId = String(validated.receivingId ?? validated.arrivalId ?? existing?.receivingId ?? existing?.arrivalId ?? '').trim();
+  const arrivalTime = String(validated.arrivalTime ?? existing?.arrivalTime ?? '').trim();
+  const poTargetQty = Number(validated.poTargetQty ?? existing?.poTargetQty ?? 0);
+  const sjNumber = String(validated.sjNumber ?? validated.noDoc ?? existing?.sjNumber ?? '').trim();
+  const poNumber = String(validated.poNumber ?? validated.po_delivery_number ?? existing?.poNumber ?? '').trim();
   const record: SuratJalanRecord = {
     ...(existing || {}),
     id: existing && existing.id ? String(existing.id) : uid(),
+    ...(arrivalId ? { arrivalId } : {}),
+    ...(receivingId ? { receivingId } : {}),
+    ...(arrivalTime ? { arrivalTime } : {}),
+    ...(sjNumber ? { sjNumber } : {}),
+    ...(poNumber ? { poNumber } : {}),
+    ...(Number.isFinite(poTargetQty) && poTargetQty > 0 ? { poTargetQty } : {}),
     tgl: validated.tgl,
     supplier: validated.supplier,
     noDoc: validated.noDoc,

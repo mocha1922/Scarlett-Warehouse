@@ -33,29 +33,21 @@ export class ErrorBoundary extends Component<Props, State> {
           left: '16px',
           zIndex: 9999,
           maxWidth: '420px',
-          background: '#fef2f2',
-          color: '#991b1b',
-          border: '1px solid #fecaca',
-          borderRadius: '10px',
+          background: 'var(--err-bg)',
+          color: 'var(--err-text)',
+          border: '1px solid var(--err-border)',
+          borderRadius: 'var(--radius-sm)',
           padding: '12px 14px',
           fontSize: '13px',
-          boxShadow: '0 8px 24px rgba(15, 23, 42, 0.14)',
+          boxShadow: 'var(--shadow-md)',
         }}
       >
         <div style={{ fontWeight: 700, marginBottom: '4px' }}>Sinkronisasi Cloud Membutuhkan Perhatian</div>
-        <div style={{ wordBreak: 'break-word', marginBottom: '8px' }}>{this.state.errorMessage}</div>
+        <div style={{ wordBreak: 'break-word', marginBottom: '10px' }}>{this.state.errorMessage}</div>
         <button
           type="button"
+          className="btn btn-sm btn-danger"
           onClick={() => this.setState({ errorMessage: null })}
-          style={{
-            padding: '5px 10px',
-            borderRadius: '6px',
-            border: '1px solid #fca5a5',
-            background: '#ffffff',
-            color: '#991b1b',
-            cursor: 'pointer',
-            fontWeight: 600,
-          }}
         >
           Tutup
         </button>

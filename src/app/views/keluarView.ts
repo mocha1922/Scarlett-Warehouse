@@ -1,5 +1,13 @@
+import './keluarView.css';
 import { filterActiveRecords, formatElapsedHMS, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampCreateMetadata, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
+import {
+  buildSmartProductIndex,
+  highlightMatchedTerms,
+  searchSmartProducts,
+  type SmartProductEntry,
+  type SmartSearchHit,
+} from '../core/smartProductSearch.ts';
 import { buildFefoLocationSuggestions, computeStockForMode, computeWarehouseAnalysis, validateKeluarItem } from '../core/stockEngine.ts';
 import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
@@ -11,6 +19,21 @@ import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showT
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { classifyExpiry, esc, fmtNum, getPeriodFileSlug, getPeriodLabel, matchesDatePeriod, normBarcode, normLoc, normSku, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
+
+interface OutboundCartLine {
+  id: string;
+  sku: string;
+  barcode: string;
+  nama: string;
+  lok: string;
+  exp: string;
+  qty: number;
+}
+
+let outboundCartWarehouse = '';
+let outboundCart: OutboundCartLine[] = [];
+let smartSearchOnlyInStock = false;
+let lastSmartSearchQuery = '';
 
 // === HALAMAN 3: BARANG KELUAR (STOCKKEEPER & ADMIN ANCANTHO) ===
 export function renderKeluar(root, d, an) {
@@ -37,10 +60,16 @@ export function renderKeluar(root, d, an) {
     '<button type="button" class="btn btn-wa btn-sm" id="keluar-wa-btn">' + iconSvg('whatsapp') + '<span>Slip WA</span></button>' +
     '</div>';
 
+  if (outboundCartWarehouse !== appState.W.cur) {
+    outboundCartWarehouse = appState.W.cur;
+    outboundCart = [];
+    lastSmartSearchQuery = '';
+  }
+
   var html = pageHeaderHtml(
     'Barang Keluar',
     appState.keluarRole === 'stockkeeper'
-      ? 'Ketik lokasi, pilih barang yang tersedia, lalu isi jumlah yang mau dikeluarkan.'
+      ? 'Ketik nama barang untuk mencari di seluruh lokasi gudang, pilih barang & lokasi asal, lalu isi jumlah keluar.'
       : 'Antrean Admin untuk memproses data keluar Stockkeeper ke sistem Ancantho sesuai lokasi, isi admin & keterangan, lalu Submit Done.',
     roleSwitcher
   );
@@ -100,19 +129,48 @@ export function renderKeluar(root, d, an) {
       ' value="' + esc(editItem ? (editTxWibOut + ' WIB') : (formatWibDateTime() + ' WIB')) + '" aria-label="Waktu Input Otomatis WIB" />' +
       (editItem ? '<div class="muted mono" style="font-size:11px;margin-top:3px">Edit dicatat otomatis: <span data-live-wib-clock="text">' + esc(formatWibDateTime() + ' WIB') + '</span></div>' : '') +
       '</div>' +
-      '<div class="field"><label for="out-lok">Lokasi</label><div class="scan-row"><input id="out-lok" type="text" class="input" list="dl-keluar-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Scan atau ketik lokasi" autocomplete="off" required /><button type="button" id="out-scan-location" class="btn">Scan Lokasi</button></div><div id="out-loc-chips" class="fefo-chip-row"></div></div>' +
-      '<div class="field span-2"><label for="out-product">Barang di lokasi</label><select id="out-product" class="input" aria-describedby="out-product-status"></select>' +
-      '<div id="out-product-status" class="muted" style="font-size:12px;margin-top:4px" aria-live="polite"></div></div>' +
-      '<div class="field"><label for="out-sku">SKU</label><input id="out-sku" class="input mono" readonly /></div>' +
-      '<div class="field span-2"><label for="out-bc">Barcode</label><input id="out-bc" type="text" class="input mono" readonly placeholder="Otomatis dari barang di lokasi" /><div id="out-prod-preview" class="muted" style="font-size:12px;margin-top:4px"></div></div>' +
+
+      // 1. SMART SEARCH BY PRODUCT NAME (ALL LOCATIONS ACROSS WAREHOUSE)
+      '<div class="field span-2" style="grid-column:1 / -1">' +
+      '<div class="ks-search-box">' +
+      '<div class="ks-search-label-row">' +
+      '<label for="out-smart-search">1. Cari Nama Barang (Smart Search — Seluruh Lokasi Gudang)</label>' +
+      '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500;cursor:pointer;color:var(--text-muted)">' +
+      '<input id="out-smart-only-stock" type="checkbox"' + (smartSearchOnlyInStock ? ' checked' : '') + ' /> Hanya stok tersedia</label>' +
+      '</div>' +
+      '<div class="ks-search-input-row">' +
+      '<div class="ks-search-input-wrap">' +
+      '<input id="out-smart-search" type="text" class="input" autocomplete="off" enterkeyhint="search" placeholder="Ketik nama barang (bisa sebagian kata, acak urutan, atau typo ringan)…" value="' + esc(editItem ? '' : lastSmartSearchQuery) + '" />' +
+      '<button type="button" id="out-smart-clear" class="ks-clear-btn" title="Bersihkan pencarian" aria-label="Bersihkan pencarian" hidden>×</button>' +
+      '</div>' +
+      '<button type="button" id="out-scan-product" class="btn btn-sm">Scan Barcode</button>' +
+      '</div>' +
+      '<div class="muted" style="font-size:11.5px;margin-top:6px">Kenali barang lewat nama — sistem otomatis mengambil SKU dan menampilkan seluruh lokasi penyimpanan beserta stoknya. Pilih hasil yang tepat sebelum mengisi Qty.</div>' +
+      '<div id="out-smart-results" hidden></div>' +
+      '</div>' +
+      '<div id="out-selected-panel" hidden></div>' +
+      '</div>' +
+
+      // 2. LOCATION & OPTIONAL RACK-FIRST FALLBACK (100% preserved)
+      '<div class="field"><label for="out-lok">2. Lokasi Asal Pengeluaran *</label><div class="scan-row"><input id="out-lok" type="text" class="input" list="dl-keluar-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Pilih dari daftar lokasi di atas atau scan rak" autocomplete="off" required /><button type="button" id="out-scan-location" class="btn">Scan Lokasi</button></div><div id="out-loc-chips" class="fefo-chip-row"></div></div>' +
       '<div class="field"><label for="out-exp">Expiry Date</label><select id="out-exp" class="input"></select><small>FEFO hanya saran. Pilih expiry sesuai batch fisik.</small></div>' +
-      '<div class="field"><label for="out-qty">Qty</label><input id="out-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
-      '<div class="field"><div style="display:flex;gap:8px;flex-wrap:wrap">' +
-      '<button type="submit" class="btn btn-primary">' + (editItem ? 'Simpan Perubahan' : 'Simpan Barang Keluar') + '</button>' +
-      (editItem ? '<button type="button" class="btn" id="out-cancel-edit-btn">Batal</button>' : '') +
+      '<div class="field"><label for="out-qty">3. Qty Keluar *</label><input id="out-qty" type="text" inputmode="decimal" enterkeyhint="done" class="input num" value="' + esc(defaultQty) + '" placeholder="0" required /></div>' +
+      '<div class="field"><label for="out-sku">SKU (Otomatis dari Master)</label><input id="out-sku" class="input mono" readonly placeholder="Terisi otomatis setelah pilih barang" /></div>' +
+      '<div class="field"><label for="out-bc">Barcode (Otomatis)</label><input id="out-bc" type="text" class="input mono" readonly placeholder="Terisi otomatis dari master produk" /><div id="out-prod-preview" class="muted" style="font-size:12px;margin-top:4px"></div></div>' +
+      '<div class="field"><label for="out-product">Barang di Lokasi Ini (Alternatif Scan Rak)</label><select id="out-product" class="input" aria-describedby="out-product-status"></select>' +
+      '<div id="out-product-status" class="muted" style="font-size:11.5px;margin-top:4px" aria-live="polite"></div></div>' +
+      '<div class="field" style="grid-column:1 / -1"><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+      (editItem
+        ? '<button type="submit" class="btn btn-primary">Simpan Perubahan</button><button type="button" class="btn" id="out-cancel-edit-btn">Batal</button>'
+        : (outboundCart.length > 0
+            ? '<button type="button" class="btn btn-primary" id="out-add-cart-btn">+ Tambah ke Daftar Keluar</button>' +
+              '<button type="submit" class="btn" id="out-direct-submit-btn">Simpan Baris Ini Saja</button>'
+            : '<button type="submit" class="btn btn-primary" id="out-direct-submit-btn">Simpan Barang Keluar</button>' +
+              '<button type="button" class="btn" id="out-add-cart-btn">+ Tambah ke Daftar (Multi-Barang / Multi-Lokasi)</button>')) +
       '</div></div>' +
       '</form>' +
       '<datalist id="dl-keluar-lokasi">' + locOpts + '</datalist>' +
+      (!editItem ? '<div id="out-cart-container"></div>' : '') +
       (rapidOutRow ? (
         '<div class="rapid-strip">' +
         '<div class="rapid-strip-info"><strong>Barang keluar terakhir:</strong> ' + esc(rapidOutRow.nama || rapidOutRow.sku) + ' · <span class="masuk-loc-pill">' + esc(rapidOutRow.lok) + '</span> · Keluar saat ini <strong class="num">-' + fmtNum(rapidOutRow.qty) + ' PCS</strong> · <span class="mono" style="font-size:12px">' + esc(getRecordUpdatedTimestamp(rapidOutRow)) + ' WIB</span></div>' +
@@ -186,13 +244,23 @@ export function renderKeluar(root, d, an) {
     root.innerHTML = html;
 
     var skNameEl = byId('out-sk-name');
+    var smartSearchEl = byId<HTMLInputElement>('out-smart-search');
+    var smartClearEl = byId<HTMLButtonElement>('out-smart-clear');
+    var smartOnlyStockEl = byId<HTMLInputElement>('out-smart-only-stock');
+    var smartResultsEl: HTMLElement = byId('out-smart-results');
+    var selectedPanelEl: HTMLElement = byId('out-selected-panel');
+    var cartContainerEl: HTMLElement = byId('out-cart-container');
     var bcEl = byId('out-bc');
     var lokEl = byId('out-lok');
     var productEl = byId('out-product');
     var productStatusEl = byId('out-product-status');
     var skuEl = byId('out-sku');
-    var locationProducts = [];
-    var selectedProduct = null;
+    var locationProducts: any[] = [];
+    var selectedProduct: any = null;
+    var selectedCatalogEntry: SmartProductEntry | null = null;
+    var smartHits: SmartSearchHit[] = [];
+    var smartVisibleLimit = 12;
+    var smartFocusIdx = -1;
     var expEl = byId('out-exp');
     var qtyEl = byId('out-qty');
     var prodPrevEl = byId('out-prod-preview');
@@ -213,30 +281,573 @@ export function renderKeluar(root, d, an) {
       safeSet(SOUND_KEY, appState.soundEnabled);
     });
 
-    function buildEffectiveStockMap(data, stockMap) {
-      var currentEdit = editItem && (data.keluar || []).find(function (row) { return row.id === editItem.id && !isRecordDeleted(row); });
-      if (!currentEdit || !currentEdit.tgl || (data.cutoff && currentEdit.tgl < data.cutoff) ||
-          (data.mode === 'all' && currentEdit.n !== 1)) return stockMap;
+    function buildEffectiveStockMap(data, stockMap, includeCartDeductions?: boolean) {
       var copy = Object.assign(Object.create(null), stockMap);
-      var oldKey = stockKey(currentEdit.lok, currentEdit.sku, currentEdit.barcode);
-      if (copy[oldKey]) {
-        copy[oldKey] = Object.assign({}, copy[oldKey], {
-          qty: Number(copy[oldKey].qty || 0) + Number(currentEdit.qty || 0)
+      var currentEdit = editItem && (data.keluar || []).find(function (row) { return row.id === editItem.id && !isRecordDeleted(row); });
+      if (currentEdit && currentEdit.tgl && (!data.cutoff || currentEdit.tgl >= data.cutoff) &&
+          (data.mode !== 'all' || currentEdit.n === 1)) {
+        var oldKey = stockKey(currentEdit.lok, currentEdit.sku, currentEdit.barcode);
+        if (copy[oldKey]) {
+          copy[oldKey] = Object.assign({}, copy[oldKey], {
+            qty: Number(copy[oldKey].qty || 0) + Number(currentEdit.qty || 0)
+          });
+        } else if (currentEdit.lok && currentEdit.sku) {
+          copy[oldKey] = {
+            key: oldKey,
+            lok: normLoc(currentEdit.lok),
+            barcode: normBarcode(currentEdit.barcode),
+            sku: normSku(currentEdit.sku),
+            nama: currentEdit.nama || '',
+            qty: Number(currentEdit.qty || 0)
+          };
+        }
+      }
+      if (includeCartDeductions && !editItem && outboundCart.length > 0) {
+        outboundCart.forEach(function (item) {
+          var ck = stockKey(item.lok, item.sku, item.barcode);
+          if (copy[ck]) {
+            copy[ck] = Object.assign({}, copy[ck], {
+              qty: Number(copy[ck].qty || 0) - Number(item.qty || 0)
+            });
+          }
         });
-      } else if (currentEdit.lok && currentEdit.sku) {
-        copy[oldKey] = {
-          key: oldKey,
-          lok: normLoc(currentEdit.lok),
-          barcode: normBarcode(currentEdit.barcode),
-          sku: normSku(currentEdit.sku),
-          nama: currentEdit.nama || '',
-          qty: Number(currentEdit.qty || 0)
-        };
       }
       return copy;
     }
 
-    var availableStock = Object.values(buildEffectiveStockMap(d, an.stockMap)) as Record<string, any>[];
+    function getCartReservedFor(lok: string, sku: string, barcode: string): number {
+      if (editItem || !outboundCart.length) return 0;
+      var targetK = stockKey(lok, sku, barcode);
+      return outboundCart.reduce(function (sum, item) {
+        return stockKey(item.lok, item.sku, item.barcode) === targetK ? sum + Number(item.qty || 0) : sum;
+      }, 0);
+    }
+
+    var effectiveBaseStockMap = buildEffectiveStockMap(d, an.stockMap, false);
+    var availableStock = Object.values(effectiveBaseStockMap) as Record<string, any>[];
+    var smartIndex: SmartProductEntry[] = buildSmartProductIndex(d.master, effectiveBaseStockMap, an.batchRows || [], expMonths);
+
+    function findCatalogEntry(skuVal: string, bcVal: string): SmartProductEntry | null {
+      var ns = normSku(skuVal);
+      var nb = normBarcode(bcVal);
+      if (!ns && !nb) return null;
+      return (
+        smartIndex.find((e) => e.sku === ns && (!nb || e.barcode === nb || e.barcodes.includes(nb))) ||
+        smartIndex.find((e) => e.sku === ns) ||
+        (nb ? smartIndex.find((e) => e.barcode === nb || e.barcodes.includes(nb)) : null) ||
+        null
+      );
+    }
+
+    function renderSelectedProductPanel() {
+      if (!selectedPanelEl) return;
+      if (!selectedCatalogEntry) {
+        selectedPanelEl.hidden = true;
+        selectedPanelEl.innerHTML = '';
+        return;
+      }
+      var entry = selectedCatalogEntry;
+      var activeLoc = normLoc(lokEl.value);
+      var totalReservedForEntry = entry.locations.reduce(function (s, l) {
+        return s + getCartReservedFor(l.lok, entry.sku, l.barcode || entry.barcode);
+      }, 0);
+      var effectiveTotal = Math.max(0, entry.totalStock - totalReservedForEntry);
+
+      var locsHtml = entry.locations.length
+        ? '<div class="ks-loc-grid">' +
+          entry.locations
+            .map(function (loc, idx) {
+              var reserved = getCartReservedFor(loc.lok, entry.sku, loc.barcode || entry.barcode);
+              var remain = Math.max(0, loc.qty - reserved);
+              var isSel = activeLoc === loc.lok;
+              var expTag = loc.fefoExp
+                ? '<div style="font-size:11.5px;margin-top:2px">' +
+                  (idx === 0 ? '<span class="badge badge-info" style="font-size:10.5px">FEFO #1</span> ' : '') +
+                  '<span class="muted">Exp ' + esc(loc.fefoExp) + (loc.fefoLabel ? ' · ' + esc(loc.fefoLabel) : '') + '</span></div>'
+                : '<div class="muted" style="font-size:11.5px">Tanpa data expiry</div>';
+              var reservedTag =
+                reserved > 0
+                  ? '<div class="muted" style="font-size:11px">Di daftar: ' + fmtNum(reserved) + ' · Sisa: <strong>' + fmtNum(remain) + ' PCS</strong></div>'
+                  : '';
+              return (
+                '<button type="button" class="ks-loc-card' +
+                (isSel ? ' is-active' : '') +
+                (remain <= 0 ? ' is-depleted' : '') +
+                '" data-ks-pick-loc="' + esc(loc.lok) + '" data-ks-pick-bc="' + esc(loc.barcode || entry.barcode) + '">' +
+                '<div class="ks-loc-card-top">' +
+                '<span class="ks-loc-name">' + esc(loc.lok) + '</span>' +
+                '<span class="ks-loc-qty">' + fmtNum(remain) + ' PCS</span>' +
+                '</div>' +
+                expTag +
+                reservedTag +
+                '</button>'
+              );
+            })
+            .join('') +
+          '</div>'
+        : '<div class="inline-alert warn" style="margin:0">Barang ini terdaftar di Master, tetapi stok tersedia di seluruh lokasi saat ini <strong>0 PCS</strong>.</div>';
+
+      selectedPanelEl.hidden = false;
+      selectedPanelEl.innerHTML =
+        '<div class="ks-selected-card">' +
+        '<div class="ks-selected-head">' +
+        '<div>' +
+        '<h3 class="ks-selected-title">' + esc(entry.nama) + '</h3>' +
+        '<div class="ks-selected-meta">' +
+        '<span>SKU: <strong class="mono">' + esc(entry.sku) + '</strong></span>' +
+        (entry.barcode ? '<span>Barcode: <strong class="mono">' + esc(entry.barcode) + '</strong></span>' : '') +
+        '<span>Total Stok Tersedia: <strong style="color:' + (effectiveTotal > 0 ? 'var(--ok-text)' : 'var(--err-text)') + '">' + fmtNum(effectiveTotal) + ' PCS</strong>' +
+        (totalReservedForEntry > 0 ? ' (dari ' + fmtNum(entry.totalStock) + ' PCS)' : '') +
+        '</span>' +
+        '<span>Lokasi: <strong>' + fmtNum(entry.locationCount) + ' rak</strong></span>' +
+        '</div></div>' +
+        '<button type="button" class="btn btn-sm" id="ks-change-product-btn">Ganti Barang</button>' +
+        '</div>' +
+        '<div style="font-size:12px;font-weight:650;color:var(--text-muted);margin-bottom:8px">Pilih lokasi asal pengeluaran (klik lokasi untuk mengisi otomatis):</div>' +
+        locsHtml +
+        '</div>';
+
+      var changeBtn = byId('ks-change-product-btn');
+      if (changeBtn) {
+        changeBtn.addEventListener('click', function () {
+          selectedCatalogEntry = null;
+          selectedProduct = null;
+          skuEl.value = '';
+          bcEl.value = '';
+          if (!appState.scanPref.lockLoc) lokEl.value = '';
+          renderSelectedProductPanel();
+          syncLocationProducts(false);
+          updateLiveStatus();
+          if (smartSearchEl) {
+            smartSearchEl.focus();
+            smartSearchEl.select();
+          }
+        });
+      }
+
+      selectedPanelEl.querySelectorAll<HTMLButtonElement>('[data-ks-pick-loc]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var pickedLoc = normLoc(btn.getAttribute('data-ks-pick-loc') || '');
+          var pickedBc = normBarcode(btn.getAttribute('data-ks-pick-bc') || entry.barcode);
+          lokEl.value = pickedLoc;
+          if (appState.scanPref.lockLoc) appState.scanPref.lastLoc = pickedLoc;
+          selectedProduct = {
+            lok: pickedLoc,
+            sku: entry.sku,
+            barcode: pickedBc,
+            nama: entry.nama,
+          };
+          syncLocationProducts(false);
+          renderSelectedProductPanel();
+          updateLiveStatus();
+          qtyEl.focus();
+          qtyEl.select();
+        });
+      });
+    }
+
+    function applySelectedCatalogProduct(entry: SmartProductEntry) {
+      selectedCatalogEntry = entry;
+      if (smartResultsEl) {
+        smartResultsEl.hidden = true;
+        smartResultsEl.innerHTML = '';
+      }
+      smartHits = [];
+      smartFocusIdx = -1;
+      lastSmartSearchQuery = entry.nama;
+      if (smartSearchEl) smartSearchEl.value = entry.nama;
+      if (smartClearEl) smartClearEl.hidden = false;
+
+      // If locked/typed location already holds this SKU, keep it; if only 1 location exists, pre-fill location for speed; otherwise let user pick location
+      var currentLoc = normLoc(lokEl.value);
+      var matchingCurrent = entry.locations.find((l) => l.lok === currentLoc);
+      if (matchingCurrent) {
+        selectedProduct = {
+          lok: matchingCurrent.lok,
+          sku: entry.sku,
+          barcode: matchingCurrent.barcode || entry.barcode,
+          nama: entry.nama,
+        };
+      } else if (entry.locations.length === 1) {
+        var onlyLoc = entry.locations[0];
+        lokEl.value = onlyLoc.lok;
+        selectedProduct = {
+          lok: onlyLoc.lok,
+          sku: entry.sku,
+          barcode: onlyLoc.barcode || entry.barcode,
+          nama: entry.nama,
+        };
+      } else {
+        if (!appState.scanPref.lockLoc) lokEl.value = '';
+        selectedProduct = {
+          lok: '',
+          sku: entry.sku,
+          barcode: entry.barcode,
+          nama: entry.nama,
+        };
+      }
+
+      syncLocationProducts(false);
+      renderSelectedProductPanel();
+      updateLiveStatus();
+      playBeep(entry.totalStock > 0);
+      if (entry.locations.length === 1) {
+        qtyEl.focus();
+        qtyEl.select();
+      }
+    }
+
+    function renderSmartSearchResults(rawQuery: string, limitCount: number) {
+      if (!smartResultsEl) return;
+      var qStr = String(rawQuery || '').trim();
+      if (smartClearEl) smartClearEl.hidden = !qStr;
+      if (!qStr) {
+        smartResultsEl.hidden = true;
+        smartResultsEl.innerHTML = '';
+        smartHits = [];
+        smartFocusIdx = -1;
+        return;
+      }
+
+      var res = searchSmartProducts(smartIndex, qStr, {
+        limit: limitCount,
+        offset: 0,
+        onlyInStock: smartSearchOnlyInStock,
+      });
+      smartHits = res.items;
+      smartFocusIdx = -1;
+
+      if (res.totalMatches === 0) {
+        smartResultsEl.hidden = false;
+        smartResultsEl.innerHTML =
+          '<div class="ks-results-panel">' +
+          '<div class="ks-results-head"><span>Tidak ditemukan barang yang cocok untuk <strong>"' + esc(qStr) + '"</strong>.</span></div>' +
+          '<div style="padding:12px 14px;font-size:12.5px" class="muted">Coba ketik kata kunci lain dari nama barang (mis. kata utama, varian, atau ukuran), atau nonaktifkan filter "Hanya stok tersedia".</div>' +
+          '</div>';
+        return;
+      }
+
+      var rowsHtml = res.items
+        .map(function (hit, idx) {
+          var e = hit.entry;
+          var tierBadgeCls =
+            hit.matchTier <= 2
+              ? 'badge-ok'
+              : hit.matchTier === 3
+                ? 'badge-info'
+                : hit.matchTier === 4
+                  ? 'badge-warn'
+                  : 'badge-neutral';
+          var locChips = e.locations.length
+            ? '<div class="ks-result-locs">' +
+              e.locations
+                .slice(0, 4)
+                .map(function (l) {
+                  return '<span class="ks-loc-preview"><strong class="mono">' + esc(l.lok) + '</strong>: ' + fmtNum(l.qty) + ' pcs</span>';
+                })
+                .join('') +
+              (e.locations.length > 4
+                ? '<span class="ks-loc-preview">+' + fmtNum(e.locations.length - 4) + ' lokasi lainnya</span>'
+                : '') +
+              '</div>'
+            : '';
+
+          return (
+            '<button type="button" class="ks-result-item' + (e.totalStock <= 0 ? ' is-empty' : '') + '" data-ks-hit-idx="' + idx + '">' +
+            '<div class="ks-result-top">' +
+            '<span class="ks-result-name">' + highlightMatchedTerms(e.nama, qStr) + '</span>' +
+            '<span class="badge ' + tierBadgeCls + '" style="flex:none">' + esc(hit.matchLabel) + ' · ' + hit.relevancePct + '%</span>' +
+            '</div>' +
+            '<div class="ks-result-meta">' +
+            '<span>Total Stok: <strong style="color:' + (e.totalStock > 0 ? 'var(--ok-text)' : 'var(--err-text)') + '">' + fmtNum(e.totalStock) + ' PCS</strong></span>' +
+            '<span><strong>' + fmtNum(e.locationCount) + '</strong> lokasi</span>' +
+            '<span class="mono">SKU: ' + esc(e.sku) + '</span>' +
+            (e.barcode ? '<span class="mono">BC: ' + esc(e.barcode) + '</span>' : '') +
+            (hit.matchedAlias ? '<span class="badge badge-neutral">Alias: ' + esc(hit.matchedAlias) + '</span>' : '') +
+            '</div>' +
+            locChips +
+            '</button>'
+          );
+        })
+        .join('');
+
+      var moreBtnHtml = res.hasMore
+        ? '<div class="ks-results-footer"><button type="button" class="btn btn-sm" id="ks-load-more-btn">Tampilkan lebih banyak (' +
+          fmtNum(res.items.length) + ' / ' + fmtNum(res.totalMatches) + ' hasil)</button></div>'
+        : '';
+
+      smartResultsEl.hidden = false;
+      smartResultsEl.innerHTML =
+        '<div class="ks-results-panel">' +
+        '<div class="ks-results-head">' +
+        '<span>Menampilkan <strong>' + fmtNum(res.items.length) + '</strong> dari <strong>' + fmtNum(res.totalMatches) + '</strong> barang relevan</span>' +
+        '<span>Klik barang yang tepat untuk melihat semua lokasinya</span>' +
+        '</div>' +
+        '<div class="ks-results-list" role="listbox" aria-label="Hasil pencarian barang">' +
+        rowsHtml +
+        '</div>' +
+        moreBtnHtml +
+        '</div>';
+
+      smartResultsEl.querySelectorAll<HTMLButtonElement>('[data-ks-hit-idx]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var idx = Number(btn.getAttribute('data-ks-hit-idx'));
+          if (smartHits[idx]) applySelectedCatalogProduct(smartHits[idx].entry);
+        });
+      });
+
+      var moreBtn = byId('ks-load-more-btn');
+      if (moreBtn) {
+        moreBtn.addEventListener('click', function () {
+          smartVisibleLimit = Math.min(50, smartVisibleLimit + 12);
+          renderSmartSearchResults(smartSearchEl ? smartSearchEl.value : qStr, smartVisibleLimit);
+        });
+      }
+    }
+
+    function updateSmartFocusVisual() {
+      if (!smartResultsEl) return;
+      smartResultsEl.querySelectorAll<HTMLElement>('[data-ks-hit-idx]').forEach(function (el, idx) {
+        var active = idx === smartFocusIdx;
+        el.classList.toggle('is-focused', active);
+        if (active) el.scrollIntoView({ block: 'nearest' });
+      });
+    }
+
+    if (smartSearchEl) {
+      var debouncedSmartSearch = debounceFn(function () {
+        lastSmartSearchQuery = smartSearchEl.value;
+        smartVisibleLimit = 12;
+        renderSmartSearchResults(smartSearchEl.value, smartVisibleLimit);
+      }, 160);
+      smartSearchEl.addEventListener('input', function () {
+        if (smartClearEl) smartClearEl.hidden = !smartSearchEl.value.trim();
+        debouncedSmartSearch();
+      });
+      smartSearchEl.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowDown' && smartHits.length > 0) {
+          e.preventDefault();
+          smartFocusIdx = (smartFocusIdx + 1) % smartHits.length;
+          updateSmartFocusVisual();
+        } else if (e.key === 'ArrowUp' && smartHits.length > 0) {
+          e.preventDefault();
+          smartFocusIdx = smartFocusIdx <= 0 ? smartHits.length - 1 : smartFocusIdx - 1;
+          updateSmartFocusVisual();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          // Require explicit user highlight (ArrowDown/ArrowUp) to confirm; NEVER blindly auto-select first fuzzy hit
+          if (smartFocusIdx >= 0 && smartHits[smartFocusIdx]) {
+            applySelectedCatalogProduct(smartHits[smartFocusIdx].entry);
+          } else {
+            smartVisibleLimit = 12;
+            renderSmartSearchResults(smartSearchEl.value, smartVisibleLimit);
+          }
+        } else if (e.key === 'Escape') {
+          if (smartResultsEl) smartResultsEl.hidden = true;
+          smartFocusIdx = -1;
+        }
+      });
+    }
+
+    if (smartClearEl && smartSearchEl) {
+      smartClearEl.hidden = !smartSearchEl.value.trim();
+      smartClearEl.addEventListener('click', function () {
+        smartSearchEl.value = '';
+        lastSmartSearchQuery = '';
+        renderSmartSearchResults('', 12);
+        smartSearchEl.focus();
+      });
+    }
+
+    if (smartOnlyStockEl) {
+      smartOnlyStockEl.addEventListener('change', function () {
+        smartSearchOnlyInStock = smartOnlyStockEl.checked;
+        if (smartSearchEl && smartSearchEl.value.trim()) {
+          smartVisibleLimit = 12;
+          renderSmartSearchResults(smartSearchEl.value, smartVisibleLimit);
+        }
+      });
+    }
+
+    var scanProductBtn = byId('out-scan-product');
+    if (scanProductBtn) {
+      scanProductBtn.addEventListener('click', function () {
+        openCameraScanner(function (code) {
+          var clean = String(code || '').trim();
+          if (!clean) return;
+          if (smartSearchEl) smartSearchEl.value = clean;
+          lastSmartSearchQuery = clean;
+          var directHit = findCatalogEntry(clean, clean);
+          if (directHit) {
+            applySelectedCatalogProduct(directHit);
+          } else {
+            smartVisibleLimit = 12;
+            renderSmartSearchResults(clean, smartVisibleLimit);
+          }
+        });
+      });
+    }
+
+    function renderOutboundCart() {
+      if (!cartContainerEl || editItem) return;
+      if (!outboundCart.length) {
+        cartContainerEl.innerHTML = '';
+        return;
+      }
+      var totalPcs = outboundCart.reduce(function (s, x) { return s + Number(x.qty || 0); }, 0);
+      var uniqueSkuCount = new Set(outboundCart.map((x) => x.sku)).size;
+      cartContainerEl.innerHTML =
+        '<div class="ks-cart-card">' +
+        '<div class="ks-cart-head">' +
+        '<div><h3 class="card-title" style="margin:0">Daftar Barang Keluar Sesi Ini (' + fmtNum(outboundCart.length) + ' baris lokasi)</h3>' +
+        '<div class="muted" style="font-size:12px">' + fmtNum(uniqueSkuCount) + ' produk · Total <strong>' + fmtNum(totalPcs) + ' PCS</strong> · Setiap lokasi dicatat terpisah.</div></div>' +
+        '<button type="button" class="btn btn-sm" id="out-clear-cart-btn">Kosongkan Daftar</button>' +
+        '</div>' +
+        '<div class="table-wrap"><table><thead><tr><th>#</th><th>Nama Barang &amp; SKU</th><th>Lokasi Asal</th><th>Expiry</th><th class="right">Qty</th><th class="right">Aksi</th></tr></thead><tbody>' +
+        outboundCart
+          .map(function (item, idx) {
+            return (
+              '<tr>' +
+              '<td class="num">' + (idx + 1) + '</td>' +
+              '<td><strong>' + esc(item.nama) + '</strong><div class="muted mono" style="font-size:11px">SKU: ' + esc(item.sku) + (item.barcode ? ' · ' + esc(item.barcode) : '') + '</div></td>' +
+              '<td><span class="masuk-loc-pill">' + esc(item.lok) + '</span></td>' +
+              '<td class="num">' + esc(item.exp || '—') + '</td>' +
+              '<td class="right num"><strong>-' + fmtNum(item.qty) + '</strong></td>' +
+              '<td class="right"><button type="button" class="btn btn-sm btn-danger" data-ks-del-cart="' + esc(item.id) + '">Hapus</button></td>' +
+              '</tr>'
+            );
+          })
+          .join('') +
+        '</tbody></table></div>' +
+        '<div class="ks-cart-actions">' +
+        '<span class="muted" style="font-size:12.5px">Anda masih bisa menambah lokasi lain untuk barang yang sama, atau mencari barang lain di atas.</span>' +
+        '<button type="button" class="btn btn-primary" id="out-commit-cart-btn">Simpan Semua Barang Keluar (' + fmtNum(outboundCart.length) + ' baris · ' + fmtNum(totalPcs) + ' PCS)</button>' +
+        '</div></div>';
+
+      cartContainerEl.querySelectorAll<HTMLButtonElement>('[data-ks-del-cart]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var cid = b.getAttribute('data-ks-del-cart') || '';
+          outboundCart = outboundCart.filter((x) => x.id !== cid);
+          renderOutboundCart();
+          renderSelectedProductPanel();
+          updateLiveStatus();
+          if (!outboundCart.length) renderApp();
+        });
+      });
+
+      var clearCartBtn = byId('out-clear-cart-btn');
+      if (clearCartBtn) {
+        clearCartBtn.addEventListener('click', function () {
+          outboundCart = [];
+          renderApp();
+        });
+      }
+
+      var commitCartBtn = byId('out-commit-cart-btn');
+      if (commitCartBtn) {
+        commitCartBtn.addEventListener('click', function () {
+          commitOutboundCart();
+        });
+      }
+    }
+
+    function commitOutboundCart() {
+      var skName = String(skNameEl.value || '').trim();
+      if (!skName) {
+        playBeep(false);
+        showToast('Nama Stockkeeper wajib diisi', 'warn');
+        skNameEl.focus();
+        return;
+      }
+      if (!outboundCart.length) {
+        showToast('Daftar barang keluar masih kosong', 'warn');
+        return;
+      }
+
+      var dSave = curData();
+      var runningMap = Object.assign(Object.create(null), computeStockForMode(dSave));
+      var tgl = todayISO();
+
+      // Validate ALL rows sequentially against running stock before mutating anything
+      for (var i = 0; i < outboundCart.length; i++) {
+        var row = outboundCart[i];
+        var chk = validateKeluarItem(
+          { tgl: tgl, lok: row.lok, sku: row.sku, barcode: row.barcode, qty: row.qty },
+          dSave,
+          runningMap,
+          true
+        );
+        if (!chk.ok) {
+          playBeep(false);
+          showToast('Baris #' + (i + 1) + ' (' + row.nama + ' · ' + row.lok + '): ' + chk.text, 'err');
+          return;
+        }
+        var k = stockKey(row.lok, row.sku, row.barcode);
+        if (runningMap[k]) {
+          runningMap[k] = Object.assign({}, runningMap[k], {
+            qty: Number(runningMap[k].qty || 0) - Number(row.qty || 0),
+          });
+        }
+      }
+
+      appState.keluarStockkeeperName = skName;
+      appState.W.user = skName;
+      saveRegistry();
+
+      var lastId = '';
+      var totalPcsCommitted = 0;
+      outboundCart.forEach(function (item) {
+        var newOutId = uid();
+        var createdOut = stampCreateMetadata(
+          {
+            id: newOutId,
+            tgl: tgl,
+            barcode: item.barcode,
+            sku: item.sku,
+            nama: item.nama,
+            lok: item.lok,
+            qty: item.qty,
+            exp: item.exp,
+            ket: '',
+            by: skName,
+            n: 1,
+            ancanthoDone: false,
+            ancanthoBy: '',
+            ancanthoKet: '',
+            ancanthoAt: '',
+          },
+          { actor: skName }
+        );
+        dSave.keluar.push(createdOut);
+        recordAuditEvent(dSave, {
+          module: 'BARANG_KELUAR',
+          action: 'CREATE',
+          entityId: createdOut.id,
+          entityLabel: (createdOut.sku || '') + ' · ' + (createdOut.nama || ''),
+          actor: skName,
+          summary: 'Input Barang Keluar ' + (createdOut.nama || createdOut.sku) + ' (' + item.lok + ', -' + item.qty + ')',
+          after: createdOut,
+        });
+        lastId = newOutId;
+        totalPcsCommitted += Number(item.qty || 0);
+      });
+
+      var savedCount = outboundCart.length;
+      outboundCart = [];
+      lastSmartSearchQuery = '';
+      appState.lastRapidKeluarId = lastId;
+      writeWarehouseData(appState.W.cur, dSave);
+      playBeep(true);
+      showToast(
+        savedCount + ' baris barang keluar dicatat oleh ' + skName + ' (-' + fmtNum(totalPcsCommitted) + ' PCS)',
+        'ok'
+      );
+      renderApp();
+      setTimeout(function () {
+        var nextSearch = byId('out-smart-search');
+        if (nextSearch) nextSearch.focus();
+      }, 20);
+    }
 
     function syncLocationProducts(autoSelect) {
       var location = normLoc(lokEl.value);
@@ -246,28 +857,40 @@ export function renderKeluar(root, d, an) {
         return (first.nama || first.sku).localeCompare(second.nama || second.sku) ||
           first.sku.localeCompare(second.sku) || first.barcode.localeCompare(second.barcode);
       }) : [];
-      productEl.innerHTML = '<option value="">Pilih barang</option>' + locationProducts.map(function (row, index) {
+      productEl.innerHTML = '<option value="">Pilih barang di lokasi ini</option>' + locationProducts.map(function (row, index) {
         var barcode = row.barcode ? ' · Barcode ' + row.barcode : '';
         return '<option value="' + index + '">' + esc((row.nama || row.sku) +
           ' · SKU ' + row.sku + barcode + ' · ' + fmtNum(row.qty) + ' PCS') + '</option>';
       }).join('');
       productEl.disabled = !locationProducts.length;
-      productEl.size = locationProducts.length > 1 ? Math.min(locationProducts.length + 1, 5) : 1;
-      productStatusEl.textContent = !location ? 'Isi lokasi untuk melihat daftar barang.' :
-        !locationProducts.length ? 'Tidak ada stok tersedia di lokasi ini.' :
-        locationProducts.length > 1 ? 'Pilih barang yang mau dikeluarkan.' : '';
+      productEl.size = 1;
+      productStatusEl.textContent = !location
+        ? 'Opsional jika scan rak dulu — atau gunakan Smart Search Nama Barang di atas.'
+        : !locationProducts.length
+          ? 'Tidak ada stok tersedia di lokasi ini.'
+          : locationProducts.length + ' barang tersedia di lokasi ' + location + '.';
 
       var product = selectedProduct;
       var index = product ? locationProducts.findIndex(function (row) {
-        return row.sku === product.sku && row.barcode === product.barcode;
+        return row.sku === product.sku && (!product.barcode || row.barcode === product.barcode);
       }) : -1;
       if (index >= 0) {
         selectLocationProduct(locationProducts[index]);
+      } else if (selectedCatalogEntry) {
+        // Keep Smart Search selected product metadata visible even while user picks a valid location
+        selectLocationProduct({
+          lok: location,
+          sku: selectedCatalogEntry.sku,
+          barcode: selectedCatalogEntry.barcode,
+          nama: selectedCatalogEntry.nama,
+        });
       } else {
         selectLocationProduct(null);
       }
-      if (index < 0 && autoSelect && locationProducts.length === 1) {
+      if (index < 0 && autoSelect && locationProducts.length === 1 && !selectedCatalogEntry) {
         selectLocationProduct(locationProducts[0]);
+        var hit = findCatalogEntry(locationProducts[0].sku, locationProducts[0].barcode);
+        if (hit) selectedCatalogEntry = hit;
         index = 0;
       }
       productEl.value = index < 0 ? '' : String(index);
@@ -275,7 +898,7 @@ export function renderKeluar(root, d, an) {
 
     function selectLocationProduct(product) {
       selectedProduct = product || null;
-      bcEl.value = product ? product.barcode : '';
+      bcEl.value = product ? (product.barcode || '') : '';
       const dates = outboundDates(product);
       const saved = product && editItem && normLoc(editItem.lok) === normLoc(lokEl.value) &&
         normSku(editItem.sku) === product.sku && normBarcode(editItem.barcode) === product.barcode
@@ -288,8 +911,8 @@ export function renderKeluar(root, d, an) {
     }
 
     function outboundDates(product) {
-      if (!product) return [];
-      const dates = (computeWarehouseAnalysis(curData()).batchRows || []).filter(row =>
+      if (!product || !normLoc(lokEl.value)) return [];
+      const dates = (an.batchRows || []).filter(row =>
         normLoc(row.lok) === normLoc(lokEl.value) && normSku(row.sku) === product.sku && row.qty > 0 && row.exp &&
         (!product.barcode || normBarcode(row.barcode) === product.barcode)
       ).map(row => String(row.exp));
@@ -299,7 +922,10 @@ export function renderKeluar(root, d, an) {
     expEl.addEventListener('change', updateLiveStatus);
 
     productEl.addEventListener('change', function () {
-      selectLocationProduct(productEl.value === '' ? null : locationProducts[Number(productEl.value)]);
+      var picked = productEl.value === '' ? null : locationProducts[Number(productEl.value)];
+      selectLocationProduct(picked);
+      selectedCatalogEntry = picked ? findCatalogEntry(picked.sku, picked.barcode) : null;
+      renderSelectedProductPanel();
       updateLiveStatus();
     });
 
@@ -312,7 +938,7 @@ export function renderKeluar(root, d, an) {
       if (prod) {
         prodPrevEl.innerHTML = (prod.nama ? 'Produk: <strong>' + esc(prod.nama) + '</strong> · ' : '') + 'SKU <span class="mono">' + esc(prod.sku) + '</span>';
         var fefoSuggestions = buildFefoLocationSuggestions(prod.sku, prod.barcode, d, an);
-        if (fefoSuggestions.length > 0) {
+        if (fefoSuggestions.length > 0 && !selectedCatalogEntry) {
           locChipsEl.innerHTML = fefoSuggestions.slice(0, 6).map(function (m, idx) {
             var expTag = m.exp ? (' · Exp ' + m.exp) : '';
             return '<button type="button" class="fefo-chip' + (idx === 0 ? ' top' : '') + '" data-pick-out-loc="' + esc(m.lok) + '" data-pick-out-exp="' + esc(m.exp || '') + '">' +
@@ -323,6 +949,7 @@ export function renderKeluar(root, d, an) {
               lokEl.value = chip.getAttribute('data-pick-out-loc');
               syncLocationProducts(false);
               if (appState.scanPref.lockLoc) appState.scanPref.lastLoc = normLoc(lokEl.value);
+              renderSelectedProductPanel();
               updateLiveStatus();
               qtyEl.focus();
             });
@@ -355,7 +982,7 @@ export function renderKeluar(root, d, an) {
         return;
       }
 
-      var effMap = buildEffectiveStockMap(d, an.stockMap);
+      var effMap = buildEffectiveStockMap(d, an.stockMap, true);
       var draft = {
         tgl: editItem ? (editItem.tgl || todayISO()) : todayISO(),
         lok: lok,
@@ -364,7 +991,9 @@ export function renderKeluar(root, d, an) {
         qty: parseQty(qtyEl.value)
       };
       var st = validateKeluarItem(draft, d, effMap, true);
-      liveEl.innerHTML = '<div class="inline-alert ' + (st.cls === 'neutral' ? 'info' : st.cls) + '">' + esc(st.text) + '</div>' + fefoHtml + expInfoHtml;
+      var reservedHere = getCartReservedFor(lok, prod.sku, prod.barcode);
+      var reservedNote = reservedHere > 0 ? ' (sudah ' + fmtNum(reservedHere) + ' PCS di daftar keluar sesi ini)' : '';
+      liveEl.innerHTML = '<div class="inline-alert ' + (st.cls === 'neutral' ? 'info' : st.cls) + '">' + esc(st.text + reservedNote) + '</div>' + fefoHtml + expInfoHtml;
     }
 
     if (editItem || pre) {
@@ -375,10 +1004,69 @@ export function renderKeluar(root, d, an) {
         sku: normSku(prefilled.sku),
         nama: prefilled.nama || ''
       };
+      selectedCatalogEntry = findCatalogEntry(selectedProduct.sku, selectedProduct.barcode);
       bcEl.value = selectedProduct.barcode;
     }
     syncLocationProducts(true);
+    renderSelectedProductPanel();
+    renderOutboundCart();
     updateLiveStatus();
+
+    var addCartBtn = byId('out-add-cart-btn');
+    if (addCartBtn && !editItem) {
+      addCartBtn.addEventListener('click', function () {
+        var skName = String(skNameEl.value || '').trim();
+        var lok = normLoc(lokEl.value);
+        var exp = parseExpDate(expEl.value);
+        var qty = parseQty(qtyEl.value);
+        var prod = selectedProduct;
+
+        if (!skName) { playBeep(false); showToast('Nama Stockkeeper wajib diisi', 'warn'); skNameEl.focus(); return; }
+        if (!prod || !prod.sku) { playBeep(false); showToast('Cari dan pilih barang terlebih dahulu', 'warn'); if (smartSearchEl) smartSearchEl.focus(); return; }
+        if (!lok) { playBeep(false); showToast('Pilih lokasi asal pengeluaran terlebih dahulu', 'warn'); lokEl.focus(); return; }
+        if (!(qty > 0)) { playBeep(false); showToast('Qty harus lebih dari 0', 'warn'); qtyEl.focus(); return; }
+
+        var effMap = buildEffectiveStockMap(d, an.stockMap, true);
+        var chk = validateKeluarItem({ tgl: todayISO(), lok: lok, sku: prod.sku, barcode: prod.barcode, qty: qty }, d, effMap, true);
+        if (!chk.ok) {
+          playBeep(false);
+          showToast(chk.text, 'err');
+          return;
+        }
+
+        var hadCart = outboundCart.length > 0;
+        outboundCart.push({
+          id: uid(),
+          sku: prod.sku,
+          barcode: prod.barcode || '',
+          nama: prod.nama || prod.sku,
+          lok: lok,
+          exp: exp,
+          qty: qty,
+        });
+        qtyEl.value = '';
+        playBeep(true);
+        showToast('Ditambahkan ke daftar keluar: ' + (prod.nama || prod.sku) + ' · ' + lok + ' (-' + fmtNum(qty) + ' PCS)', 'ok');
+        if (!hadCart) {
+          // Re-render once so button hierarchy switches to multi-item mode while keeping selected product visible
+          renderOutboundCart();
+          renderSelectedProductPanel();
+          updateLiveStatus();
+          var directBtn = byId('out-direct-submit-btn');
+          if (directBtn) {
+            directBtn.classList.remove('btn-primary');
+            directBtn.textContent = 'Simpan Baris Ini Saja';
+          }
+          addCartBtn.classList.add('btn-primary');
+          addCartBtn.textContent = '+ Tambah ke Daftar Keluar';
+        } else {
+          renderOutboundCart();
+          renderSelectedProductPanel();
+          updateLiveStatus();
+        }
+        qtyEl.focus();
+      });
+    }
 
     root.querySelectorAll('[data-rapid-out]').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -438,12 +1126,17 @@ export function renderKeluar(root, d, an) {
 
     function finishLocationScan() {
       const latest = curData();
-      availableStock = Object.values(buildEffectiveStockMap(latest, computeStockForMode(latest)));
-      selectLocationProduct(null);
+      effectiveBaseStockMap = buildEffectiveStockMap(latest, computeStockForMode(latest), false);
+      availableStock = Object.values(effectiveBaseStockMap);
+      smartIndex = buildSmartProductIndex(latest.master, effectiveBaseStockMap, computeWarehouseAnalysis(latest).batchRows || [], expMonths);
+      if (!selectedCatalogEntry) {
+        selectLocationProduct(null);
+      }
       syncLocationProducts(true);
+      renderSelectedProductPanel();
       updateLiveStatus();
-      if (locationProducts.length > 1) productEl.focus();
-      else if (locationProducts.length === 1) qtyEl.focus();
+      if (selectedProduct && selectedProduct.sku) qtyEl.focus();
+      else if (locationProducts.length > 1) productEl.focus();
       else lokEl.focus();
     }
 
@@ -455,8 +1148,11 @@ export function renderKeluar(root, d, an) {
     });
 
     lokEl.addEventListener('input', function () {
-      selectLocationProduct(null);
+      if (!selectedCatalogEntry) {
+        selectLocationProduct(null);
+      }
       syncLocationProducts(true);
+      renderSelectedProductPanel();
       updateLiveStatus();
     });
     qtyEl.addEventListener('input', updateLiveStatus);
@@ -470,7 +1166,12 @@ export function renderKeluar(root, d, an) {
     qtyEl.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') {
         e.preventDefault();
-        byId('form-keluar').requestSubmit();
+        if (!editItem && outboundCart.length > 0) {
+          var addBtn = byId('out-add-cart-btn');
+          if (addBtn) addBtn.click();
+        } else {
+          byId('form-keluar').requestSubmit();
+        }
       }
     });
 
@@ -505,8 +1206,9 @@ export function renderKeluar(root, d, an) {
       var prod = selectedProduct;
       if (!prod || !prod.sku) {
         playBeep(false);
-        showToast('Pilih barang di lokasi dulu', 'warn');
-        (productEl.disabled ? lokEl : productEl).focus();
+        showToast('Cari dan pilih barang terlebih dahulu', 'warn');
+        if (smartSearchEl) smartSearchEl.focus();
+        else (productEl.disabled ? lokEl : productEl).focus();
         return;
       }
       if (!lok) { playBeep(false); showToast('Lokasi wajib diisi', 'warn'); lokEl.focus(); return; }
@@ -523,7 +1225,7 @@ export function renderKeluar(root, d, an) {
       var nama = prod.nama;
       var tgl = editItem ? (editItem.tgl || todayISO()) : todayISO();
 
-      var effMap = buildEffectiveStockMap(dNow, computeStockForMode(dNow));
+      var effMap = buildEffectiveStockMap(dNow, computeStockForMode(dNow), !editItem);
       var check = validateKeluarItem({ tgl: tgl, lok: lok, sku: sku, barcode: realBc, qty: qty }, dNow, effMap, true);
 
       function commitOut() {
@@ -591,13 +1293,14 @@ export function renderKeluar(root, d, an) {
           after: createdOut
         });
         appState.lastRapidKeluarId = newOutId;
+        lastSmartSearchQuery = '';
         writeWarehouseData(appState.W.cur, dSave);
         playBeep(true);
         showToast('Barang keluar dicatat oleh ' + skName + ' (-' + fmtNum(qty) + ' PCS · ' + (createdOut.tx_at || formatWibDateTime()) + ' WIB)', 'ok');
         renderApp();
         setTimeout(function () {
-          var nextLoc = byId('out-lok');
-          if (nextLoc) nextLoc.focus();
+          var nextSearch = byId('out-smart-search');
+          if (nextSearch) nextSearch.focus();
         }, 20);
       }
 

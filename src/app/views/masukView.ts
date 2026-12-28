@@ -1352,7 +1352,7 @@ export function renderMasuk(root, d) {
   root.innerHTML = html;
 
   // MODE SWITCHER HANDLERS (ADMIN/SUPER ADMIN)
-  root.querySelectorAll<HTMLButtonElement>('[data-masuk-mode]').forEach(function (btn) {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-masuk-mode]').forEach(function (btn) {
     btn.onclick = function () {
       var target = btn.dataset.masukMode as 'arrival' | 'manual';
       if (target === 'arrival') appState.masukEditId = '';
@@ -1381,7 +1381,7 @@ export function renderMasuk(root, d) {
       });
     }
 
-    root.querySelectorAll<HTMLButtonElement>('[data-sk-open-arrival]').forEach(function (btn) {
+    (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sk-open-arrival]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         selectedArrivalKey = btn.dataset.skOpenArrival || '';
         selectedLineId = '';
@@ -1474,7 +1474,7 @@ export function renderMasuk(root, d) {
       });
     }
 
-    root.querySelectorAll<HTMLButtonElement>('[data-sk-pick-line]').forEach(function (btn) {
+    (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sk-pick-line]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         selectedLineId = btn.dataset.skPickLine || '';
         renderApp();

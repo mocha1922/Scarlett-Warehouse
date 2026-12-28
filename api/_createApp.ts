@@ -4414,7 +4414,7 @@ export function createApp(options?: CreateAppOptions) {
               nowWib,
               nowMs,
             });
-            if (!outcome.ok) {
+            if (outcome.ok === false) {
               return { ok: false as const, status: outcome.status, error: outcome.error };
             }
             if (outcome.idempotentReplay) {
@@ -4489,42 +4489,40 @@ export function createApp(options?: CreateAppOptions) {
                 return;
               }
               let committedBody = outcome.responseBody;
-              const cas = await pgCasWarehouseStateWithDelta(
-                currentState.revision,
-                false,
-                (lockedRaw) => {
-                  const lockedState = sanitizeWarehouseState(lockedRaw);
-                  const lockedOutcome = runForceCompleteOnState(lockedState);
-                  if (!lockedOutcome.ok) {
-                    return { ok: false as const, status: lockedOutcome.status, error: lockedOutcome.error };
+              let validationError: {status:number; error:string} | undefined;
+              const cas = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
+                'sgp:warehouse:state', 'sgp:warehouse:deltas', currentState.revision, false,
+                lockedRaw => {
+                  const lockedOutcome = runForceCompleteOnState(sanitizeWarehouseState(lockedRaw));
+                  if (lockedOutcome.ok === false) {
+                    validationError = {status:lockedOutcome.status, error:lockedOutcome.error};
+                    return {conflict:true};
                   }
                   committedBody = lockedOutcome.responseBody;
-                  if (lockedOutcome.noop) {
-                    return { ok: true as const, noop: true as const };
-                  }
+                  if (lockedOutcome.noop) return {noop:true};
                   return {
-                    ok: true as const,
-                    noop: false as const,
                     nextState: lockedOutcome.nextState,
                     deltaEntry: lockedOutcome.deltaEntry,
+                    maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
                   };
-                },
-                MAX_DELTA_ENTRIES,
-                () => getPostgresFallbackSeed()
+                }
               );
-
-              if (cas.kind === 'conflict') {
+              if (validationError) {
+                res.status(validationError.status).json({error:validationError.error});
+                return;
+              }
+              if (cas.conflict) {
                 lastError = {
                   status: 409,
                   error: 'Konflik sinkronisasi concurrent saat Paksa Selesaikan Surat Jalan. Silakan coba lagi.',
                 };
                 continue;
               }
-              if (cas.kind === 'error') {
-                res.status(cas.status).json({ error: cas.error });
+              if (!cas.ok || (!cas.noop && !cas.nextState)) {
+                res.status(503).json({ error: 'Gagal menyimpan perubahan ke database.' });
                 return;
               }
-              if (cas.kind === 'noop') {
+              if (cas.noop) {
                 res.json(committedBody);
                 return;
               }
@@ -4744,43 +4742,37 @@ export function createApp(options?: CreateAppOptions) {
               return;
             }
             let committedBody = outcome.responseBody;
-            const cas = await pgCasWarehouseStateWithDelta(
-              currentState.revision,
-              false,
-              (lockedRaw) => {
-                const lockedState = sanitizeWarehouseState(lockedRaw);
-                const lockedOutcome = runBulkOnState(lockedState);
-                if (!lockedOutcome.ok) {
-                  return {
-                    ok: false as const,
-                    status: lockedOutcome.status,
-                    error: lockedOutcome.error,
-                  };
+            let validationError: {status:number; error:string} | undefined;
+            const cas = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
+              'sgp:warehouse:state', 'sgp:warehouse:deltas', currentState.revision, false,
+              lockedRaw => {
+                const lockedOutcome = runBulkOnState(sanitizeWarehouseState(lockedRaw));
+                if (lockedOutcome.ok === false) {
+                  validationError = {status:lockedOutcome.status, error:lockedOutcome.error};
+                  return {conflict:true};
                 }
                 committedBody = lockedOutcome.responseBody;
-                if (lockedOutcome.noop) {
-                  return { ok: true as const, noop: true as const };
-                }
+                if (lockedOutcome.noop) return {noop:true};
                 return {
-                  ok: true as const,
-                  noop: false as const,
                   nextState: lockedOutcome.nextState,
                   deltaEntry: lockedOutcome.deltaEntry,
+                  maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
                 };
-              },
-              MAX_DELTA_ENTRIES,
-              () => getPostgresFallbackSeed()
+              }
             );
-
-            if (cas.kind === 'conflict') {
+            if (validationError) {
+              res.status(validationError.status).json({error:validationError.error});
+              return;
+            }
+            if (cas.conflict) {
               lastError = { status: 409, error: 'Konflik sinkronisasi concurrent saat Bulk Klop. Silakan coba lagi.' };
               continue;
             }
-            if (cas.kind === 'error') {
-              res.status(cas.status).json({ error: cas.error });
+            if (!cas.ok || (!cas.noop && !cas.nextState)) {
+              res.status(503).json({ error: 'Gagal menyimpan perubahan ke database.' });
               return;
             }
-            if (cas.kind === 'noop') {
+            if (cas.noop) {
               res.json(committedBody);
               return;
             }

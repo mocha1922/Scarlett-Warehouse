@@ -247,9 +247,9 @@ export function renderKeluar(root, d, an) {
     var smartSearchEl = byId<HTMLInputElement>('out-smart-search');
     var smartClearEl = byId<HTMLButtonElement>('out-smart-clear');
     var smartOnlyStockEl = byId<HTMLInputElement>('out-smart-only-stock');
-    var smartResultsEl = byId('out-smart-results');
-    var selectedPanelEl = byId('out-selected-panel');
-    var cartContainerEl = byId('out-cart-container');
+    var smartResultsEl: HTMLElement = byId('out-smart-results');
+    var selectedPanelEl: HTMLElement = byId('out-selected-panel');
+    var cartContainerEl: HTMLElement = byId('out-cart-container');
     var bcEl = byId('out-bc');
     var lokEl = byId('out-lok');
     var productEl = byId('out-product');

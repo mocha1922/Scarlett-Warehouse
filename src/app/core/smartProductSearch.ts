@@ -439,6 +439,8 @@ function evaluateTextMatch(
     return { tier: 1, score: 1000, relevancePct: 100 };
   }
 
+  if (qTokens.some(token => /^\d+$/.test(token) && !targetTokens.some(t => t === token || (token.length >= 2 && t.startsWith(token))))) return null;
+
   // Tier 2: Contiguous phrase / substring match
   const subIdx = targetNorm.indexOf(qNorm);
   if (subIdx >= 0) {

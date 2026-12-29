@@ -1008,11 +1008,11 @@ export function renderDocumentComparison(root, d, _legacy) {
     renderApp();
   }
 
-  root.querySelectorAll<HTMLButtonElement>('[data-sj-tab]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-tab]').forEach((btn) => {
     btn.onclick = () => switchTab((btn.dataset.sjTab || 'aktif') as SuratJalanTab);
   });
 
-  const toggleCreateBtn = root.querySelector<HTMLButtonElement>('#va-toggle-create-btn');
+  const toggleCreateBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-toggle-create-btn');
   if (toggleCreateBtn) {
     toggleCreateBtn.onclick = () => {
       showCreateForm = !showCreateForm;
@@ -1020,7 +1020,7 @@ export function renderDocumentComparison(root, d, _legacy) {
       renderApp();
     };
   }
-  const jumpCreateBtn = root.querySelector<HTMLButtonElement>('#va-jump-create-btn');
+  const jumpCreateBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-jump-create-btn');
   if (jumpCreateBtn) {
     jumpCreateBtn.onclick = () => {
       builderState = createEmptyBuilderState();
@@ -1252,7 +1252,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     showToast(approvals.length + ' dokumen Surat Jalan ditandai Selesai', 'ok');
   }
 
-  root.querySelectorAll<HTMLButtonElement>('[data-done]').forEach((button) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-done]').forEach((button) => {
     button.onclick = () => {
       if (button.dataset.done) submitDone([button.dataset.done], button.dataset.doneArrival || '');
     };
@@ -1479,7 +1479,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   }
 
   if (isSuperAdmin) {
-    root.querySelectorAll<HTMLButtonElement>('[data-force-complete-sj]').forEach((btn) => {
+    (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-force-complete-sj]').forEach((btn) => {
       btn.onclick = (ev) => {
         ev.stopPropagation();
         const dk = btn.dataset.forceCompleteSj || '';
@@ -1493,7 +1493,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   // AKTIF & SELESAI FILTERS + EXPAND/EDIT/DELETE/EXPORT HANDLERS
   // =========================================================================
   const bindSearchInput = (id: string, setter: (v: string) => void) => {
-    const inp = root.querySelector<HTMLInputElement>(id);
+    const inp = (root as HTMLElement).querySelector<HTMLInputElement>(id);
     if (!inp) return;
     inp.addEventListener('input', () => {
       const pos = inp.selectionStart || inp.value.length;
@@ -1510,19 +1510,19 @@ export function renderDocumentComparison(root, d, _legacy) {
   bindSearchInput('#va-arr-search', (v) => { activeSearch = v; });
   bindSearchInput('#va-done-search', (v) => { doneSearch = v; });
 
-  const arrStatusEl = root.querySelector<HTMLSelectElement>('#va-arr-status');
+  const arrStatusEl = (root as HTMLElement).querySelector<HTMLSelectElement>('#va-arr-status');
   if (arrStatusEl) arrStatusEl.onchange = () => { activeStatusFilter = arrStatusEl.value; renderApp(); };
-  const arrFromEl = root.querySelector<HTMLInputElement>('#va-arr-from');
+  const arrFromEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-arr-from');
   if (arrFromEl) arrFromEl.onchange = () => { activeDateFrom = arrFromEl.value; renderApp(); };
-  const arrToEl = root.querySelector<HTMLInputElement>('#va-arr-to');
+  const arrToEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-arr-to');
   if (arrToEl) arrToEl.onchange = () => { activeDateTo = arrToEl.value; renderApp(); };
 
-  const doneFromEl = root.querySelector<HTMLInputElement>('#va-done-from');
+  const doneFromEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-done-from');
   if (doneFromEl) doneFromEl.onchange = () => { doneDateFrom = doneFromEl.value; renderApp(); };
-  const doneToEl = root.querySelector<HTMLInputElement>('#va-done-to');
+  const doneToEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-done-to');
   if (doneToEl) doneToEl.onchange = () => { doneDateTo = doneToEl.value; renderApp(); };
 
-  root.querySelectorAll<HTMLElement>('[data-va-toggle]').forEach((head) => {
+  (root as HTMLElement).querySelectorAll<HTMLElement>('[data-va-toggle]').forEach((head) => {
     head.onclick = (ev) => {
       const targetEl = ev.target as HTMLElement | null;
       if (targetEl?.closest('button') && !targetEl.closest('[data-va-toggle-btn]')) return;
@@ -1534,7 +1534,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-va-done-arrival]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-done-arrival]').forEach((btn) => {
     btn.onclick = () => {
       const key = btn.dataset.vaDoneArrival || '';
       const arr = arrivals.find((a) => a.arrivalKey === key);
@@ -1860,7 +1860,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     dialog.showModal();
   }
 
-  root.querySelectorAll<HTMLButtonElement>('[data-va-link-arrival]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-link-arrival]').forEach((btn) => {
     btn.onclick = (ev) => {
       ev.stopPropagation();
       const key = btn.dataset.vaLinkArrival || '';
@@ -1868,7 +1868,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-va-unlink-receipt]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-unlink-receipt]').forEach((btn) => {
     btn.onclick = (ev) => {
       ev.stopPropagation();
       const rid = btn.dataset.vaUnlinkReceipt || '';
@@ -1893,7 +1893,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-va-link-plate-to-active]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-link-plate-to-active]').forEach((btn) => {
     btn.onclick = () => {
       const plate = btn.dataset.vaLinkPlateToActive || '';
       const samePlateActive = activeArrivalsAll.filter((a) => a.vehiclePlate === plate);
@@ -1957,7 +1957,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-va-create-from-plate]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-create-from-plate]').forEach((btn) => {
     btn.onclick = () => {
       const plateKey = btn.dataset.vaPlateKey || '';
       const matchedRecap = unregisteredPlates.find((u) => u.plateKey === plateKey);
@@ -1984,7 +1984,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-va-edit-arrival]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-edit-arrival]').forEach((btn) => {
     btn.onclick = () => {
       const arr = arrivals.find((a) => a.arrivalKey === (btn.dataset.vaEditArrival || ''));
       if (!arr) return;
@@ -1995,7 +1995,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-va-delete-arrival]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-delete-arrival]').forEach((btn) => {
     btn.onclick = () => {
       const key = btn.dataset.vaDeleteArrival || '';
       const arr = arrivals.find((a) => a.arrivalKey === key);
@@ -2122,9 +2122,9 @@ export function renderDocumentComparison(root, d, _legacy) {
     XLSX.writeFile(book, filenamePrefix + '-' + todayISO() + '.xlsx');
   }
 
-  const arrExportBtn = root.querySelector<HTMLButtonElement>('#va-arr-export-btn');
+  const arrExportBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-arr-export-btn');
   if (arrExportBtn) arrExportBtn.onclick = () => exportArrivalsExcel(filteredActive, 'Surat-Jalan-Aktif');
-  const doneExportBtn = root.querySelector<HTMLButtonElement>('#va-done-export-btn');
+  const doneExportBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-done-export-btn');
   if (doneExportBtn) doneExportBtn.onclick = () => exportArrivalsExcel(filteredCompleted, 'Surat-Jalan-Selesai');
 
   // =========================================================================
@@ -2137,13 +2137,13 @@ export function renderDocumentComparison(root, d, _legacy) {
   // =========================================================================
   // TAB 3 (RIWAYAT) HANDLERS — CLEAN ADMIN EXPERIENCE (NO LEGACY BULK CONTROLS)
   // =========================================================================
-  const find = root.querySelector('#sj-find') as HTMLInputElement;
-  const kind = root.querySelector('#sj-date-kind') as HTMLSelectElement;
-  const from = root.querySelector('#sj-date-from') as HTMLInputElement;
-  const to = root.querySelector('#sj-date-to') as HTMLInputElement;
-  const statusButtons = root.querySelectorAll('[data-sj-status]') as NodeListOf<HTMLButtonElement>;
-  const daily = root.querySelector('#sj-daily') as HTMLElement;
-  const recap = root.querySelector('#sj-recap') as HTMLButtonElement;
+  const find = (root as HTMLElement).querySelector('#sj-find') as HTMLInputElement;
+  const kind = (root as HTMLElement).querySelector('#sj-date-kind') as HTMLSelectElement;
+  const from = (root as HTMLElement).querySelector('#sj-date-from') as HTMLInputElement;
+  const to = (root as HTMLElement).querySelector('#sj-date-to') as HTMLInputElement;
+  const statusButtons = (root as HTMLElement).querySelectorAll('[data-sj-status]') as NodeListOf<HTMLButtonElement>;
+  const daily = (root as HTMLElement).querySelector('#sj-daily') as HTMLElement;
+  const recap = (root as HTMLElement).querySelector('#sj-recap') as HTMLButtonElement;
 
   function filteredDailyRows() {
     const query = find.value.trim().toLowerCase();
@@ -2236,7 +2236,7 @@ export function renderDocumentComparison(root, d, _legacy) {
           .join('') || '<tr><td colspan="6" class="muted" style="text-align:center;padding:18px">Tidak ada produk yang cocok.</td></tr>') +
         '</tbody></table>';
     }
-    root.querySelector('#sj-filter-count')!.textContent = visible
+    (root as HTMLElement).querySelector('#sj-filter-count')!.textContent = visible
       ? fmtNum(visible) + ' dokumen ditemukan'
       : 'Tidak ada dokumen yang cocok dengan filter ini.';
   }
@@ -2334,7 +2334,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     XLSX.writeFile(book, 'Riwayat-Surat-Jalan-' + todayISO() + '.xlsx');
   };
 
-  root.querySelectorAll('[data-sj-detail]').forEach((button) => {
+  (root as HTMLElement).querySelectorAll('[data-sj-detail]').forEach((button) => {
     const row = button.closest('tr')!;
     row.addEventListener('click', (event) => {
       if (!(event.target as HTMLElement).closest('button')) (button as HTMLButtonElement).click();
@@ -2377,7 +2377,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     showToast('Surat jalan sudah berubah. Muat ulang daftar.', 'warn');
   }
 
-  root.querySelectorAll<HTMLButtonElement>('[data-sj-delete]').forEach((button) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-delete]').forEach((button) => {
     button.onclick = () => {
       const doc = button.dataset.sjDelete!;
       if (!window.confirm('Hapus Surat Jalan ' + label(doc) + ' beserta semua baris SKU? Barang Masuk tetap tercatat.')) return;
@@ -2402,7 +2402,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-sj-edit]').forEach((button) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-edit]').forEach((button) => {
     button.onclick = () => {
       const doc = button.dataset.sjEdit!;
       const current = editableDocument(doc);
@@ -2784,12 +2784,12 @@ function bindCreateFormHandlers(
 ): void {
   function syncBuilderFromDom() {
     if (!builderState) return;
-    const plateEl = root.querySelector<HTMLInputElement>('#va-b-plate');
-    const tglEl = root.querySelector<HTMLInputElement>('#va-b-tgl');
-    const drvEl = root.querySelector<HTMLInputElement>('#va-b-driver');
-    const supEl = root.querySelector<HTMLInputElement>('#va-b-supplier');
-    const admEl = root.querySelector<HTMLInputElement>('#va-b-admin');
-    const ketEl = root.querySelector<HTMLInputElement>('#va-b-ket');
+    const plateEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-plate');
+    const tglEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-tgl');
+    const drvEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-driver');
+    const supEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-supplier');
+    const admEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-admin');
+    const ketEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-ket');
     if (plateEl) builderState.vehiclePlate = normalizeVehiclePlate(plateEl.value);
     if (tglEl) builderState.tgl = tglEl.value;
     if (drvEl) builderState.driverName = drvEl.value.trim();
@@ -2798,16 +2798,16 @@ function bindCreateFormHandlers(
     if (ketEl) builderState.ket = ketEl.value.trim();
 
     builderState.sjs.forEach((sj, si) => {
-      const sjNoEl = root.querySelector<HTMLInputElement>('[data-b-sj-no="' + si + '"]');
-      const sjSupEl = root.querySelector<HTMLInputElement>('[data-b-sj-sup="' + si + '"]');
+      const sjNoEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-sj-no="' + si + '"]');
+      const sjSupEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-sj-sup="' + si + '"]');
       if (sjNoEl) sj.sjNumber = sjNoEl.value.trim();
       if (sjSupEl) sj.supplier = sjSupEl.value.trim();
       sj.pos.forEach((po, pi) => {
-        const poNoEl = root.querySelector<HTMLInputElement>('[data-b-po-no="' + si + ':' + pi + '"]');
+        const poNoEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-po-no="' + si + ':' + pi + '"]');
         if (poNoEl) po.poNumber = poNoEl.value.trim();
         po.items.forEach((it, ii) => {
-          const skuEl = root.querySelector<HTMLInputElement>('[data-b-item-sku="' + si + ':' + pi + ':' + ii + '"]');
-          const qtyEl = root.querySelector<HTMLInputElement>('[data-b-item-qty="' + si + ':' + pi + ':' + ii + '"]');
+          const skuEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-item-sku="' + si + ':' + pi + ':' + ii + '"]');
+          const qtyEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-item-qty="' + si + ':' + pi + ':' + ii + '"]');
           if (skuEl) {
             const raw = skuEl.value.trim();
             const prod = masterByCode.get(normSku(raw)) || masterByCode.get(normBarcode(raw));
@@ -2827,26 +2827,26 @@ function bindCreateFormHandlers(
   function updateBuilderLiveSummary() {
     let qtyCnt = 0;
     let skuCnt = 0;
-    root.querySelectorAll<HTMLInputElement>('[data-b-item-qty]').forEach((inp) => {
+    (root as HTMLElement).querySelectorAll<HTMLInputElement>('[data-b-item-qty]').forEach((inp) => {
       skuCnt++;
       const v = Number(inp.value);
       if (Number.isFinite(v) && v > 0) qtyCnt += Math.floor(v);
     });
-    const poCnt = root.querySelectorAll('[data-b-po]').length;
-    const sjCnt = root.querySelectorAll('[data-b-sj]').length;
-    const sumEl = root.querySelector('#va-b-live-summary');
+    const poCnt = (root as HTMLElement).querySelectorAll('[data-b-po]').length;
+    const sjCnt = (root as HTMLElement).querySelectorAll('[data-b-sj]').length;
+    const sumEl = (root as HTMLElement).querySelector('#va-b-live-summary');
     if (sumEl) {
       sumEl.innerHTML =
         'Ringkasan: <strong>' + fmtNum(sjCnt) + ' SJ</strong> · <strong>' + fmtNum(poCnt) + ' PO</strong> · <strong>' + fmtNum(skuCnt) + ' SKU</strong> · <strong>' + fmtNum(qtyCnt) + ' PCS</strong>';
     }
   }
 
-  root.querySelectorAll<HTMLInputElement>('[data-b-item-sku]').forEach((inp) => {
+  (root as HTMLElement).querySelectorAll<HTMLInputElement>('[data-b-item-sku]').forEach((inp) => {
     const refreshItemName = () => {
       const key = inp.dataset.bItemSku || '';
       const raw = inp.value.trim();
       const prod = masterByCode.get(normSku(raw)) || masterByCode.get(normBarcode(raw));
-      const cell = root.querySelector('[data-b-item-name="' + key + '"]');
+      const cell = (root as HTMLElement).querySelector('[data-b-item-name="' + key + '"]');
       if (cell) {
         if (!raw) cell.innerHTML = '<span class="muted" style="font-size:12px">Pilih SKU/Barcode…</span>';
         else if (prod) cell.innerHTML = '<strong>' + esc(prod.nama) + '</strong>' + (prod.barcode ? '<div class="muted mono" style="font-size:11px">' + esc(prod.barcode) + '</div>' : '');
@@ -2857,11 +2857,11 @@ function bindCreateFormHandlers(
     inp.addEventListener('change', refreshItemName);
   });
 
-  root.querySelectorAll<HTMLInputElement>('[data-b-item-qty]').forEach((inp) => {
+  (root as HTMLElement).querySelectorAll<HTMLInputElement>('[data-b-item-qty]').forEach((inp) => {
     inp.addEventListener('input', updateBuilderLiveSummary);
   });
 
-  const addSjBtn = root.querySelector<HTMLButtonElement>('#va-b-add-sj');
+  const addSjBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-b-add-sj');
   if (addSjBtn) {
     addSjBtn.onclick = () => {
       syncBuilderFromDom();
@@ -2869,28 +2869,28 @@ function bindCreateFormHandlers(
       renderApp();
     };
   }
-  root.querySelectorAll<HTMLButtonElement>('[data-b-del-sj]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-del-sj]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       const si = Number(btn.dataset.bDelSj);
       if (builderState!.sjs.length > 1) { builderState!.sjs.splice(si, 1); renderApp(); }
     };
   });
-  root.querySelectorAll<HTMLButtonElement>('[data-b-add-po]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-add-po]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       builderState!.sjs[Number(btn.dataset.bAddPo)]?.pos.push({ poNumber: '', items: [{ sku: '', barcode: '', nama: '', qty: 0 }] });
       renderApp();
     };
   });
-  root.querySelectorAll<HTMLButtonElement>('[data-b-del-po]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-del-po]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       const [si, pi] = (btn.dataset.bDelPo || '').split(':').map(Number);
       if (builderState!.sjs[si] && builderState!.sjs[si].pos.length > 1) { builderState!.sjs[si].pos.splice(pi, 1); renderApp(); }
     };
   });
-  root.querySelectorAll<HTMLButtonElement>('[data-b-add-item]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-add-item]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       const [si, pi] = (btn.dataset.bAddItem || '').split(':').map(Number);
@@ -2898,7 +2898,7 @@ function bindCreateFormHandlers(
       renderApp();
     };
   });
-  root.querySelectorAll<HTMLButtonElement>('[data-b-del-item]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-del-item]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       const [si, pi, ii] = (btn.dataset.bDelItem || '').split(':').map(Number);
@@ -2907,25 +2907,25 @@ function bindCreateFormHandlers(
     };
   });
 
-  const resetBuilderBtn = root.querySelector<HTMLButtonElement>('#va-b-reset');
+  const resetBuilderBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-b-reset');
   if (resetBuilderBtn) {
     resetBuilderBtn.onclick = () => { builderState = createEmptyBuilderState(); renderApp(); };
   }
-  const cancelEditBtn = root.querySelector<HTMLButtonElement>('#va-cancel-edit-builder');
+  const cancelEditBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-cancel-edit-builder');
   if (cancelEditBtn) {
     cancelEditBtn.onclick = () => { builderState = createEmptyBuilderState(); showCreateForm = false; renderApp(); };
   }
 
   // Auto-fill last known driver & supplier when a returning vehicle plate is entered (saves re-typing!)
-  const plateInputEl = root.querySelector<HTMLInputElement>('#va-b-plate');
+  const plateInputEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-plate');
   if (plateInputEl) {
     plateInputEl.addEventListener('change', () => {
       const pNorm = normalizeVehiclePlate(plateInputEl.value);
       if (!pNorm) return;
       const latestArr = buildVehicleArrivals(_register, _receipts).find((a) => a.vehiclePlate === pNorm);
       if (!latestArr) return;
-      const drvEl = root.querySelector<HTMLInputElement>('#va-b-driver');
-      const supEl = root.querySelector<HTMLInputElement>('#va-b-supplier');
+      const drvEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-driver');
+      const supEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-supplier');
       if (drvEl && !drvEl.value.trim() && latestArr.driverName) drvEl.value = latestArr.driverName;
       if (supEl && !supEl.value.trim() && latestArr.suppliers[0]) supEl.value = latestArr.suppliers[0];
       syncBuilderFromDom();
@@ -2933,7 +2933,7 @@ function bindCreateFormHandlers(
     });
   }
 
-  const saveBuilderBtn = root.querySelector<HTMLButtonElement>('#va-b-save');
+  const saveBuilderBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-b-save');
   if (saveBuilderBtn) {
     saveBuilderBtn.onclick = () => {
       if (isSavingArrival || warehouse !== appState.W.cur || !builderState) return;
@@ -3070,10 +3070,10 @@ function bindCreateFormHandlers(
 
   // Excel upload inside Create form
   const headers = ['No. Dokumen', 'Tanggal Surat Jalan', 'Supplier', 'Plat Kendaraan', 'Nama Pengemudi', 'SKU', 'Qty', 'Nama Admin'];
-  const file = root.querySelector('#sj-bulk-file') as HTMLInputElement | null;
-  const saveBulkBtn = root.querySelector('#sj-bulk-save') as HTMLButtonElement | null;
-  const resultEl = root.querySelector('#sj-bulk-result');
-  const previewEl = root.querySelector('#sj-bulk-preview');
+  const file = (root as HTMLElement).querySelector('#sj-bulk-file') as HTMLInputElement | null;
+  const saveBulkBtn = (root as HTMLElement).querySelector('#sj-bulk-save') as HTMLButtonElement | null;
+  const resultEl = (root as HTMLElement).querySelector('#sj-bulk-result');
+  const previewEl = (root as HTMLElement).querySelector('#sj-bulk-preview');
   let uploaded: unknown[][] = [];
 
   function validateUpload(data) {
@@ -3090,7 +3090,7 @@ function bindCreateFormHandlers(
     }
     const seen = new Set<string>();
     const docHeaders = new Map<string, string>();
-    const fallbackAdmin = (root.querySelector<HTMLInputElement>('#va-b-admin')?.value || appState.W.user || '').trim();
+    const fallbackAdmin = ((root as HTMLElement).querySelector<HTMLInputElement>('#va-b-admin')?.value || appState.W.user || '').trim();
     return uploaded.slice(1).flatMap((cells, index) => {
       if (!cells.some((cell) => String(cell ?? '').trim())) return [];
       const [number, date, supplier, plate, driver, skuRaw, quantity] = cells;
@@ -3167,7 +3167,7 @@ function bindCreateFormHandlers(
     return rows;
   }
 
-  const bulkTplBtn = root.querySelector<HTMLButtonElement>('#sj-bulk-template');
+  const bulkTplBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#sj-bulk-template');
   if (bulkTplBtn) {
     bulkTplBtn.onclick = () => {
       if (typeof XLSX === 'undefined') { showToast('Library Excel belum siap.', 'warn'); return; }

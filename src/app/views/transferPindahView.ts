@@ -1,4 +1,4 @@
-import { filterActiveRecords, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampCreateMetadata } from '../core/auditTimestamp.ts';
+import { filterActiveRecords, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampCreateMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { buildFefoLocationSuggestions, computeStockForMode, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
 import { curData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
@@ -63,6 +63,9 @@ export function getMovementExpiryOptions(d, item) {
 }
 
 export function renderPindah(root, d, an) {
+  const account = String(appState.W.user || '').trim();
+  const defaultPic = account.includes('@') ? '' : account;
+  const picOf = r => String(r.by || '').trim() || getRecordCreator(r);
   var activeMaster = filterActiveRecords(d.master);
   var srcLocs = Array.from(new Set(an.rows.filter(function (r) { return r.qty > 0; }).map(function (r) { return r.lok; }))).sort();
   var masterLocs = new Set((d.lokasi || []).map(normLoc).filter(Boolean));
@@ -81,6 +84,7 @@ export function renderPindah(root, d, an) {
     '<button type="button" class="btn" id="mv-cam-btn">Kamera</button></div>' +
     '<div id="mv-prod-preview" class="muted" style="font-size:12px;margin-top:4px"></div>' +
     '<div id="mv-fefo-chips" class="fefo-chip-row"></div></div>' +
+    '<div class="field"><label for="mv-pic">Nama Petugas</label><input id="mv-pic" class="input" maxlength="80" required placeholder="Nama petugas pindah" value="' + esc(defaultPic) + '" /></div>' +
     '<div class="field"><label for="mv-tgl">Tanggal</label><input id="mv-tgl" type="date" class="input" value="' + todayISO() + '" required /></div>' +
     '<div class="field"><label for="mv-wib-time">Waktu Input Otomatis (WIB)</label><input id="mv-wib-time" type="text" class="input mono ts-live-input" readonly data-live-wib-clock="input" value="' + esc(formatWibDateTime() + ' WIB') + '" /></div>' +
     '<div class="field"><label for="mv-dari">Lokasi Asal</label><div class="scan-row">' +
@@ -117,7 +121,7 @@ export function renderPindah(root, d, an) {
     '<div class="search-wrap"><input id="search-pindah" type="search" class="input" placeholder="Cari lokasi, SKU, nama…" value="' + esc(appState.searchState.pindah) + '" /><span class="search-kbd">/</span></div>' +
     '<button type="button" class="btn" id="copy-pindah-btn">Salin ke Sheets</button>' +
     '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Dibuat Oleh</th><th>Dari</th><th>Ke</th><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Expiry Date</th><th class="right">Qty</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
+    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Nama Petugas</th><th>Dari</th><th>Ke</th><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Expiry Date</th><th class="right">Qty</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
 
   if (shown.length === 0) {
     html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Belum ada perpindahan barang tercatat.</td></tr>';
@@ -125,7 +129,7 @@ export function renderPindah(root, d, an) {
     shown.forEach(function (r) {
       html += '<tr>' +
         '<td class="mono ts-cell">' + esc(getRecordTxTimestamp(r)) + '</td>' +
-        '<td>' + esc(getRecordCreator(r)) + '</td>' +
+        '<td>' + esc(picOf(r)) + '</td>' +
         '<td><span class="masuk-loc-pill">' + esc(r.dari) + '</span></td>' +
         '<td><span class="masuk-loc-pill">' + esc(r.ke) + '</span></td>' +
         '<td class="mono">' + esc(r.barcode || '-') + '</td>' +
@@ -135,6 +139,7 @@ export function renderPindah(root, d, an) {
         '<td class="right num">' + fmtNum(r.qty) + '</td>' +
         '<td class="mono ts-cell">' + esc(getRecordUpdatedTimestamp(r)) + '</td>' +
         '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-edit-pic="' + esc(r.id) + '">Edit Nama</button> ' +
         '<button type="button" class="btn btn-sm" data-detail-pindah="' + esc(r.id) + '">Detail</button> ' +
         '<button type="button" class="btn btn-sm" data-wa-pindah="' + esc(r.id) + '">WA</button> ' +
         '<button type="button" class="btn btn-sm btn-danger" data-del-pindah="' + esc(r.id) + '">Hapus</button></td>' +
@@ -344,6 +349,8 @@ export function renderPindah(root, d, an) {
       showToast(selected ? 'Qty harus lebih dari 0 dan maksimal ' + fmtNum(selected.qty) + ' PCS untuk pilihan expiry ini' : 'Stok atau expiry di lokasi asal berubah. Pilih ulang produk.', 'warn');
       return;
     }
+    const pic = byId('mv-pic').value.trim();
+    if (!pic || pic.length > 80) return showToast('Isi nama petugas (maksimal 80 karakter).', 'warn');
     var newPindah = stampCreateMetadata({
       id: uid(),
       tgl: tgl,
@@ -354,7 +361,8 @@ export function renderPindah(root, d, an) {
       nama: item.nama,
       exp: selected.exp,
       qty: qty,
-      by: appState.W.user,
+      by: pic,
+      created_by: account,
       n: 1
     });
     dNow.pindah.push(newPindah);
@@ -384,7 +392,7 @@ export function renderPindah(root, d, an) {
     b.addEventListener('click', function () {
       var id = b.getAttribute('data-detail-pindah');
       var target = rows.find(function (x) { return x.id === id; });
-      if (target) openTransactionDetailModal(target, { moduleLabel: 'PERPINDAHAN LOKASI' });
+      if (target) openTransactionDetailModal(target, { moduleLabel: 'PERPINDAHAN LOKASI', extraFields: [{ label: 'Nama Petugas', value: picOf(target) }] });
     });
   });
 
@@ -419,9 +427,38 @@ export function renderPindah(root, d, an) {
   }
 
   byId('copy-pindah-btn').addEventListener('click', function () {
-    openCopyTSV('Salin Perpindahan Barang', ['Waktu (WIB)', 'Dibuat Oleh', 'Tanggal', 'Dari', 'Ke', 'Barcode', 'SKU', 'Nama Produk', 'Expiry Date', 'Qty', 'Terakhir Diubah (WIB)'], rows.map(function (r) {
-      return [getRecordTxTimestamp(r), getRecordCreator(r), r.tgl, r.dari, r.ke, r.barcode, r.sku, r.nama, r.exp, r.qty, getRecordUpdatedTimestamp(r)];
+    openCopyTSV('Salin Perpindahan Barang', ['Waktu (WIB)', 'Dibuat Oleh', 'Nama Petugas', 'Tanggal', 'Dari', 'Ke', 'Barcode', 'SKU', 'Nama Produk', 'Expiry Date', 'Qty', 'Terakhir Diubah (WIB)'], rows.map(function (r) {
+      return [getRecordTxTimestamp(r), getRecordCreator(r), picOf(r), r.tgl, r.dari, r.ke, r.barcode, r.sku, r.nama, r.exp, r.qty, getRecordUpdatedTimestamp(r)];
     }));
+  });
+
+  root.querySelectorAll('[data-edit-pic]').forEach(function (button) {
+    button.addEventListener('click', function () {
+      const id = button.getAttribute('data-edit-pic');
+      const row = shown.find(r => r.id === id);
+      if (!row) return;
+      const previous = picOf(row);
+      const input = window.prompt('Nama petugas • ' + row.dari + ' → ' + row.ke + ' • ' + row.sku, previous);
+      if (input === null) return;
+      const name = input.trim();
+      if (!name || name.length > 80) return showToast('Isi nama petugas (maksimal 80 karakter).', 'warn');
+      if (name === previous) return;
+      const current = curData();
+      const target = (current.pindah || []).find(r => r.id === id && !isRecordDeleted(r));
+      if (!target || picOf(target) !== previous) return showToast('Data sudah berubah. Cek kembali riwayat.', 'warn');
+      const before = { ...target };
+      target.by = name;
+      stampUpdateMetadata(target, before);
+      recordAuditEvent(current, {
+        module: 'PINDAH_LOKASI', action: 'UPDATE', entityId: id,
+        entityLabel: target.sku + ' · ' + target.dari + ' → ' + target.ke,
+        summary: 'Ubah nama petugas dari ' + previous + ' menjadi ' + name,
+        before, after: target
+      });
+      writeWarehouseData(appState.W.cur, current);
+      renderApp();
+      showToast('Nama petugas diperbarui.', 'ok');
+    });
   });
 
   root.querySelectorAll('[data-del-pindah]').forEach(function (b) {

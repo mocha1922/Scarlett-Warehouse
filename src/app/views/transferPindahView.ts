@@ -62,6 +62,36 @@ export function getMovementExpiryOptions(d, item) {
   return options;
 }
 
+// Validate the net effect of replacing existing movements, including stock already consumed at the destination.
+function movementEditIssue(current, targets, changes) {
+  const effects = new Map<string,{label:string,total:number,lots:Map<string,number>}>();
+  function apply(row, sign) {
+    if (!row.tgl || (current.cutoff && row.tgl < current.cutoff) || (current.mode === 'all' && row.n !== 1)) return;
+    for (const loc of [row.dari,row.ke]) {
+      const key = stockKey(loc,row.sku,row.barcode);
+      const delta = sign * (loc === row.dari ? -1 : 1) * Math.abs(Number(row.qty));
+      const exp = parseExpDate(row.exp) || '';
+      const effect = effects.get(key) || {label:loc + ' · ' + row.sku,total:0,lots:new Map<string,number>()};
+      effect.total += delta;
+      effect.lots.set(exp,(effect.lots.get(exp) || 0) + delta);
+      effects.set(key,effect);
+    }
+  }
+  changes.forEach((next,id) => { apply(targets.get(id),-1); apply(next,1); });
+  const stock = computeStockForMode(current);
+  for (const [key,effect] of effects) {
+    const item = stock[key];
+    const message = effect.label + ' • Stok tidak cukup untuk koreksi';
+    if (effect.total < 0 && (!item || item.qty + effect.total < 0)) return message;
+    for (const [exp,delta] of effect.lots) {
+      if (delta >= 0) continue;
+      const lot = item && getMovementExpiryOptions(current,item).find(option => option.exp === exp);
+      if (!lot || lot.qty + delta < 0) return message + ' (' + (exp || 'tanpa EXP') + ').';
+    }
+  }
+  return '';
+}
+
 export function renderPindah(root, d, an) {
   const account = String(appState.W.user || '').trim();
   const defaultPic = account.includes('@') ? '' : account;
@@ -119,7 +149,7 @@ export function renderPindah(root, d, an) {
   html += '<div class="card"><div class="card-header"><h2 class="card-title">Riwayat Perpindahan Barang</h2><span class="muted" style="font-size:12px">' + shown.length + ' dari ' + rows.length + ' baris</span></div>' +
     '<div class="toolbar">' +
     '<div class="search-wrap"><input id="search-pindah" type="search" class="input" placeholder="Cari lokasi, SKU, nama…" value="' + esc(appState.searchState.pindah) + '" /><span class="search-kbd">/</span></div>' +
-    '<button type="button" class="btn btn-primary" id="mv-bulk" disabled>Bulk Edit Nama (0)</button>' +
+    '<button type="button" class="btn btn-primary" id="mv-bulk" disabled>Bulk Edit (0)</button>' +
     '<button type="button" class="btn" id="copy-pindah-btn">Salin ke Sheets</button>' +
     '</div>' +
     '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="mv-select-all" aria-label="Pilih semua baris yang tampil" title="Pilih semua baris yang tampil"></th><th>Waktu (WIB)</th><th>Nama Petugas</th><th>Dari</th><th>Ke</th><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Expiry Date</th><th class="right">Qty</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
@@ -141,7 +171,7 @@ export function renderPindah(root, d, an) {
         '<td class="right num">' + fmtNum(r.qty) + '</td>' +
         '<td class="mono ts-cell">' + esc(getRecordUpdatedTimestamp(r)) + '</td>' +
         '<td class="right" style="white-space:nowrap">' +
-        '<button type="button" class="btn btn-sm" data-edit-pic="' + esc(r.id) + '">Edit Nama</button> ' +
+        '<button type="button" class="btn btn-sm" data-edit-pic="' + esc(r.id) + '">Edit</button> ' +
         '<button type="button" class="btn btn-sm" data-detail-pindah="' + esc(r.id) + '">Detail</button> ' +
         '<button type="button" class="btn btn-sm" data-wa-pindah="' + esc(r.id) + '">WA</button> ' +
         '<button type="button" class="btn btn-sm btn-danger" data-del-pindah="' + esc(r.id) + '">Hapus</button></td>' +
@@ -435,14 +465,14 @@ export function renderPindah(root, d, an) {
   });
 
   const warehouse = appState.W.cur;
-  const snapshots = shown.map(row => ({ id: row.id, pic: picOf(row), updated: getRecordUpdatedTimestamp(row) }));
+  const snapshots: Array<{id:string, original:any}> = shown.map(row => ({ id: row.id, original: {...row} }));
   const boxes = Array.from(root.querySelectorAll('[data-mv-select]')) as HTMLInputElement[];
   const all = byId('mv-select-all');
   const bulk = byId('mv-bulk');
   function updateSelection() {
     const count = boxes.filter(box => box.checked).length;
     bulk.disabled = count === 0;
-    bulk.textContent = 'Bulk Edit Nama (' + count + ')';
+    bulk.textContent = 'Bulk Edit (' + count + ')';
     all.checked = count > 0 && count === boxes.length;
     all.indeterminate = count > 0 && count < boxes.length;
   }
@@ -453,53 +483,127 @@ export function renderPindah(root, d, an) {
   });
   boxes.forEach(box => box.addEventListener('change', updateSelection));
 
-  function editNames(selected: typeof snapshots, title: string) {
+  function editMoves(selected: typeof snapshots) {
     if (!selected.length) return;
-    const previousNames = new Set(selected.map(row => row.pic));
-    const input = window.prompt(title, previousNames.size === 1 ? selected[0].pic : '');
-    if (input === null) return;
-    const name = input.trim();
-    if (!name || name.length > 80) return showToast('Isi nama petugas (maksimal 80 karakter).', 'warn');
-    const changes = selected.filter(row => row.pic !== name);
-    if (!changes.length) return;
-    if (selected.length > 1 && !window.confirm('Ubah nama petugas pada ' + changes.length + ' transaksi menjadi ' + name + '?')) return;
-    if (warehouse !== appState.W.cur) return showToast('Gudang berubah. Pilih ulang transaksi.', 'warn');
-    const current = curData();
-    const targets = new Map<string, any>();
-    filterActiveRecords(current.pindah).forEach(row => targets.set(row.id, row));
-    for (const row of selected) {
-      const target = targets.get(row.id);
-      if (!target || picOf(target) !== row.pic || getRecordUpdatedTimestamp(target) !== row.updated) {
-        return showToast('Data sudah berubah. Tidak ada nama yang diubah. Pilih ulang transaksi.', 'warn');
+    const dialog = document.createElement('dialog');
+    dialog.className = 'card';
+    dialog.style.cssText = 'position:fixed;margin:auto;width:min(1180px,96vw);max-height:90dvh;overflow:auto;color:inherit;background:var(--surface,Canvas);color:var(--text,CanvasText);padding:18px';
+    const fields = [
+      ['by','Nama Petugas','text','maxlength="80"'],
+      ['tgl','Tanggal','date',''],
+      ['dari','Lokasi Asal','text','list="dl-mv-ke"'],
+      ['ke','Lokasi Tujuan','text','list="dl-mv-ke"'],
+      ['barcode','Barcode / SKU','text','list="dl-mv-bc"'],
+      ['exp','EXP','date',''],
+      ['qty','Qty (PCS)','number','min="1" step="1"']
+    ];
+    dialog.innerHTML = '<form><h2 class="card-title">Edit Perpindahan Barang (' + selected.length + ')</h2>' +
+      '<p class="muted">Ubah langsung di tiap baris. Kosongkan EXP hanya untuk stok tanpa tanggal kedaluwarsa.</p>' +
+      (selected.length > 1 ? '<div class="toolbar"><select class="input" aria-label="Kolom massal">' +
+        fields.map(([key,label]) => '<option value="' + key + '">' + label + '</option>').join('') +
+        '</select><span id="mv-common"></span><button type="button" class="btn" id="mv-apply">Terapkan ke semua baris</button></div>' : '') +
+      '<div class="table-wrap" style="max-height:52dvh"><table><thead><tr><th>Transaksi awal</th>' +
+      fields.map(([,label]) => '<th>' + label + '</th>').join('') + '</tr></thead><tbody>' +
+      selected.map(({original:r}, i) => '<tr><td style="min-width:180px">' + esc((i+1) + '. ' + (r.nama || r.sku)) +
+        '<br>' + esc(r.dari + ' → ' + r.ke + ' · ' + fmtNum(r.qty) + ' PCS') + '</td>' +
+        fields.map(([key,label,type,attrs]) => {
+          const value = key === 'by' ? picOf(r) : key === 'barcode' ? r.barcode || r.sku : key === 'exp' ? parseExpDate(r.exp) : r[key];
+          return '<td><input class="input" style="min-width:' + (key === 'qty' ? 90 : 148) + 'px" aria-label="' + label + ' baris ' + (i+1) + '" name="' + key + '" type="' + type + '" ' + attrs + (key === 'exp' ? '' : ' required') + ' value="' + esc(String(value ?? '')) + '"></td>';
+        }).join('') + '</tr>').join('') +
+      '</tbody></table></div><p role="alert"></p><div class="toolbar"><button type="button" class="btn" id="mv-cancel">Batal</button><button class="btn btn-primary" type="submit">Simpan Perubahan</button></div></form>';
+    document.body.append(dialog);
+    dialog.onclose = () => dialog.remove();
+    dialog.querySelector<HTMLButtonElement>('#mv-cancel')!.onclick = () => dialog.close();
+    const lines = Array.from(dialog.querySelectorAll('tbody tr'));
+    const error = (message:string) => { dialog.querySelector('[role=alert]')!.textContent = message; };
+    const selector = dialog.querySelector('select');
+    if (selector) {
+      const common = dialog.querySelector('#mv-common')!;
+      const reset = () => {
+        const input = lines[0].querySelectorAll('input')[selector.selectedIndex].cloneNode() as HTMLInputElement;
+        input.removeAttribute('name');
+        input.required = false;
+        input.value = '';
+        input.setAttribute('aria-label','Nilai untuk semua baris');
+        common.replaceChildren(input);
+      };
+      reset();
+      selector.onchange = reset;
+      dialog.querySelector<HTMLButtonElement>('#mv-apply')!.onclick = () => {
+        const input = common.querySelector('input')!;
+        if (!input.value.trim() || !input.reportValidity()) return error('Isi nilai yang akan diterapkan.');
+        lines.forEach(line => { line.querySelectorAll('input')[selector.selectedIndex].value = input.value; });
+        error('Periksa kembali sebelum menyimpan.');
+      };
+    }
+    dialog.querySelector('form')!.onsubmit = event => {
+      event.preventDefault();
+      if (warehouse !== appState.W.cur || account !== String(appState.W.user || '').trim()) return error('Gudang atau akun berubah. Buka ulang riwayat.');
+      const current = curData();
+      const locations = new Set((current.lokasi || []).map(normLoc));
+      const master = filterActiveRecords(current.master);
+      const targets = new Map<string, any>();
+      filterActiveRecords(current.pindah).forEach(r => targets.set(r.id,r));
+      const changes = new Map<string,any>();
+      for (const [i,line] of lines.entries()) {
+        const before = selected[i].original;
+        const row = targets.get(before.id);
+        const fail = (msg:string) => error('Baris ' + (i+1) + ' • ' + msg);
+        if (!row || JSON.stringify(row) !== JSON.stringify(before)) return fail('Data berubah. Buka ulang riwayat.');
+        const next = {...row};
+        const inputs = line.querySelectorAll('input');
+        for (const input of Array.from(inputs)) {
+          const value = input.value.trim();
+          if (value === input.defaultValue) continue;
+          switch (input.name) {
+            case 'by':
+              if (!value || value.length > 80) return fail('Nama petugas tidak valid.');
+              next.by = value; break;
+            case 'tgl':
+              if (!parseDate(value) || (current.cutoff && value < current.cutoff)) return fail('Periksa tanggal dan cutoff stok.');
+              next.tgl = value; break;
+            case 'dari': case 'ke':
+              if (!locations.has(normLoc(value))) return fail('Lokasi tidak ada di master.');
+              next[input.name] = normLoc(value); break;
+            case 'barcode': {
+              const item = findMasterByBarcode(master,value) || findMasterBySku(master,value);
+              if (!item) return fail('Barcode atau SKU tidak ditemukan.');
+              Object.assign(next,{barcode:item.barcode,sku:item.sku,nama:item.nama});
+              break;
+            }
+            case 'qty':
+              if (!Number.isSafeInteger(Number(value)) || Number(value)<1) return fail('Qty harus bilangan bulat positif.');
+              next.qty = Number(value); break;
+            case 'exp': next.exp = value; break;
+          }
+        }
+        if (JSON.stringify(next) === JSON.stringify(row)) continue;
+        if (normLoc(next.dari) === normLoc(next.ke)) return fail('Lokasi asal dan tujuan sama.');
+        changes.set(row.id,next);
       }
-    }
-    for (const row of changes) {
-      const target = targets.get(row.id);
-      const before = { ...target };
-      target.by = name;
-      stampUpdateMetadata(target, before);
-      recordAuditEvent(current, {
-        module: 'PINDAH_LOKASI', action: 'UPDATE', entityId: row.id,
-        entityLabel: target.sku + ' · ' + target.dari + ' → ' + target.ke,
-        summary: 'Ubah nama petugas dari ' + row.pic + ' menjadi ' + name,
-        before, after: target
+      if (!changes.size) return error('Belum ada perubahan.');
+      const issue = movementEditIssue(current, targets, changes);
+      if (issue) return error(issue);
+      if (!window.confirm('Simpan koreksi ' + changes.size + ' transaksi perpindahan?')) return;
+      const updated = {...current, pindah:current.pindah.map(r => changes.get(r.id) || r), auditLogs:[...(current.auditLogs || [])]};
+      changes.forEach((after,id) => {
+        const before = targets.get(id);
+        stampUpdateMetadata(after,before);
+        recordAuditEvent(updated,{module:'PINDAH_LOKASI',action:'UPDATE',entityId:id,
+          entityLabel:after.sku + ' · ' + after.dari + ' → ' + after.ke,
+          summary:'Koreksi perpindahan ' + after.sku + ' · ' + after.qty + ' PCS · ' + picOf(after),before,after});
       });
-    }
-    writeWarehouseData(warehouse, current);
-    renderApp();
-    showToast('Nama petugas diperbarui untuk ' + changes.length + ' transaksi.', 'ok');
+      writeWarehouseData(warehouse,updated);
+      dialog.close();
+      renderApp();
+      showToast(changes.size + ' perpindahan diperbarui.', 'ok');
+    };
+    dialog.showModal();
   }
 
-  bulk.addEventListener('click', () => {
-    const selected = snapshots.filter((_, index) => boxes[index]?.checked);
-    editNames(selected, 'Nama petugas baru untuk ' + selected.length + ' transaksi terpilih');
-  });
-  root.querySelectorAll('[data-edit-pic]').forEach(function (button) {
-    button.addEventListener('click', function () {
-      const index = shown.findIndex(row => row.id === button.getAttribute('data-edit-pic'));
-      const row = shown[index];
-      if (row) editNames([snapshots[index]], 'Nama petugas • ' + row.dari + ' → ' + row.ke + ' • ' + row.sku);
-    });
+  bulk.addEventListener('click', () => editMoves(snapshots.filter((_,i) => boxes[i]?.checked)));
+  root.querySelectorAll('[data-edit-pic]').forEach(button => {
+    button.addEventListener('click', () => editMoves(snapshots.filter(row => row.id === button.getAttribute('data-edit-pic'))));
   });
 
   root.querySelectorAll('[data-del-pindah]').forEach(function (b) {
@@ -508,3 +612,4 @@ export function renderPindah(root, d, an) {
     });
   });
 }
+

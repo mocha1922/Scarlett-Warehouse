@@ -119,15 +119,17 @@ export function renderPindah(root, d, an) {
   html += '<div class="card"><div class="card-header"><h2 class="card-title">Riwayat Perpindahan Barang</h2><span class="muted" style="font-size:12px">' + shown.length + ' dari ' + rows.length + ' baris</span></div>' +
     '<div class="toolbar">' +
     '<div class="search-wrap"><input id="search-pindah" type="search" class="input" placeholder="Cari lokasi, SKU, nama…" value="' + esc(appState.searchState.pindah) + '" /><span class="search-kbd">/</span></div>' +
+    '<button type="button" class="btn btn-primary" id="mv-bulk" disabled>Bulk Edit Nama (0)</button>' +
     '<button type="button" class="btn" id="copy-pindah-btn">Salin ke Sheets</button>' +
     '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Nama Petugas</th><th>Dari</th><th>Ke</th><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Expiry Date</th><th class="right">Qty</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
+    '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="mv-select-all" aria-label="Pilih semua baris yang tampil" title="Pilih semua baris yang tampil"></th><th>Waktu (WIB)</th><th>Nama Petugas</th><th>Dari</th><th>Ke</th><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Expiry Date</th><th class="right">Qty</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
 
   if (shown.length === 0) {
-    html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Belum ada perpindahan barang tercatat.</td></tr>';
+    html += '<tr><td colspan="12" class="muted" style="text-align:center;padding:24px">Belum ada perpindahan barang tercatat.</td></tr>';
   } else {
     shown.forEach(function (r) {
       html += '<tr>' +
+        '<td><input type="checkbox" data-mv-select aria-label="Pilih ' + esc(r.sku + ' ' + r.dari + ' ke ' + r.ke + ' ' + getRecordTxTimestamp(r)) + '"></td>' +
         '<td class="mono ts-cell">' + esc(getRecordTxTimestamp(r)) + '</td>' +
         '<td>' + esc(picOf(r)) + '</td>' +
         '<td><span class="masuk-loc-pill">' + esc(r.dari) + '</span></td>' +
@@ -432,32 +434,71 @@ export function renderPindah(root, d, an) {
     }));
   });
 
-  root.querySelectorAll('[data-edit-pic]').forEach(function (button) {
-    button.addEventListener('click', function () {
-      const id = button.getAttribute('data-edit-pic');
-      const row = shown.find(r => r.id === id);
-      if (!row) return;
-      const previous = picOf(row);
-      const input = window.prompt('Nama petugas • ' + row.dari + ' → ' + row.ke + ' • ' + row.sku, previous);
-      if (input === null) return;
-      const name = input.trim();
-      if (!name || name.length > 80) return showToast('Isi nama petugas (maksimal 80 karakter).', 'warn');
-      if (name === previous) return;
-      const current = curData();
-      const target = (current.pindah || []).find(r => r.id === id && !isRecordDeleted(r));
-      if (!target || picOf(target) !== previous) return showToast('Data sudah berubah. Cek kembali riwayat.', 'warn');
+  const warehouse = appState.W.cur;
+  const snapshots = shown.map(row => ({ id: row.id, pic: picOf(row), updated: getRecordUpdatedTimestamp(row) }));
+  const boxes = Array.from(root.querySelectorAll('[data-mv-select]')) as HTMLInputElement[];
+  const all = byId('mv-select-all');
+  const bulk = byId('mv-bulk');
+  function updateSelection() {
+    const count = boxes.filter(box => box.checked).length;
+    bulk.disabled = count === 0;
+    bulk.textContent = 'Bulk Edit Nama (' + count + ')';
+    all.checked = count > 0 && count === boxes.length;
+    all.indeterminate = count > 0 && count < boxes.length;
+  }
+  all.disabled = !boxes.length;
+  all.addEventListener('change', () => {
+    boxes.forEach(box => { box.checked = all.checked; });
+    updateSelection();
+  });
+  boxes.forEach(box => box.addEventListener('change', updateSelection));
+
+  function editNames(selected: typeof snapshots, title: string) {
+    if (!selected.length) return;
+    const previousNames = new Set(selected.map(row => row.pic));
+    const input = window.prompt(title, previousNames.size === 1 ? selected[0].pic : '');
+    if (input === null) return;
+    const name = input.trim();
+    if (!name || name.length > 80) return showToast('Isi nama petugas (maksimal 80 karakter).', 'warn');
+    const changes = selected.filter(row => row.pic !== name);
+    if (!changes.length) return;
+    if (selected.length > 1 && !window.confirm('Ubah nama petugas pada ' + changes.length + ' transaksi menjadi ' + name + '?')) return;
+    if (warehouse !== appState.W.cur) return showToast('Gudang berubah. Pilih ulang transaksi.', 'warn');
+    const current = curData();
+    const targets = new Map<string, any>();
+    filterActiveRecords(current.pindah).forEach(row => targets.set(row.id, row));
+    for (const row of selected) {
+      const target = targets.get(row.id);
+      if (!target || picOf(target) !== row.pic || getRecordUpdatedTimestamp(target) !== row.updated) {
+        return showToast('Data sudah berubah. Tidak ada nama yang diubah. Pilih ulang transaksi.', 'warn');
+      }
+    }
+    for (const row of changes) {
+      const target = targets.get(row.id);
       const before = { ...target };
       target.by = name;
       stampUpdateMetadata(target, before);
       recordAuditEvent(current, {
-        module: 'PINDAH_LOKASI', action: 'UPDATE', entityId: id,
+        module: 'PINDAH_LOKASI', action: 'UPDATE', entityId: row.id,
         entityLabel: target.sku + ' · ' + target.dari + ' → ' + target.ke,
-        summary: 'Ubah nama petugas dari ' + previous + ' menjadi ' + name,
+        summary: 'Ubah nama petugas dari ' + row.pic + ' menjadi ' + name,
         before, after: target
       });
-      writeWarehouseData(appState.W.cur, current);
-      renderApp();
-      showToast('Nama petugas diperbarui.', 'ok');
+    }
+    writeWarehouseData(warehouse, current);
+    renderApp();
+    showToast('Nama petugas diperbarui untuk ' + changes.length + ' transaksi.', 'ok');
+  }
+
+  bulk.addEventListener('click', () => {
+    const selected = snapshots.filter((_, index) => boxes[index]?.checked);
+    editNames(selected, 'Nama petugas baru untuk ' + selected.length + ' transaksi terpilih');
+  });
+  root.querySelectorAll('[data-edit-pic]').forEach(function (button) {
+    button.addEventListener('click', function () {
+      const index = shown.findIndex(row => row.id === button.getAttribute('data-edit-pic'));
+      const row = shown[index];
+      if (row) editNames([snapshots[index]], 'Nama petugas • ' + row.dari + ' → ' + row.ke + ' • ' + row.sku);
     });
   });
 

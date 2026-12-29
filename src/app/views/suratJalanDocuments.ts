@@ -457,7 +457,9 @@ function buildArrivalCardsHtml(
               '<td class="right num">' + fmtNum(ln.processedQty) + '</td>' +
               '<td class="right num"><span class="' + dCls + '">' + fmtNum(ln.remainingQty) + (ln.variance > 0 ? ' (+' + fmtNum(ln.variance) + ')' : '') + '</span></td>' +
               '<td>' + lineStatusBadge(ln.lineStatus, ln.allReceiptsDone) + '</td>' +
-              '<td>' + receiptChips + '</td>' +
+              '<td>' + receiptChips +
+              (opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && !ln.allReceiptsDone && ln.lineId
+                ? '<div><button type="button" class="btn btn-sm" data-pick-receipt="' + esc(ln.lineId) + '">Pilih Barang Masuk</button></div>' : '') + '</td>' +
               '</tr>';
           }
           html += '</tbody></table></div></div>';
@@ -946,6 +948,9 @@ export function renderDocumentComparison(root, d, _legacy) {
   html += '</tbody></table></div></div>';
 
   root.innerHTML = html;
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-pick-receipt]').forEach(button => {
+    button.onclick = () => openReceiptPicker(warehouse, button.dataset.pickReceipt!);
+  });
 
   // =========================================================================
   // TAB & FORM TOGGLE HANDLERS
@@ -2674,4 +2679,120 @@ function bindCreateFormHandlers(
       showToast(added.length + ' baris Surat Jalan disimpan', 'ok');
     };
   }
+}
+
+// Manual reconciliation links existing receipt IDs only. Never create a stock movement.
+function receiptPickerData(data: any, lineId: string) {
+  const arrivals = buildVehicleArrivals(data.inboundRegister, data.masuk);
+  const used = new Set<string>();
+  const totals = new Map<string,number>();
+  const lines = arrivals.flatMap(a => a.sjs.flatMap(sj => sj.pos.flatMap(po => po.lines)));
+  for (const entry of lines) {
+    totals.set(entry.lineId, entry.receivedQty);
+    for (const r of entry.receipts) used.add(r._allocatedFromId || r.id);
+  }
+  const target = lines.find(l => l.lineId === lineId);
+  if (!target || target.line.forceCompleted || target.allReceiptsDone && target.receipts.length > 0) return null;
+  const line = target.line;
+  const candidates = filterActiveRecords(data.masuk).filter(r => {
+    if (!r.id || used.has(r.id) || r.inboundLineId || isMasukAncanthoDone(r) || r.stockRemoval || !(Number(r.qty) > 0)) return false;
+    if (r.arrivalId || r.receivingId || r.sjApprovalDocument || /adjustment\s*dcc/i.test(r.ket || '')) return false;
+    if (!line.sku || normSku(r.sku) !== normSku(line.sku)) return false;
+    if (r.barcode && line.barcode && normBarcode(r.barcode) !== normBarcode(line.barcode)) return false;
+    return [r.noDoc,r.sjNumber,r.poNumber,r.po_delivery_number].every(v => {
+      const ref = normalizeDocRef(v || '');
+      return !ref || ref === '-' || ref === normalizeDocRef(target.sjNumber) || ref === normalizeDocRef(target.poNumber);
+    });
+  });
+  return {target, candidates, totals};
+}
+
+function openReceiptPicker(warehouse: string, lineId: string) {
+  const allowed = () => warehouse === appState.W.cur && ['admin','super_admin'].includes(getEffectiveRole());
+  if (!allowed()) return;
+  const initial = receiptPickerData(curData(), lineId);
+  if (!initial) return showToast('Baris SJ sudah berubah atau selesai.', 'warn');
+  const {target,candidates} = initial;
+  const line = target.line;
+  const plate = (r:any) => normalizeVehiclePlate(r.vehicle_plate_number || r.noPlat || '');
+  const sameTrip = (r:any) => r.tgl === line.tgl && plate(r) === plate(line);
+  const snapshots = candidates.map(r => JSON.stringify(r));
+  const original = JSON.stringify(line);
+  const dlg = document.createElement('dialog');
+  dlg.className = 'card';
+  dlg.style.cssText = 'position:fixed;margin:auto;padding:18px;width:min(880px,95vw);max-height:90dvh;overflow:auto;background:var(--surface,Canvas);color:var(--text,CanvasText)';
+  dlg.innerHTML = '<h2 class="card-title">Pilih Barang Masuk</h2><p>' +
+    esc([target.sjNumber,target.poNumber,line.tgl,plate(line),line.sku,line.nama].join(' · ')) +
+    '</p><p>Qty SJ ' + fmtNum(target.expectedQty) + ' · Aktual ' + fmtNum(target.receivedQty) + ' PCS</p>' +
+    '<input class="input" type="search" placeholder="Cari tanggal, plat, petugas, lokasi atau EXP" aria-label="Cari Barang Masuk">' +
+    '<div class="table-wrap" style="max-height:45dvh"><table><thead><tr><th>Pilih</th><th>Tanggal</th><th>Plat</th><th>Petugas</th><th>Lokasi</th><th>EXP</th><th>Qty</th></tr></thead><tbody></tbody></table></div>' +
+    '<p class="muted">Hanya penerimaan SKU ini yang belum terhubung dan belum selesai. Stok tidak ditambahkan lagi.</p>' +
+    '<p role="status"></p><div class="toolbar"><button type="button" class="btn">Batal</button><button type="button" class="btn btn-primary" disabled>Hubungkan</button></div>';
+  const [cancel,save] = Array.from(dlg.querySelectorAll('button'));
+  const body = dlg.querySelector('tbody')!;
+  const status = dlg.querySelector('[role=status]')!;
+  const search = dlg.querySelector('input')!;
+  const selected = new Set<number>();
+  const indexes = candidates.map((_,i)=>i).sort((a,b)=>Number(sameTrip(candidates[b]))-Number(sameTrip(candidates[a])) || b-a);
+  const total = () => Array.from(selected).reduce((sum,i)=>sum+Number(candidates[i].qty),0);
+  function update() {
+    save.disabled = !selected.size;
+    status.textContent = selected.size + ' dipilih · ' + fmtNum(total()) + ' PCS · Aktual setelah dihubungkan ' + fmtNum(target.receivedQty+total()) + ' PCS';
+  }
+  function draw() {
+    const query = search.value.toLowerCase().trim();
+    body.innerHTML = indexes.map(i => {
+      const r = candidates[i];
+      const values = [r.tgl,plate(r),r.by,r.lok,r.exp,fmtNum(r.qty)];
+      if (!values.join(' ').toLowerCase().includes(query)) return '';
+      return '<tr><td><input type="checkbox" aria-label="Pilih penerimaan ' + (i+1) + '" value="' + i + '"' + (selected.has(i)?' checked':'') + '></td>' +
+        values.map(v=>'<td>'+esc(String(v || '—'))+'</td>').join('')+'</tr>';
+    }).join('') || '<tr><td colspan="7">Tidak ada penerimaan yang cocok. Periksa gudang, SKU, barcode dan nomor dokumen di Barang Masuk.</td></tr>';
+  }
+  body.onchange = event => {
+    const box = event.target as HTMLInputElement;
+    if (box.checked) selected.add(Number(box.value)); else selected.delete(Number(box.value));
+    update();
+  };
+  search.oninput = draw;
+  cancel.onclick = () => dlg.close();
+  dlg.onclose = () => dlg.remove();
+  save.onclick = () => {
+    if (!selected.size || !allowed()) return;
+    const ids = Array.from(selected);
+    const warning = ids.some(i=>!sameTrip(candidates[i])) ? 'Tanggal atau plat berbeda. Pastikan kendaraan yang dipilih benar.\n' : '';
+    if (!window.confirm(warning + 'Hubungkan ' + ids.length + ' penerimaan (' + fmtNum(total()) + ' PCS) ke SJ ' + target.sjNumber + '?')) return;
+    const data = curData();
+    const fresh = receiptPickerData(data,lineId);
+    const stale = () => { status.textContent = 'Data berubah. Tutup dan pilih ulang penerimaan.'; save.disabled = true; };
+    if (!fresh || JSON.stringify(fresh.target.line)!==original || fresh.target.receivedQty!==target.receivedQty) return stale();
+    const updates = new Map<string,any>();
+    for (const i of ids) {
+      const before = fresh.candidates.find(r=>r.id===candidates[i].id);
+      if (!before || JSON.stringify(before)!==snapshots[i]) return stale();
+      const after = {...before, inboundLineId:lineId,arrivalId:line.arrivalId || line.receivingId || '',
+        sjNumber:target.sjNumber,noDoc:target.sjNumber,poNumber:target.poNumber,po_delivery_number:target.poNumber};
+      stampUpdateMetadata(after,before);
+      updates.set(before.id,after);
+    }
+    const next = {...data,masuk:data.masuk.map(r=>updates.get(r.id) || r),auditLogs:[...(data.auditLogs || [])]};
+    const projected = buildVehicleArrivals(next.inboundRegister,next.masuk).flatMap(a=>a.sjs.flatMap(s=>s.pos.flatMap(p=>p.lines)));
+    if (!projected.some(l=>l.lineId===lineId) || projected.some(l=>l.receivedQty !== (fresh.totals.get(l.lineId) || 0) + (l.lineId===lineId ? total():0))) {
+      status.textContent = 'Pilihan memengaruhi pencocokan penerimaan lain. Periksa plat dan dokumen sebelum melanjutkan.';
+      return;
+    }
+    for (const i of ids) {
+      const before = candidates[i];
+      recordAuditEvent(next,{module:'SURAT_JALAN',action:'LINK_RECEIPT',entityId:before.id,entityLabel:target.sjNumber,
+        summary:'Hubungkan Barang Masuk ' + line.sku + ' ke SJ ' + target.sjNumber,before,after:updates.get(before.id)});
+    }
+    writeWarehouseData(warehouse,next);
+    dlg.close();
+    renderApp();
+    showToast('Barang Masuk dihubungkan ke Surat Jalan.', 'ok');
+  };
+  draw();
+  update();
+  document.body.append(dlg);
+  dlg.showModal();
 }

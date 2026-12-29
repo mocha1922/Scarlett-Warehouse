@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applyLinkMasukAllocations,
+  autoBuildAllocationsForArrival,
   buildArrivalReceivingEntry,
+  buildPrefilledDraftFromPlateRecap,
   buildUnregisteredPlateRecaps,
   buildVehicleArrivals,
   findMatchingArrivalLinesByScan,
+  findUnlinkedMasukCandidates,
   inspectRepeatedSjMatches,
+  unlinkMasukFromSuratJalan,
   validateVehicleArrivalDraft,
 } from '../src/app/core/vehicleArrival.ts';
 
@@ -453,4 +458,130 @@ test('Same-day repeated plate/SJ with identical details triggers EXACT_DUPLICATE
   // Remains cleanly visible in unregistered recap instead of silently corrupting arrival #1
   const unreg = buildUnregisteredPlateRecaps([...arr1.records, ...arr2.records], [plateOnlyReceipt]);
   assert.equal(unreg.length, 1);
+  // Both open arrivals surface the actionable unlinkedSamePlateCount indicator so Admin can explicitly link!
+  assert.equal(combined[0].unlinkedSamePlateCount, 1);
+  assert.equal(combined[1].unlinkedSamePlateCount, 1);
+});
+
+test('Explicit Link & Smart-Split resolves cross-date SJ vs receiving and multi-SJ single-pallet receipts with ZERO stock mutation', () => {
+  // Factory SJ printed on 27 Dec (2 SJs sharing SKU SCR-001: 60 + 40 = 100 PCS)
+  const draft = validateVehicleArrivalDraft(
+    {
+      tgl: '2026-12-27',
+      vehiclePlate: 'B 4321 KLM',
+      driverName: 'Slamet',
+      supplier: 'OPTO LUMBUNG SEJAHTERA',
+      adminName: 'Admin Rina',
+      sjs: [
+        { sjNumber: 'SJ-CROSS-1', pos: [{ poNumber: 'PO-501', items: [{ sku: 'SCR-001', qty: 60 }] }] },
+        { sjNumber: 'SJ-CROSS-2', pos: [{ poNumber: 'PO-502', items: [{ sku: 'SCR-001', qty: 40 }] }] },
+      ],
+    },
+    MASTER,
+    [],
+    []
+  );
+  assert.equal(draft.ok, true);
+  if (!draft.ok) return;
+
+  // Truck physically arrives & Stockkeeper enters 1 pallet of 120 PCS on 29 Dec (2 days later, plate only, NO noDoc!)
+  const data: Record<string, any> = {
+    inboundRegister: [...draft.records],
+    masuk: [
+      {
+        id: 'm_pallet_120',
+        noDoc: '',
+        vehicle_plate_number: 'B 4321 KLM',
+        noPlat: 'B 4321 KLM',
+        tgl: '2026-12-29',
+        barcode: '8997236000001',
+        sku: 'SCR-001',
+        nama: 'Scarlett Body Lotion Jolly',
+        lok: 'A-01-01',
+        exp: '2027-12-01',
+        qty: 120,
+        by: 'Agung',
+        n: 1,
+        ancanthoDone: false,
+      },
+    ],
+    auditLogs: [],
+    batches: [],
+  };
+
+  // Before explicit linking: cross-date receipt is NOT auto-dumped, but arrival surfaces unlinkedSamePlateCount = 1!
+  const beforeArr = buildVehicleArrivals(data.inboundRegister, data.masuk);
+  assert.equal(beforeArr[0].totalReceivedQty, 0);
+  assert.equal(beforeArr[0].unlinkedSamePlateCount, 1);
+  assert.equal(beforeArr[0].unlinkedSamePlateQty, 120);
+
+  // Candidates prioritize SAME_PLATE_NEEDED_SKU with dateDiffDays = 2
+  const candidates = findUnlinkedMasukCandidates(beforeArr[0], data.inboundRegister, data.masuk);
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].tier, 'SAME_PLATE_NEEDED_SKU');
+  assert.equal(candidates[0].dateDiffDays, 2);
+
+  // Auto-build allocation plan distributes 60 -> SJ-CROSS-1 and 40 -> SJ-CROSS-2, leaving 20 unlinked!
+  const plan = autoBuildAllocationsForArrival(beforeArr[0], data.inboundRegister, data.masuk);
+  assert.equal(plan.length, 2);
+  assert.equal(plan[0].allocateQty, 60);
+  assert.equal(plan[1].allocateQty, 40);
+
+  let batchSyncCalls = 0;
+  const applyRes = applyLinkMasukAllocations(data, plan, {
+    actor: 'Admin Rina',
+    syncBatch: () => { batchSyncCalls++; },
+  });
+  assert.equal(applyRes.ok, true);
+  if (applyRes.ok) {
+    assert.equal(applyRes.linkedCount, 2);
+    assert.equal(applyRes.splitCount, 2);
+    assert.equal(applyRes.totalAllocatedQty, 100);
+  }
+  assert.equal(batchSyncCalls, 3); // original leftover (20) + 2 linked split children (60 & 40)
+
+  // STRICT ZERO STOCK MUTATION INVARIANT: total qty in masuk MUST still equal exactly 120!
+  const totalMasukQty = data.masuk.reduce((s: number, r: any) => s + Number(r.qty || 0), 0);
+  assert.equal(totalMasukQty, 120);
+  assert.equal(data.masuk.length, 3);
+  assert.equal(data.masuk[0].qty, 20); // leftover remains unlinked for next SJ!
+  assert.equal(data.masuk[0].inboundLineId, undefined);
+
+  // Both SJs are now COCOK & ready to Submit Done, while the 20 leftover remains visible as unlinked!
+  const afterArr = buildVehicleArrivals(data.inboundRegister, data.masuk);
+  assert.equal(afterArr[0].status, 'COCOK');
+  assert.equal(afterArr[0].totalReceivedQty, 100);
+  assert.equal(afterArr[0].canSubmitAllDone, true);
+  assert.equal(afterArr[0].readySjDocKeys.length, 2);
+  assert.equal(afterArr[0].unlinkedSamePlateCount, 1);
+  assert.equal(afterArr[0].unlinkedSamePlateQty, 20);
+
+  // Unlink works on pending linked row (preserves qty & stock), and blocks already-Done rows!
+  const linkedChildId = data.masuk[1].id;
+  const unlinkOk = unlinkMasukFromSuratJalan(data, linkedChildId, 'Admin Rina');
+  assert.equal(unlinkOk.ok, true);
+  assert.equal(data.masuk[1].inboundLineId, '');
+  assert.equal(data.masuk[1].noDoc, '');
+  assert.equal(data.masuk[1].qty, 60); // stock untouched!
+
+  data.masuk[2].ancanthoDone = true;
+  const unlinkBlocked = unlinkMasukFromSuratJalan(data, data.masuk[2].id, 'Admin Rina');
+  assert.equal(unlinkBlocked.ok, false);
+});
+
+test('buildPrefilledDraftFromPlateRecap aggregates Stockkeeper scans into a ready-to-complete SJ draft', () => {
+  const unreg = buildUnregisteredPlateRecaps([], [
+    { id: 'r1', noDoc: '', vehicle_plate_number: 'B 8888 NEW', tgl: '2026-12-29', sku: 'SCR-001', barcode: '8997236000001', nama: 'Lotion', qty: 30, by: 'Agung', ancanthoDone: false },
+    { id: 'r2', noDoc: '', vehicle_plate_number: 'B 8888 NEW', tgl: '2026-12-29', sku: 'SCR-001', barcode: '8997236000001', nama: 'Lotion', qty: 20, by: 'Budi', ancanthoDone: false },
+    { id: 'r3', noDoc: '', vehicle_plate_number: 'B 8888 NEW', tgl: '2026-12-29', sku: 'SCR-002', barcode: '8997236000002', nama: 'Serum', qty: 15, by: 'Agung', ancanthoDone: false },
+  ]);
+  assert.equal(unreg.length, 1);
+  const prefilled = buildPrefilledDraftFromPlateRecap(unreg[0], 'Admin Rina');
+  assert.equal(prefilled.vehiclePlate, 'B 8888 NEW');
+  assert.equal(prefilled.tgl, '2026-12-29');
+  assert.equal(prefilled.sjs[0].pos[0].items.length, 2);
+  assert.equal(prefilled.sjs[0].pos[0].items[0].sku, 'SCR-001');
+  assert.equal(prefilled.sjs[0].pos[0].items[0].qty, 50); // aggregated 30 + 20!
+  assert.equal(prefilled.sjs[0].pos[0].items[1].sku, 'SCR-002');
+  assert.equal(prefilled.sjs[0].pos[0].items[1].qty, 15);
 });

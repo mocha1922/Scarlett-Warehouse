@@ -1,4 +1,10 @@
-import { filterActiveRecords, formatWibDateTime, stampCreateMetadata } from './auditTimestamp.ts';
+import {
+  filterActiveRecords,
+  formatWibDateTime,
+  recordAuditEvent,
+  stampCreateMetadata,
+  stampUpdateMetadata,
+} from './auditTimestamp.ts';
 import { isMasukAncanthoDone } from './cycleCountEngine.ts';
 import { datedKey, receiptKeyFor } from './documentDates.ts';
 import {
@@ -135,6 +141,8 @@ export interface VehicleArrivalSummary {
   canEdit: boolean;
   canSubmitAllDone: boolean;
   readySjDocKeys: string[];
+  unlinkedSamePlateCount: number;
+  unlinkedSamePlateQty: number;
   sjs: VehicleArrivalSjGroup[];
   unmatchedReceipts: any[];
 }
@@ -343,16 +351,18 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
   }
 
   const unmatchedByArrival = new Map<string, any[]>();
+  const matchedReceiptIds = new Set<string>();
   const deferredReceipts: any[] = [];
   const plateFallbackReceipts: any[] = [];
 
-  // Pass 1: exact inboundLineId linkage (eliminates ambiguity across multi-PO / multi-SJ)
+  // Pass 1: exact inboundLineId linkage (eliminates ambiguity across multi-PO / multi-SJ / cross-date)
   for (const r of activeMasuk) {
     const lid = String(r?.inboundLineId || '').trim();
     if (lid && lineById.has(lid)) {
       const target = lineById.get(lid)!;
       target.receipts.push(r);
       target.receivedQty += Number(r.qty || 0);
+      if (r.id) matchedReceiptIds.add(String(r.id));
     } else {
       deferredReceipts.push(r);
     }
@@ -402,6 +412,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       const chosen = pool.find((c) => c.receivedQty < Number(c.line.qty || 0)) || pool[pool.length - 1];
       chosen.receipts.push(r);
       chosen.receivedQty += qtyNum;
+      if (r.id) matchedReceiptIds.add(String(r.id));
       continue;
     }
 
@@ -411,12 +422,14 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       const list = unmatchedByArrival.get(rArrival) || [];
       list.push(r);
       unmatchedByArrival.set(rArrival, list);
+      if (r.id) matchedReceiptIds.add(String(r.id));
     } else if (recDocKey && arrivalKeyByDocKey.has(recDocKey)) {
       const arrKeys = [...arrivalKeyByDocKey.get(recDocKey)!];
       if (arrKeys.length === 1) {
         const list = unmatchedByArrival.get(arrKeys[0]) || [];
         list.push(r);
         unmatchedByArrival.set(arrKeys[0], list);
+        if (r.id) matchedReceiptIds.add(String(r.id));
       }
     } else if (!recDocKey) {
       plateFallbackReceipts.push(r);
@@ -465,6 +478,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       const list = unmatchedByArrival.get(matchedArrKey) || [];
       list.push(r);
       unmatchedByArrival.set(matchedArrKey, list);
+      if (r.id) matchedReceiptIds.add(String(r.id));
       continue;
     }
 
@@ -481,6 +495,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         remaining -= alloc;
       }
     }
+    if (r.id) matchedReceiptIds.add(String(r.id));
   }
 
   const summaries: VehicleArrivalSummary[] = [];
@@ -833,9 +848,33 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       canEdit: !sjs.every((sj) => sj.hasAnyDone),
       canSubmitAllDone: readySjDocKeys.length > 0,
       readySjDocKeys,
+      unlinkedSamePlateCount: 0,
+      unlinkedSamePlateQty: 0,
       sjs,
       unmatchedReceipts,
     });
+  }
+
+  // Count pending unlinked Barang Masuk per vehicle plate (e.g., cross-date SJ vs receiving or 2 trips same day)
+  const unlinkedStatsByPlate = new Map<string, { count: number; qty: number }>();
+  for (const r of activeMasuk) {
+    if (isMasukAncanthoDone(r)) continue;
+    if (r.id && matchedReceiptIds.has(String(r.id))) continue;
+    if (r.inboundLineId && lineById.has(String(r.inboundLineId))) continue;
+    const p = normalizeVehiclePlate(r.vehicle_plate_number || r.noPlat || '');
+    if (!p) continue;
+    const cur = unlinkedStatsByPlate.get(p) || { count: 0, qty: 0 };
+    cur.count += 1;
+    cur.qty += Number(r.qty || 0);
+    unlinkedStatsByPlate.set(p, cur);
+  }
+  for (const arr of summaries) {
+    if (arr.status === 'SELESAI' || !arr.vehiclePlate) continue;
+    const st = unlinkedStatsByPlate.get(arr.vehiclePlate);
+    if (st) {
+      arr.unlinkedSamePlateCount = st.count;
+      arr.unlinkedSamePlateQty = st.qty;
+    }
   }
 
   // Compute cross-arrival cumulative PO progress WITHOUT merging separate arrivals!
@@ -1262,6 +1301,7 @@ export function buildUnregisteredPlateRecaps(
 
   const groups = new Map<string, UnregisteredPlateRecap>();
   for (const row of activeMasuk) {
+    if (isMasukAncanthoDone(row)) continue;
     const plate = normalizeVehiclePlate(row?.vehicle_plate_number || row?.noPlat || '');
     if (!plate) continue;
     const tgl = parseDate(row?.tgl) || String(row?.tgl || '').trim();
@@ -1353,4 +1393,580 @@ export function buildArrivalReceivingEntry(input: BuildArrivalReceiptInput): Rec
     },
     { actor: skName }
   );
+}
+
+// =========================================================================
+// EXPLICIT RECONCILIATION ENGINE: LINK / SMART-SPLIT / UNLINK / PREFILL
+// Zero stock mutation invariant: sum(qty) per (lok, sku, barcode) NEVER changes!
+// =========================================================================
+
+export type UnlinkedCandidateTier =
+  | 'SAME_PLATE_NEEDED_SKU'
+  | 'SAME_PLATE_OTHER_SKU'
+  | 'NEEDED_SKU_OTHER_PLATE'
+  | 'OTHER';
+
+export interface CandidateMatchingLineOption {
+  lineId: string;
+  sjNumber: string;
+  poNumber: string;
+  sku: string;
+  nama: string;
+  expectedQty: number;
+  receivedQty: number;
+  remainingQty: number;
+}
+
+export interface UnlinkedMasukCandidate {
+  receipt: Record<string, any>;
+  receiptId: string;
+  tgl: string;
+  vehiclePlate: string;
+  sku: string;
+  barcode: string;
+  nama: string;
+  qty: number;
+  lok: string;
+  exp: string;
+  by: string;
+  ket: string;
+  samePlate: boolean;
+  dateDiffDays: number | null;
+  tier: UnlinkedCandidateTier;
+  tierLabel: string;
+  matchingLines: CandidateMatchingLineOption[];
+  recommendedLineId: string;
+  recommendedQty: number;
+}
+
+function isoDateDiffDays(a: string, b: string): number | null {
+  const pa = parseDate(a);
+  const pb = parseDate(b);
+  if (!pa || !pb) return null;
+  const da = Date.parse(pa + 'T00:00:00Z');
+  const db = Date.parse(pb + 'T00:00:00Z');
+  if (!Number.isFinite(da) || !Number.isFinite(db)) return null;
+  return Math.round(Math.abs(da - db) / 86400000);
+}
+
+/**
+ * Find all pending (not Done) Barang Masuk rows that are NOT explicitly bound to any active SJ line
+ * (including cross-date Stockkeeper receipts, ambiguous multi-trip same-day receipts, or typo-plate receipts)
+ * ranked by relevance to the target vehicle arrival.
+ */
+export function findUnlinkedMasukCandidates(
+  arrival: VehicleArrivalSummary,
+  inboundRegisterRaw: any[],
+  masukRaw: any[]
+): UnlinkedMasukCandidate[] {
+  const activeReg = filterActiveRecords(inboundRegisterRaw).map(normalizeSuratJalanRecord);
+  const activeMasuk = filterActiveRecords(masukRaw);
+  const activeRegIds = new Set(activeReg.map((r) => String(r.id || '')).filter(Boolean));
+  const resolve = receiptKeyFor(activeReg);
+  const activeRegDocKeys = new Set(activeReg.map((r) => datedKey(r)).filter(Boolean));
+
+  // Collect all editable (non-Done, non-ForceCompleted) lines in this arrival
+  const openLines: CandidateMatchingLineOption[] = [];
+  for (const sj of arrival.sjs) {
+    if (sj.allDone || sj.forceCompleted) continue;
+    for (const po of sj.pos) {
+      for (const ln of po.lines) {
+        if (ln.allReceiptsDone && ln.lineStatus === 'COCOK') continue;
+        openLines.push({
+          lineId: ln.lineId,
+          sjNumber: sj.sjNumber,
+          poNumber: po.poNumber,
+          sku: normSku(ln.line.sku),
+          nama: String(ln.line.nama || ln.line.sku || ''),
+          expectedQty: ln.expectedQty,
+          receivedQty: ln.receivedQty,
+          remainingQty: ln.remainingQty,
+        });
+      }
+    }
+  }
+
+  const linesBySku = new Map<string, CandidateMatchingLineOption[]>();
+  for (const ln of openLines) {
+    const list = linesBySku.get(ln.sku) || [];
+    list.push(ln);
+    linesBySku.set(ln.sku, list);
+  }
+
+  const arrivalPlate = normalizeVehiclePlate(arrival.vehiclePlate);
+  const candidates: UnlinkedMasukCandidate[] = [];
+
+  for (const row of activeMasuk) {
+    if (isMasukAncanthoDone(row)) continue;
+    const rid = String(row.id || '').trim();
+    if (!rid) continue;
+    // Skip rows already explicitly bound to an active Surat Jalan line or active SJ document number
+    const existingLineId = String(row.inboundLineId || '').trim();
+    if (existingLineId && activeRegIds.has(existingLineId)) continue;
+    const recDocKey = resolve(row);
+    if (recDocKey && activeRegDocKeys.has(recDocKey)) continue;
+
+    const sku = normSku(row.sku || row.barcode);
+    const qty = Number(row.qty || 0);
+    if (!sku || qty <= 0) continue;
+
+    const plate = normalizeVehiclePlate(row.vehicle_plate_number || row.noPlat || '');
+    const samePlate = Boolean(arrivalPlate && plate && plate === arrivalPlate);
+    const skuLines = (linesBySku.get(sku) || []).slice().sort((a, b) => {
+      const aNeeds = a.remainingQty > 0 ? 0 : 1;
+      const bNeeds = b.remainingQty > 0 ? 0 : 1;
+      if (aNeeds !== bNeeds) return aNeeds - bNeeds;
+      return a.sjNumber.localeCompare(b.sjNumber) || a.poNumber.localeCompare(b.poNumber);
+    });
+    const hasNeededSku = skuLines.some((l) => l.remainingQty > 0);
+    const hasAnySku = skuLines.length > 0;
+
+    let tier: UnlinkedCandidateTier;
+    let tierLabel: string;
+    if (samePlate && hasNeededSku) {
+      tier = 'SAME_PLATE_NEEDED_SKU';
+      tierLabel = 'Plat & SKU Cocok';
+    } else if (samePlate) {
+      tier = 'SAME_PLATE_OTHER_SKU';
+      tierLabel = hasAnySku ? 'Plat Sama (SKU Penuh)' : 'Plat Sama';
+    } else if (hasNeededSku) {
+      tier = 'NEEDED_SKU_OTHER_PLATE';
+      tierLabel = 'SKU Cocok (Plat Beda)';
+    } else {
+      tier = 'OTHER';
+      tierLabel = 'Belum Tertaut';
+    }
+
+    const firstOpt = skuLines[0];
+    const recQty = firstOpt
+      ? firstOpt.remainingQty > 0
+        ? Math.min(qty, firstOpt.remainingQty)
+        : qty
+      : qty;
+
+    candidates.push({
+      receipt: row,
+      receiptId: rid,
+      tgl: parseDate(row.tgl) || String(row.tgl || '').trim(),
+      vehiclePlate: plate,
+      sku,
+      barcode: normBarcode(row.barcode || ''),
+      nama: String(row.nama || sku),
+      qty,
+      lok: String(row.lok || ''),
+      exp: String(row.exp || ''),
+      by: String(row.by || row.created_by || ''),
+      ket: String(row.ket || ''),
+      samePlate,
+      dateDiffDays: isoDateDiffDays(arrival.tgl, String(row.tgl || '')),
+      tier,
+      tierLabel,
+      matchingLines: skuLines,
+      recommendedLineId: firstOpt ? firstOpt.lineId : '',
+      recommendedQty: recQty,
+    });
+  }
+
+  const tierRank: Record<UnlinkedCandidateTier, number> = {
+    SAME_PLATE_NEEDED_SKU: 0,
+    SAME_PLATE_OTHER_SKU: 1,
+    NEEDED_SKU_OTHER_PLATE: 2,
+    OTHER: 3,
+  };
+
+  return candidates.sort((a, b) => {
+    const tr = tierRank[a.tier] - tierRank[b.tier];
+    if (tr !== 0) return tr;
+    const da = a.dateDiffDays ?? 9999;
+    const db = b.dateDiffDays ?? 9999;
+    if (da !== db) return da - db;
+    return b.tgl.localeCompare(a.tgl) || a.sku.localeCompare(b.sku);
+  });
+}
+
+export interface LinkMasukAllocationInput {
+  receiptId: string;
+  targetLineId: string;
+  allocateQty: number;
+}
+
+export interface LinkMasukAllocationResult {
+  ok: true;
+  linkedCount: number;
+  splitCount: number;
+  totalAllocatedQty: number;
+  touchedReceiptIds: string[];
+}
+
+export type ApplyLinkMasukResult =
+  | LinkMasukAllocationResult
+  | { ok: false; error: string };
+
+/**
+ * Build an automatic non-overallocating link plan for all unlinked receipts of the same vehicle plate
+ * (supports smart splitting across multiple SJs / POs inside the same arrival!).
+ */
+export function autoBuildAllocationsForArrival(
+  arrival: VehicleArrivalSummary,
+  inboundRegisterRaw: any[],
+  masukRaw: any[],
+  options?: { includeOtherPlates?: boolean }
+): LinkMasukAllocationInput[] {
+  const candidates = findUnlinkedMasukCandidates(arrival, inboundRegisterRaw, masukRaw).filter((c) =>
+    options?.includeOtherPlates ? c.matchingLines.length > 0 : c.samePlate && c.matchingLines.length > 0
+  );
+
+  // Track mutable remaining capacity per lineId
+  const remainingByLine = new Map<string, number>();
+  const lineOrderBySku = new Map<string, string[]>();
+  for (const sj of arrival.sjs) {
+    if (sj.allDone || sj.forceCompleted) continue;
+    for (const po of sj.pos) {
+      for (const ln of po.lines) {
+        if (ln.allReceiptsDone && ln.lineStatus === 'COCOK') continue;
+        if (ln.remainingQty <= 0) continue;
+        remainingByLine.set(ln.lineId, ln.remainingQty);
+        const sku = normSku(ln.line.sku);
+        const list = lineOrderBySku.get(sku) || [];
+        list.push(ln.lineId);
+        lineOrderBySku.set(sku, list);
+      }
+    }
+  }
+
+  const plan: LinkMasukAllocationInput[] = [];
+  for (const cand of candidates) {
+    let available = cand.qty;
+    const lineIds = lineOrderBySku.get(cand.sku) || [];
+    for (const lineId of lineIds) {
+      if (available <= 0) break;
+      const cap = remainingByLine.get(lineId) || 0;
+      if (cap <= 0) continue;
+      const take = Math.min(available, cap);
+      plan.push({
+        receiptId: cand.receiptId,
+        targetLineId: lineId,
+        allocateQty: take,
+      });
+      remainingByLine.set(lineId, cap - take);
+      available -= take;
+    }
+  }
+
+  return plan;
+}
+
+/**
+ * Link (and optionally smart-split) one or more pending Barang Masuk rows to specific Surat Jalan lines.
+ * STRICT INVARIANT: Total stock quantity per (lok, sku, barcode) before === after (ZERO stock mutation).
+ */
+export function applyLinkMasukAllocations(
+  data: Record<string, any>,
+  allocations: LinkMasukAllocationInput[],
+  options: {
+    actor: string;
+    syncBatch?: (dNow: any, row: any) => void;
+    auditSummaryPrefix?: string;
+  }
+): ApplyLinkMasukResult {
+  if (!Array.isArray(allocations) || allocations.length === 0) {
+    return { ok: false, error: 'Tidak ada alokasi Barang Masuk yang dipilih.' };
+  }
+  const actor = String(options.actor || 'Admin Gudang').trim() || 'Admin Gudang';
+  const activeReg = filterActiveRecords(data.inboundRegister).map(normalizeSuratJalanRecord);
+  const regById = new Map(activeReg.map((r) => [String(r.id), r]));
+  const masukArr: any[] = Array.isArray(data.masuk) ? data.masuk : [];
+  const masukById = new Map(
+    masukArr.filter((r) => r && !r.deleted_at && r.id).map((r) => [String(r.id), r])
+  );
+
+  // Group allocations by receiptId so multiple allocations from 1 physical receipt are validated atomically
+  const byReceipt = new Map<string, LinkMasukAllocationInput[]>();
+  for (const alloc of allocations) {
+    const rid = String(alloc.receiptId || '').trim();
+    const lid = String(alloc.targetLineId || '').trim();
+    const qty = Number(alloc.allocateQty);
+    if (!rid || !lid || !Number.isSafeInteger(qty) || qty <= 0) {
+      return { ok: false, error: 'Qty alokasi harus bilangan bulat positif dan baris tujuan harus valid.' };
+    }
+    const list = byReceipt.get(rid) || [];
+    list.push({ receiptId: rid, targetLineId: lid, allocateQty: qty });
+    byReceipt.set(rid, list);
+  }
+
+  // Validate all allocations before mutating a single field (all-or-nothing)
+  for (const [rid, items] of byReceipt.entries()) {
+    const row = masukById.get(rid);
+    if (!row) return { ok: false, error: `Transaksi Barang Masuk (${rid}) tidak ditemukan atau sudah dihapus.` };
+    if (isMasukAncanthoDone(row)) {
+      return { ok: false, error: `Barang Masuk ${row.sku || rid} sudah berstatus Done/Terkunci dan tidak dapat ditautkan ulang.` };
+    }
+    const rowSku = normSku(row.sku || row.barcode);
+    const totalAlloc = items.reduce((s, it) => s + it.allocateQty, 0);
+    const rowQty = Number(row.qty || 0);
+    if (totalAlloc > rowQty) {
+      return {
+        ok: false,
+        error: `Total alokasi (${totalAlloc} PCS) melebihi Qty Barang Masuk tersedia (${rowQty} PCS) untuk SKU ${rowSku}.`,
+      };
+    }
+    for (const it of items) {
+      const regLine = regById.get(it.targetLineId);
+      if (!regLine) {
+        return { ok: false, error: 'Baris Surat Jalan tujuan tidak ditemukan atau sudah dihapus.' };
+      }
+      if (regLine.forceCompleted === true) {
+        return { ok: false, error: `Surat Jalan ${getLineSjNumber(regLine)} sudah ditutup secara administratif dan terkunci.` };
+      }
+      if (normSku(regLine.sku || regLine.barcode) !== rowSku) {
+        return {
+          ok: false,
+          error: `SKU Barang Masuk (${rowSku}) tidak cocok dengan SKU baris Surat Jalan (${normSku(regLine.sku)}).`,
+        };
+      }
+    }
+  }
+
+  let linkedCount = 0;
+  let splitCount = 0;
+  let totalAllocatedQty = 0;
+  const touchedReceiptIds: string[] = [];
+
+  for (const [rid, items] of byReceipt.entries()) {
+    const orig = masukById.get(rid)!;
+    const origQty = Number(orig.qty || 0);
+    const totalAlloc = items.reduce((s, it) => s + it.allocateQty, 0);
+    const leftoverQty = origQty - totalAlloc;
+
+    const stampLinkMeta = (targetRow: any, regLine: SuratJalanRecord) => {
+      const sjNumber = getLineSjNumber(regLine);
+      const poNumber = getLinePoNumber(regLine) || sjNumber;
+      const arrivalId = String(regLine.arrivalId || regLine.receivingId || '').trim() || getArrivalGroupKey(regLine);
+      const plate = normalizeVehiclePlate(regLine.vehicle_plate_number || regLine.noPlat || targetRow.vehicle_plate_number || targetRow.noPlat || '');
+      const driver = String(regLine.driver_name || regLine.driver || targetRow.driver_name || targetRow.driver || '').trim();
+      const supplier = normalizeSupplierName(regLine.supplier || targetRow.supplier || '');
+      Object.assign(targetRow, {
+        arrivalId,
+        inboundLineId: regLine.id,
+        sjNumber,
+        poNumber,
+        noDoc: sjNumber,
+        po_delivery_number: poNumber,
+        supplier,
+        ...(plate ? { vehicle_plate_number: plate, noPlat: plate } : {}),
+        ...(driver ? { driver_name: driver, driver } : {}),
+      });
+    };
+
+    if (items.length === 1 && leftoverQty === 0) {
+      // Mode A: 1-to-1 full link (no split needed)
+      const regLine = regById.get(items[0].targetLineId)!;
+      const before = { ...orig };
+      stampLinkMeta(orig, regLine);
+      stampUpdateMetadata(orig, before, { actor });
+      recordAuditEvent(data, {
+        module: 'SURAT_JALAN',
+        action: 'LINK_MASUK_SJ',
+        entityId: orig.id,
+        entityLabel: `${getLineSjNumber(regLine)} · ${orig.sku}`,
+        actor,
+        summary: `${options.auditSummaryPrefix || 'Tautkan Barang Masuk'} ${orig.sku} (${origQty} PCS) ke SJ ${getLineSjNumber(regLine)} / PO ${getLinePoNumber(regLine)}`,
+        before,
+        after: orig,
+      });
+      linkedCount += 1;
+      totalAllocatedQty += origQty;
+      touchedReceiptIds.push(String(orig.id));
+    } else {
+      // Mode B: Smart split — mathematically preserves total qty (sum before === sum after, ZERO stock drift!)
+      const beforeOrig = { ...orig };
+      if (leftoverQty > 0) {
+        // Keep original row unlinked with the remaining leftoverQty, and create linked child rows for each allocation
+        orig.qty = leftoverQty;
+        stampUpdateMetadata(orig, beforeOrig, { actor });
+        if (options.syncBatch) options.syncBatch(data, orig);
+        touchedReceiptIds.push(String(orig.id));
+
+        for (const it of items) {
+          const regLine = regById.get(it.targetLineId)!;
+          const child: Record<string, any> = stampCreateMetadata(
+            {
+              ...beforeOrig,
+              id: uid(),
+              qty: it.allocateQty,
+              splitFromId: orig.id,
+              ancanthoDone: false,
+              ancanthoBy: '',
+              ancanthoAt: '',
+              ancanthoKet: '',
+              sjApprovalDocument: '',
+              sjApprovalDate: '',
+            },
+            { actor }
+          );
+          stampLinkMeta(child, regLine);
+          masukArr.push(child);
+          if (options.syncBatch) options.syncBatch(data, child);
+          linkedCount += 1;
+          splitCount += 1;
+          totalAllocatedQty += it.allocateQty;
+          touchedReceiptIds.push(String(child.id));
+        }
+      } else {
+        // Full consumption across 2+ lines: first allocation reuses original ID, subsequent allocations become split children
+        const firstIt = items[0];
+        const firstReg = regById.get(firstIt.targetLineId)!;
+        orig.qty = firstIt.allocateQty;
+        stampLinkMeta(orig, firstReg);
+        stampUpdateMetadata(orig, beforeOrig, { actor });
+        if (options.syncBatch) options.syncBatch(data, orig);
+        linkedCount += 1;
+        totalAllocatedQty += firstIt.allocateQty;
+        touchedReceiptIds.push(String(orig.id));
+
+        for (let i = 1; i < items.length; i++) {
+          const it = items[i];
+          const regLine = regById.get(it.targetLineId)!;
+          const child: Record<string, any> = stampCreateMetadata(
+            {
+              ...beforeOrig,
+              id: uid(),
+              qty: it.allocateQty,
+              splitFromId: orig.id,
+              ancanthoDone: false,
+              ancanthoBy: '',
+              ancanthoAt: '',
+              ancanthoKet: '',
+              sjApprovalDocument: '',
+              sjApprovalDate: '',
+            },
+            { actor }
+          );
+          stampLinkMeta(child, regLine);
+          masukArr.push(child);
+          if (options.syncBatch) options.syncBatch(data, child);
+          linkedCount += 1;
+          splitCount += 1;
+          totalAllocatedQty += it.allocateQty;
+          touchedReceiptIds.push(String(child.id));
+        }
+      }
+
+      recordAuditEvent(data, {
+        module: 'SURAT_JALAN',
+        action: 'SPLIT_LINK_MASUK_SJ',
+        entityId: orig.id,
+        entityLabel: `${orig.sku} (${origQty} PCS)`,
+        actor,
+        summary: `${options.auditSummaryPrefix || 'Alokasi & pecah Barang Masuk'} ${orig.sku} (${origQty} PCS → ${items.map((it) => `${it.allocateQty} ke ${getLineSjNumber(regById.get(it.targetLineId)!)}`).join(', ')}${leftoverQty > 0 ? `, sisa ${leftoverQty} belum tertaut` : ''}) — total stok tetap ${origQty} PCS`,
+        before: beforeOrig,
+        after: { splitFromId: orig.id, totalQtyPreserved: origQty, leftoverQty, allocations: items },
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    linkedCount,
+    splitCount,
+    totalAllocatedQty,
+    touchedReceiptIds,
+  };
+}
+
+/**
+ * Unlink a pending (not yet Done) Barang Masuk row from its Surat Jalan/Arrival so Admin can re-assign it cleanly.
+ * Preserves qty, stock, location, expiry, date, plate, and PIC.
+ */
+export function unlinkMasukFromSuratJalan(
+  data: Record<string, any>,
+  receiptId: string,
+  actor: string
+): { ok: true; row: Record<string, any> } | { ok: false; error: string } {
+  const masukArr: any[] = Array.isArray(data.masuk) ? data.masuk : [];
+  const row = masukArr.find((r) => r && !r.deleted_at && String(r.id) === String(receiptId));
+  if (!row) return { ok: false, error: 'Transaksi Barang Masuk tidak ditemukan.' };
+  if (isMasukAncanthoDone(row)) {
+    return { ok: false, error: 'Transaksi sudah berstatus Done/Selesai dan terkunci — tautan tidak dapat dilepas.' };
+  }
+  const before = { ...row };
+  const prevSj = String(row.sjNumber || row.noDoc || '').trim();
+  const prevArr = String(row.arrivalId || row.receivingId || '').trim();
+  row.arrivalId = '';
+  row.receivingId = '';
+  row.inboundLineId = '';
+  row.sjNumber = '';
+  row.poNumber = '';
+  row.noDoc = '';
+  row.po_delivery_number = '';
+  row.supplier = '';
+  stampUpdateMetadata(row, before, { actor });
+  recordAuditEvent(data, {
+    module: 'SURAT_JALAN',
+    action: 'UNLINK_MASUK_SJ',
+    entityId: row.id,
+    entityLabel: `${row.sku || ''} · ${prevSj || prevArr || 'SJ'}`,
+    actor,
+    summary: `Lepas tautan Barang Masuk ${row.sku || ''} (${row.qty} PCS) dari ${prevSj || prevArr || 'Surat Jalan'} — stok tidak berubah`,
+    before,
+    after: row,
+  });
+  return { ok: true, row };
+}
+
+/**
+ * Build a pre-filled Arrival Draft from Stockkeeper's unlinked Barang Masuk for a vehicle plate.
+ * Aggregates duplicate SKU scans cleanly so Admin only fills No. SJ, No. PO, Supplier and adjusts Qty SJ if needed.
+ */
+export function buildPrefilledDraftFromPlateRecap(
+  plateRecap: UnregisteredPlateRecap,
+  adminName: string
+): VehicleArrivalDraftInput {
+  const bySku = new Map<string, { sku: string; barcode: string; nama: string; qty: number }>();
+  for (const r of plateRecap.rows || []) {
+    const sku = normSku(r.sku || r.barcode);
+    const qty = Number(r.qty || 0);
+    if (!sku || qty <= 0) continue;
+    const cur = bySku.get(sku) || {
+      sku,
+      barcode: normBarcode(r.barcode || ''),
+      nama: String(r.nama || sku),
+      qty: 0,
+    };
+    cur.qty += qty;
+    if (!cur.barcode && r.barcode) cur.barcode = normBarcode(r.barcode);
+    bySku.set(sku, cur);
+  }
+  const items: ArrivalDraftItemInput[] = [...bySku.values()].map((it) => ({
+    sku: it.sku,
+    barcode: it.barcode,
+    nama: it.nama,
+    qty: it.qty,
+  }));
+  if (items.length === 0) {
+    items.push({ sku: '', barcode: '', nama: '', qty: 0 });
+  }
+  const tgl = parseDate(plateRecap.tgl) || plateRecap.tgl;
+  return {
+    receivingId: generateReceivingId(tgl),
+    arrivalTime: formatWibDateTime() + ' WIB',
+    tgl,
+    vehiclePlate: plateRecap.vehiclePlate,
+    driverName: '',
+    supplier: '',
+    adminName,
+    ket: '',
+    sjs: [
+      {
+        sjNumber: '',
+        supplier: '',
+        pos: [
+          {
+            poNumber: '',
+            items,
+          },
+        ],
+      },
+    ],
+  };
 }

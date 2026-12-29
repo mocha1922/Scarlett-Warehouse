@@ -25,19 +25,26 @@ import {
   validateSuratJalanHeader,
 } from '../core/suratJalan.ts';
 import {
+  applyLinkMasukAllocations,
+  autoBuildAllocationsForArrival,
+  buildPrefilledDraftFromPlateRecap,
   buildUnregisteredPlateRecaps,
   buildVehicleArrivals,
+  findUnlinkedMasukCandidates,
   generateReceivingId,
   getArrivalGroupKey,
   inspectRepeatedSjMatches,
   normalizeDocRef,
+  unlinkMasukFromSuratJalan,
   validateVehicleArrivalDraft,
   type ArrivalDraftSjInput,
+  type LinkMasukAllocationInput,
   type VehicleArrivalDraftInput,
   type VehicleArrivalSummary,
 } from '../core/vehicleArrival.ts';
 import type { ForceCompleteInspection } from '../core/forceCompleteSuratJalan.ts';
 import { curData, getWhMeta, pullSharedWarehouseState, writeWarehouseData } from '../core/warehouseRegistry.ts';
+import { syncMasukBatchQty } from '../services/xlsxService.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { confirmDialog, iconSvg, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
@@ -45,6 +52,7 @@ import { esc, fmtNum, normBarcode, normSku, parseDate, todayISO } from '../utils
 
 export function compareDocuments(data) {
   const activeRegister = filterActiveRecords(data.inboundRegister);
+  const activeRegById = new Map(activeRegister.map((r) => [String(r.id || ''), r]));
   const multiDocs = multiArrivalDocKeysFrom(activeRegister);
   const receiptKey = receiptKeyFor(activeRegister);
   const docs = new Map<string, Map<string, { nama: string; received: number; expected: number }>>();
@@ -55,13 +63,19 @@ export function compareDocuments(data) {
     for (const row of filterActiveRecords(data[collection])) {
       let doc = '';
       if (collection === 'masuk') {
-        const base = receiptKey(row);
-        const aid = String(row.arrivalId || row.receivingId || '').trim();
-        if (base && aid && multiDocs.has(base)) {
-          const parsed = JSON.parse(base);
-          doc = JSON.stringify([parsed[0], parsed[1], aid]);
+        const lid = String(row.inboundLineId || '').trim();
+        const linkedReg = lid ? activeRegById.get(lid) : undefined;
+        if (linkedReg) {
+          doc = arrivalScopedDocKey(linkedReg, multiDocs);
         } else {
-          doc = base;
+          const base = receiptKey(row);
+          const aid = String(row.arrivalId || row.receivingId || '').trim();
+          if (base && aid && multiDocs.has(base)) {
+            const parsed = JSON.parse(base);
+            doc = JSON.stringify([parsed[0], parsed[1], aid]);
+          } else {
+            doc = base;
+          }
         }
       } else {
         doc = arrivalScopedDocKey(row, multiDocs);
@@ -104,6 +118,7 @@ const expandedArrivalKeys = new Set<string>();
 interface BuilderState extends VehicleArrivalDraftInput {
   editingArrivalKey: string;
   lockedSjNumbers: string[];
+  prefilledFromPlate?: string;
 }
 
 let builderState: BuilderState | null = null;
@@ -330,6 +345,13 @@ function buildArrivalCardsHtml(
       (arr.totalSj > 1 && sjSummaryChips.length
         ? '<div class="va-status-strip"><span class="muted" style="font-size:11px">Status per SJ:</span> ' + sjSummaryChips.join(' ') + '</div>'
         : '') +
+      (opts.allowOperationalActions && arr.status !== 'SELESAI' && arr.unlinkedSamePlateCount > 0
+        ? '<div class="va-status-strip"><span class="va-unlinked-alert-pill" title="Ada transaksi Barang Masuk Stockkeeper dengan nomor plat sama yang belum tertaut (mis. beda tanggal SJ vs tanggal bongkar atau kedatangan ganda hari sama)">⚡ ' +
+          fmtNum(arr.unlinkedSamePlateCount) +
+          ' Barang Masuk plat ini (' +
+          fmtNum(arr.unlinkedSamePlateQty) +
+          ' PCS) belum tertaut</span></div>'
+        : '') +
       '</div>' +
       '<div class="va-arrival-head-right">' +
       '<div class="va-progress-box">' +
@@ -354,6 +376,15 @@ function buildArrivalCardsHtml(
           '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
           (arr.canSubmitAllDone
             ? '<button type="button" class="btn btn-primary btn-sm" data-va-done-arrival="' + esc(arr.arrivalKey) + '">Submit Selesai (' + fmtNum(arr.readySjDocKeys.length) + ' SJ Cocok)</button>'
+            : '') +
+          (arr.status !== 'SELESAI'
+            ? '<button type="button" class="btn btn-sm' +
+              (arr.unlinkedSamePlateCount > 0 ? ' btn-link-highlight' : '') +
+              '" data-va-link-arrival="' +
+              esc(arr.arrivalKey) +
+              '">Tautkan Barang Masuk' +
+              (arr.unlinkedSamePlateCount > 0 ? ' (' + fmtNum(arr.unlinkedSamePlateCount) + ' Plat Sama)' : '') +
+              '</button>'
             : '') +
           (arr.canEdit
             ? '<button type="button" class="btn btn-sm" data-va-edit-arrival="' + esc(arr.arrivalKey) + '">Edit Surat Jalan</button>'
@@ -434,16 +465,28 @@ function buildArrivalCardsHtml(
             const receiptChips = ln.receipts.length
               ? '<div class="va-receipt-chips">' +
                 ln.receipts
-                  .map(
-                    (r) =>
+                  .map((r) => {
+                    const canUnlink =
+                      opts.allowOperationalActions &&
+                      !isMasukAncanthoDone(r) &&
+                      !r._allocatedFromId &&
+                      Boolean(r.inboundLineId || r.noDoc);
+                    return (
                       '<span class="va-receipt-chip">+' +
                       fmtNum(r.qty) +
                       ' · ' +
                       esc(r.by || '-') +
                       (r.lok ? ' · ' + esc(r.lok) : '') +
+                      (r.tgl && r.tgl !== sj.tgl ? ' · ' + esc(formatDateId(r.tgl)) : '') +
                       (r.exp ? ' · Exp ' + esc(r.exp) : '') +
+                      (canUnlink
+                        ? ' <button type="button" class="va-unlink-btn" data-va-unlink-receipt="' +
+                          esc(r.id) +
+                          '" title="Lepas tautan Barang Masuk ini dari SJ (stok tidak berubah)">×</button>'
+                        : '') +
                       '</span>'
-                  )
+                    );
+                  })
                   .join('') +
                 '</div>'
               : '<span class="muted" style="font-size:12px">Belum diterima Stockkeeper</span>';
@@ -507,9 +550,14 @@ export function renderDocumentComparison(root, d, _legacy) {
   const unregisteredPlates = buildUnregisteredPlateRecaps(d.inboundRegister, d.masuk);
   const docs = compareDocuments(d);
   const multiArrivalDocs = multiArrivalDocKeysFrom(register);
+  const registerById = new Map(register.map((r) => [String(r.id || ''), r]));
   const receiptKey = receiptKeyFor(register);
   const scopedKeyForRegister = (row: any) => arrivalScopedDocKey(row, multiArrivalDocs);
   const scopedKeyForReceipt = (row: any) => {
+    const lid = String(row.inboundLineId || '').trim();
+    if (lid && registerById.has(lid)) {
+      return scopedKeyForRegister(registerById.get(lid)!);
+    }
     const base = receiptKey(row);
     const aid = String(row.arrivalId || row.receivingId || '').trim();
     if (base && aid && multiArrivalDocs.has(base)) {
@@ -728,7 +776,12 @@ export function renderDocumentComparison(root, d, _legacy) {
           '<span class="va-pill is-po">' + fmtNum(up.totalQty) + ' PCS</span>' +
           (up.pics.length ? '<span class="muted" style="font-size:12px">PIC: ' + esc(up.pics.join(', ')) + '</span>' : '') +
           '</div>' +
-          '<button type="button" class="btn btn-primary btn-sm" data-va-create-from-plate="' + esc(up.vehiclePlate) + '" data-va-create-tgl="' + esc(up.tgl) + '">+ Buat Surat Jalan</button>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+          (activeArrivalsAll.length > 0
+            ? '<button type="button" class="btn btn-sm" data-va-link-plate-to-active="' + esc(up.vehiclePlate) + '" data-va-plate-key="' + esc(up.plateKey) + '">Tautkan ke SJ Aktif</button>'
+            : '') +
+          '<button type="button" class="btn btn-primary btn-sm" data-va-create-from-plate="' + esc(up.vehiclePlate) + '" data-va-create-tgl="' + esc(up.tgl) + '" data-va-plate-key="' + esc(up.plateKey) + '">+ Buat SJ (Isi SKU Otomatis)</button>' +
+          '</div>' +
           '</div><div class="table-wrap"><table><thead><tr><th>SKU &amp; Barcode</th><th>Nama Barang</th><th>Lokasi</th><th>Expiry</th><th class="right">Qty Aktual</th><th>PIC</th></tr></thead><tbody>' +
           up.rows
             .map(
@@ -955,11 +1008,11 @@ export function renderDocumentComparison(root, d, _legacy) {
     renderApp();
   }
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-tab]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-sj-tab]').forEach((btn) => {
     btn.onclick = () => switchTab((btn.dataset.sjTab || 'aktif') as SuratJalanTab);
   });
 
-  const toggleCreateBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-toggle-create-btn');
+  const toggleCreateBtn = root.querySelector<HTMLButtonElement>('#va-toggle-create-btn');
   if (toggleCreateBtn) {
     toggleCreateBtn.onclick = () => {
       showCreateForm = !showCreateForm;
@@ -967,7 +1020,7 @@ export function renderDocumentComparison(root, d, _legacy) {
       renderApp();
     };
   }
-  const jumpCreateBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-jump-create-btn');
+  const jumpCreateBtn = root.querySelector<HTMLButtonElement>('#va-jump-create-btn');
   if (jumpCreateBtn) {
     jumpCreateBtn.onclick = () => {
       builderState = createEmptyBuilderState();
@@ -979,15 +1032,61 @@ export function renderDocumentComparison(root, d, _legacy) {
 
   // =========================================================================
   // NORMAL OPERATIONAL SUBMIT DONE (SCOPED BY RECEIVING ID / ARRIVAL KEY)
+  // Supports explicit inboundLineId binding (even cross-date SJ vs receiving!)
+  // AND atomically materializes split Pass-3 plate allocations (zero stock drift).
   // =========================================================================
   function submitDone(selected: string[], arrivalScopeKey?: string) {
     if (warehouse !== appState.W.cur) return;
     const data = curData();
+    const actor = appState.masukAdminName || appState.W.user || 'Admin Gudang';
+    const cleanScope = String(arrivalScopeKey || '').trim();
+    const selectedSet = new Set(selected.map(extractBaseDatedKey));
+
+    // Step 1: Pre-verify readiness BEFORE materializing any Pass-3 virtual split allocations (_allocatedFromId)
+    const preArrivals = buildVehicleArrivals(data.inboundRegister, data.masuk);
+    const virtualSplitAllocs: LinkMasukAllocationInput[] = [];
+    for (const arr of preArrivals) {
+      if (cleanScope && arr.arrivalKey !== cleanScope) continue;
+      for (const sj of arr.sjs) {
+        if (!selectedSet.has(sj.datedDocKey)) continue;
+        if (!sj.canSubmitDone) {
+          showToast('Periksa kembali qty, supplier, atau status ' + label(sj.datedDocKey) + ' sebelum Submit Selesai.', 'warn');
+          return;
+        }
+        for (const po of sj.pos) {
+          for (const ln of po.lines) {
+            for (const rec of ln.receipts) {
+              if (!rec._allocatedFromId) continue;
+              const qtyNum = Number(rec.qty || 0);
+              if (qtyNum > 0) {
+                virtualSplitAllocs.push({
+                  receiptId: String(rec._allocatedFromId),
+                  targetLineId: ln.lineId,
+                  allocateQty: qtyNum,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+    if (virtualSplitAllocs.length > 0) {
+      const splitRes = applyLinkMasukAllocations(data, virtualSplitAllocs, {
+        actor,
+        syncBatch: syncMasukBatchQty,
+        auditSummaryPrefix: 'Alokasi otomatis saat Submit Selesai',
+      });
+      if (splitRes.ok === false) {
+        showToast(splitRes.error, 'warn');
+        return;
+      }
+    }
+
     const activeReg = filterActiveRecords(data.inboundRegister);
+    const activeRegById = new Map(activeReg.map((r) => [String(r.id || ''), r]));
     const resolve = receiptKeyFor(activeReg);
     const freshArrivals = buildVehicleArrivals(data.inboundRegister, data.masuk);
     const activeMasukById = new Map(filterActiveRecords(data.masuk).map((r) => [String(r.id), r]));
-    const cleanScope = String(arrivalScopeKey || '').trim();
     const approvals: Array<{
       doc: string;
       header: any;
@@ -995,7 +1094,6 @@ export function renderDocumentComparison(root, d, _legacy) {
       plateMatchedIds: Set<string>;
       lineMetaByReceiptId: Map<string, { sjNumber: string; poNumber: string; arrivalId: string; inboundLineId: string }>;
     }> = [];
-    const selectedSet = new Set(selected.map(extractBaseDatedKey));
     const registerByDoc = new Map<string, any[]>();
     const receiptByDoc = new Map<string, any[]>();
     const plateMatchedByDoc = new Map<
@@ -1012,6 +1110,17 @@ export function renderDocumentComparison(root, d, _legacy) {
       registerByDoc.set(doc, lines);
     }
     for (const row of filterActiveRecords(data.masuk)) {
+      const lid = String(row.inboundLineId || '').trim();
+      const linkedReg = lid ? activeRegById.get(lid) : undefined;
+      if (linkedReg) {
+        const doc = datedKey(linkedReg);
+        if (!selectedSet.has(doc)) continue;
+        if (cleanScope && getArrivalGroupKey(linkedReg) !== cleanScope) continue;
+        const lines = receiptByDoc.get(doc) || [];
+        lines.push(row);
+        receiptByDoc.set(doc, lines);
+        continue;
+      }
       const doc = resolve(row);
       if (!selectedSet.has(doc)) continue;
       if (cleanScope) {
@@ -1085,11 +1194,17 @@ export function renderDocumentComparison(root, d, _legacy) {
       });
     }
     if (!approvals.length) return;
-    const actor = appState.masukAdminName || appState.W.user;
     for (const { doc, header, targets, plateMatchedIds, lineMetaByReceiptId } of approvals) {
+      const regLines = registerByDoc.get(doc) || [];
       for (const row of targets) {
         const before = { ...row };
         const linkedMeta = plateMatchedIds.has(String(row.id)) ? lineMetaByReceiptId.get(String(row.id)) : undefined;
+        const rowSku = normSku(row.sku || row.barcode);
+        const uniqueSkuLine =
+          !row.inboundLineId && !linkedMeta
+            ? regLines.filter((rl) => normSku(rl.sku || rl.barcode) === rowSku)
+            : [];
+        const inferredLine = uniqueSkuLine.length === 1 ? uniqueSkuLine[0] : undefined;
         Object.assign(row, {
           ...(linkedMeta
             ? {
@@ -1099,7 +1214,14 @@ export function renderDocumentComparison(root, d, _legacy) {
                 arrivalId: linkedMeta.arrivalId,
                 inboundLineId: linkedMeta.inboundLineId,
               }
-            : {}),
+            : inferredLine
+              ? {
+                  arrivalId: inferredLine.arrivalId || inferredLine.receivingId || row.arrivalId || '',
+                  inboundLineId: inferredLine.id,
+                  sjNumber: inferredLine.sjNumber || documentNumber(header),
+                  poNumber: inferredLine.poNumber || inferredLine.po_delivery_number || header.po_delivery_number,
+                }
+              : {}),
           inboundQty: row.qty,
           sjApprovalDocument: documentNumber(header),
           sjApprovalDate: header.tgl,
@@ -1130,7 +1252,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     showToast(approvals.length + ' dokumen Surat Jalan ditandai Selesai', 'ok');
   }
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-done]').forEach((button) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-done]').forEach((button) => {
     button.onclick = () => {
       if (button.dataset.done) submitDone([button.dataset.done], button.dataset.doneArrival || '');
     };
@@ -1357,7 +1479,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   }
 
   if (isSuperAdmin) {
-    (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-force-complete-sj]').forEach((btn) => {
+    root.querySelectorAll<HTMLButtonElement>('[data-force-complete-sj]').forEach((btn) => {
       btn.onclick = (ev) => {
         ev.stopPropagation();
         const dk = btn.dataset.forceCompleteSj || '';
@@ -1371,7 +1493,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   // AKTIF & SELESAI FILTERS + EXPAND/EDIT/DELETE/EXPORT HANDLERS
   // =========================================================================
   const bindSearchInput = (id: string, setter: (v: string) => void) => {
-    const inp = (root as HTMLElement).querySelector<HTMLInputElement>(id);
+    const inp = root.querySelector<HTMLInputElement>(id);
     if (!inp) return;
     inp.addEventListener('input', () => {
       const pos = inp.selectionStart || inp.value.length;
@@ -1388,19 +1510,19 @@ export function renderDocumentComparison(root, d, _legacy) {
   bindSearchInput('#va-arr-search', (v) => { activeSearch = v; });
   bindSearchInput('#va-done-search', (v) => { doneSearch = v; });
 
-  const arrStatusEl = (root as HTMLElement).querySelector<HTMLSelectElement>('#va-arr-status');
+  const arrStatusEl = root.querySelector<HTMLSelectElement>('#va-arr-status');
   if (arrStatusEl) arrStatusEl.onchange = () => { activeStatusFilter = arrStatusEl.value; renderApp(); };
-  const arrFromEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-arr-from');
+  const arrFromEl = root.querySelector<HTMLInputElement>('#va-arr-from');
   if (arrFromEl) arrFromEl.onchange = () => { activeDateFrom = arrFromEl.value; renderApp(); };
-  const arrToEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-arr-to');
+  const arrToEl = root.querySelector<HTMLInputElement>('#va-arr-to');
   if (arrToEl) arrToEl.onchange = () => { activeDateTo = arrToEl.value; renderApp(); };
 
-  const doneFromEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-done-from');
+  const doneFromEl = root.querySelector<HTMLInputElement>('#va-done-from');
   if (doneFromEl) doneFromEl.onchange = () => { doneDateFrom = doneFromEl.value; renderApp(); };
-  const doneToEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-done-to');
+  const doneToEl = root.querySelector<HTMLInputElement>('#va-done-to');
   if (doneToEl) doneToEl.onchange = () => { doneDateTo = doneToEl.value; renderApp(); };
 
-  (root as HTMLElement).querySelectorAll<HTMLElement>('[data-va-toggle]').forEach((head) => {
+  root.querySelectorAll<HTMLElement>('[data-va-toggle]').forEach((head) => {
     head.onclick = (ev) => {
       const targetEl = ev.target as HTMLElement | null;
       if (targetEl?.closest('button') && !targetEl.closest('[data-va-toggle-btn]')) return;
@@ -1412,7 +1534,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-done-arrival]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-va-done-arrival]').forEach((btn) => {
     btn.onclick = () => {
       const key = btn.dataset.vaDoneArrival || '';
       const arr = arrivals.find((a) => a.arrivalKey === key);
@@ -1426,18 +1548,443 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-create-from-plate]').forEach((btn) => {
+  // =========================================================================
+  // EXPLICIT RECONCILIATION DIALOG: LINK / SMART-SPLIT BARANG MASUK TO ARRIVAL
+  // =========================================================================
+  function openLinkMasukDialog(arrivalKey: string, initialSearch = '') {
+    if (warehouse !== appState.W.cur) return;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'va-link-dialog';
+    root.append(dialog);
+    dialog.onclose = () => {
+      dialog.remove();
+      renderApp();
+    };
+
+    let searchFilter = initialSearch;
+    let samePlateOnly = false;
+    const actor = appState.masukAdminName || appState.W.user || 'Admin Gudang';
+
+    function paintLinkDialog() {
+      const latestData = curData();
+      const freshArrivals = buildVehicleArrivals(latestData.inboundRegister, latestData.masuk);
+      const arr = freshArrivals.find((a) => a.arrivalKey === arrivalKey);
+      if (!arr) {
+        dialog.close();
+        return;
+      }
+
+      const openNeeds: Array<{ lineId: string; sjNumber: string; poNumber: string; sku: string; nama: string; expectedQty: number; receivedQty: number; remainingQty: number }> = [];
+      for (const sj of arr.sjs) {
+        if (sj.allDone || sj.forceCompleted) continue;
+        for (const po of sj.pos) {
+          for (const ln of po.lines) {
+            if (ln.remainingQty > 0) {
+              openNeeds.push({
+                lineId: ln.lineId,
+                sjNumber: sj.sjNumber,
+                poNumber: po.poNumber,
+                sku: normSku(ln.line.sku),
+                nama: String(ln.line.nama || ln.line.sku || ''),
+                expectedQty: ln.expectedQty,
+                receivedQty: ln.receivedQty,
+                remainingQty: ln.remainingQty,
+              });
+            }
+          }
+        }
+      }
+
+      const allCandidates = findUnlinkedMasukCandidates(arr, latestData.inboundRegister, latestData.masuk);
+      const autoPlan = autoBuildAllocationsForArrival(arr, latestData.inboundRegister, latestData.masuk);
+      const autoPlanQty = autoPlan.reduce((s, p) => s + p.allocateQty, 0);
+
+      const qNorm = searchFilter.trim().toLowerCase();
+      const shown = allCandidates.filter((c) => {
+        if (samePlateOnly && !c.samePlate) return false;
+        if (!qNorm) return true;
+        return [c.vehiclePlate, c.sku, c.barcode, c.nama, c.tgl, c.by, c.lok, c.ket]
+          .join(' ')
+          .toLowerCase()
+          .includes(qNorm);
+      });
+
+      dialog.innerHTML =
+        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px">' +
+        '<div><h2 style="margin:0;font-size:17px">Tautkan Barang Masuk ke Surat Jalan</h2>' +
+        '<div class="muted" style="font-size:12.5px;margin-top:2px">Kedatangan <strong class="mono">' +
+        esc(arr.receivingId) +
+        '</strong> · Plat <strong class="mono">' +
+        esc(arr.vehiclePlate || '—') +
+        '</strong> · Tgl SJ <strong>' +
+        esc(formatDateId(arr.tgl)) +
+        '</strong>. Penautan &amp; pemecahan Qty <strong>tidak mengubah total stok gudang</strong>.</div></div>' +
+        '<button type="button" class="btn btn-sm" data-va-link-close>Tutup</button>' +
+        '</div>' +
+        '<div class="va-link-needs-box">' +
+        '<div style="font-size:12px;font-weight:700;margin-bottom:6px">Kebutuhan Sisa SKU pada Kedatangan Ini (' +
+        fmtNum(openNeeds.length) +
+        ' baris belum lengkap):</div>' +
+        (openNeeds.length
+          ? '<div class="va-link-needs-chips">' +
+            openNeeds
+              .map(
+                (n) =>
+                  '<span class="va-link-need-chip"><strong>' +
+                  esc(n.sjNumber) +
+                  '</strong> / ' +
+                  esc(n.poNumber) +
+                  ' · <span class="mono">' +
+                  esc(n.sku) +
+                  '</span> · Sisa <strong>' +
+                  fmtNum(n.remainingQty) +
+                  '</strong>/' +
+                  fmtNum(n.expectedQty) +
+                  '</span>'
+              )
+              .join('') +
+            '</div>'
+          : '<div style="font-size:12.5px;color:var(--ok-text);font-weight:600">✓ Seluruh baris SKU pada kedatangan ini sudah terpenuhi. Anda dapat langsung menekan Submit Selesai.</div>') +
+        '</div>' +
+        '<div class="toolbar" style="margin:10px 0">' +
+        '<div class="search-wrap" style="flex:1;min-width:200px"><input id="va-link-search" type="search" class="input" placeholder="Cari plat, SKU, nama barang, tanggal, PIC…" value="' +
+        esc(searchFilter) +
+        '" /></div>' +
+        '<label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer"><input id="va-link-same-plate" type="checkbox"' +
+        (samePlateOnly ? ' checked' : '') +
+        ' /> Plat sama saja (' +
+        esc(arr.vehiclePlate || '—') +
+        ')</label>' +
+        (autoPlan.length > 0
+          ? '<button type="button" class="btn btn-primary btn-sm" id="va-link-auto-btn">⚡ Tautkan Otomatis (' +
+            fmtNum(autoPlan.length) +
+            ' Alokasi · ' +
+            fmtNum(autoPlanQty) +
+            ' PCS)</button>'
+          : '') +
+        '</div>' +
+        '<div class="table-wrap" style="max-height:52vh;overflow:auto"><table><thead><tr>' +
+        '<th>Tgl &amp; Plat</th><th>SKU &amp; Barang</th><th class="right">Qty Masuk</th><th>Lokasi &amp; PIC</th><th style="min-width:210px">Baris SJ / PO Tujuan</th><th style="width:92px">Qty Alokasi</th><th class="right">Aksi</th>' +
+        '</tr></thead><tbody>' +
+        (shown.length
+          ? shown
+              .map((c) => {
+                const tierCls =
+                  c.tier === 'SAME_PLATE_NEEDED_SKU'
+                    ? 'badge-ok'
+                    : c.tier === 'SAME_PLATE_OTHER_SKU'
+                      ? 'badge-info'
+                      : c.tier === 'NEEDED_SKU_OTHER_PLATE'
+                        ? 'badge-warn'
+                        : 'badge-muted';
+                const diffBadge =
+                  c.dateDiffDays !== null && c.dateDiffDays > 0
+                    ? '<div class="muted" style="font-size:10.5px">Beda ' + c.dateDiffDays + ' hari dr tgl SJ</div>'
+                    : '';
+                const lineSelectHtml = c.matchingLines.length
+                  ? '<select class="input" data-link-target="' +
+                    esc(c.receiptId) +
+                    '" style="font-size:12px;padding:4px 6px">' +
+                    c.matchingLines
+                      .map(
+                        (ml) =>
+                          '<option value="' +
+                          esc(ml.lineId) +
+                          '"' +
+                          (ml.lineId === c.recommendedLineId ? ' selected' : '') +
+                          '>' +
+                          esc(ml.sjNumber) +
+                          ' · ' +
+                          esc(ml.poNumber) +
+                          ' (Sisa ' +
+                          fmtNum(ml.remainingQty) +
+                          '/' +
+                          fmtNum(ml.expectedQty) +
+                          ')</option>'
+                      )
+                      .join('') +
+                    '</select>'
+                  : '<span class="muted" style="font-size:11.5px">SKU tidak ada di SJ ini</span>';
+                return (
+                  '<tr>' +
+                  '<td><div class="mono" style="font-size:12px">' +
+                  esc(formatDateId(c.tgl)) +
+                  '</div><div><span class="va-plate-badge" style="font-size:11px;padding:1px 6px">' +
+                  esc(c.vehiclePlate || 'TANPA PLAT') +
+                  '</span></div>' +
+                  '<div style="margin-top:3px"><span class="badge ' +
+                  tierCls +
+                  '" style="font-size:10.5px">' +
+                  esc(c.tierLabel) +
+                  '</span></div>' +
+                  diffBadge +
+                  '</td>' +
+                  '<td><div class="mono" style="font-weight:700;font-size:12px">' +
+                  esc(c.sku) +
+                  '</div><div style="font-size:12.5px">' +
+                  esc(c.nama) +
+                  '</div>' +
+                  (c.exp ? '<div class="muted" style="font-size:11px">Exp: ' + esc(c.exp) + '</div>' : '') +
+                  '</td>' +
+                  '<td class="right num"><strong>' +
+                  fmtNum(c.qty) +
+                  '</strong></td>' +
+                  '<td style="font-size:12px"><div>' +
+                  esc(c.lok || '—') +
+                  '</div><div class="muted">' +
+                  esc(c.by || '-') +
+                  '</div></td>' +
+                  '<td>' +
+                  lineSelectHtml +
+                  '</td>' +
+                  '<td>' +
+                  (c.matchingLines.length
+                    ? '<input type="number" class="input num" min="1" max="' +
+                      c.qty +
+                      '" step="1" value="' +
+                      c.recommendedQty +
+                      '" data-link-qty="' +
+                      esc(c.receiptId) +
+                      '" style="width:84px;padding:4px 6px" />' +
+                      (c.recommendedQty < c.qty
+                        ? '<div class="muted" style="font-size:10px;margin-top:2px">Split otomatis</div>'
+                        : '')
+                    : '—') +
+                  '</td>' +
+                  '<td class="right">' +
+                  (c.matchingLines.length
+                    ? '<button type="button" class="btn btn-primary btn-sm" data-link-apply="' +
+                      esc(c.receiptId) +
+                      '">Tautkan</button>'
+                    : '') +
+                  '</td></tr>'
+                );
+              })
+              .join('')
+          : '<tr><td colspan="7" class="muted" style="text-align:center;padding:22px">Tidak ada Barang Masuk belum tertaut yang cocok dengan filter ini.</td></tr>') +
+        '</tbody></table></div>';
+
+      dialog.querySelector<HTMLButtonElement>('[data-va-link-close]')!.onclick = () => dialog.close();
+      const sInp = dialog.querySelector<HTMLInputElement>('#va-link-search')!;
+      sInp.oninput = () => {
+        const pos = sInp.selectionStart || sInp.value.length;
+        searchFilter = sInp.value;
+        paintLinkDialog();
+        const nextInp = dialog.querySelector<HTMLInputElement>('#va-link-search');
+        if (nextInp) {
+          nextInp.focus();
+          nextInp.setSelectionRange(pos, pos);
+        }
+      };
+      const spChk = dialog.querySelector<HTMLInputElement>('#va-link-same-plate')!;
+      spChk.onchange = () => {
+        samePlateOnly = spChk.checked;
+        paintLinkDialog();
+      };
+
+      const autoBtn = dialog.querySelector<HTMLButtonElement>('#va-link-auto-btn');
+      if (autoBtn) {
+        autoBtn.onclick = () => {
+          const fresh = curData();
+          const res = applyLinkMasukAllocations(fresh, autoPlan, {
+            actor,
+            syncBatch: syncMasukBatchQty,
+            auditSummaryPrefix: 'Tautkan otomatis Barang Masuk',
+          });
+          if (res.ok === false) {
+            showToast(res.error, 'warn');
+            return;
+          }
+          writeWarehouseData(warehouse, fresh);
+          expandedArrivalKeys.add(arrivalKey);
+          showToast(
+            fmtNum(res.linkedCount) +
+              ' alokasi (' +
+              fmtNum(res.totalAllocatedQty) +
+              ' PCS) berhasil ditautkan' +
+              (res.splitCount > 0 ? ' dengan ' + res.splitCount + ' pecah otomatis (stok tetap)' : ''),
+            'ok'
+          );
+          paintLinkDialog();
+        };
+      }
+
+      dialog.querySelectorAll<HTMLSelectElement>('[data-link-target]').forEach((sel) => {
+        sel.onchange = () => {
+          const rid = sel.dataset.linkTarget || '';
+          const cand = allCandidates.find((c) => c.receiptId === rid);
+          const opt = cand?.matchingLines.find((ml) => ml.lineId === sel.value);
+          const qInp = dialog.querySelector<HTMLInputElement>('[data-link-qty="' + rid + '"]');
+          if (cand && opt && qInp) {
+            qInp.value = String(opt.remainingQty > 0 ? Math.min(cand.qty, opt.remainingQty) : cand.qty);
+          }
+        };
+      });
+
+      dialog.querySelectorAll<HTMLButtonElement>('[data-link-apply]').forEach((btn) => {
+        btn.onclick = () => {
+          const rid = btn.dataset.linkApply || '';
+          const sel = dialog.querySelector<HTMLSelectElement>('[data-link-target="' + rid + '"]');
+          const qInp = dialog.querySelector<HTMLInputElement>('[data-link-qty="' + rid + '"]');
+          if (!sel || !qInp) return;
+          const targetLineId = sel.value;
+          const allocateQty = Math.floor(Number(qInp.value));
+          const fresh = curData();
+          const res = applyLinkMasukAllocations(
+            fresh,
+            [{ receiptId: rid, targetLineId, allocateQty }],
+            {
+              actor,
+              syncBatch: syncMasukBatchQty,
+            }
+          );
+          if (res.ok === false) {
+            showToast(res.error, 'warn');
+            return;
+          }
+          writeWarehouseData(warehouse, fresh);
+          expandedArrivalKeys.add(arrivalKey);
+          showToast(
+            'Barang Masuk (' +
+              fmtNum(res.totalAllocatedQty) +
+              ' PCS) ditautkan' +
+              (res.splitCount > 0 ? ' · sisa tetap belum tertaut (stok tidak berubah)' : ''),
+            'ok'
+          );
+          paintLinkDialog();
+        };
+      });
+    }
+
+    paintLinkDialog();
+    dialog.showModal();
+  }
+
+  root.querySelectorAll<HTMLButtonElement>('[data-va-link-arrival]').forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const key = btn.dataset.vaLinkArrival || '';
+      if (key) openLinkMasukDialog(key);
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-va-unlink-receipt]').forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const rid = btn.dataset.vaUnlinkReceipt || '';
+      if (!rid) return;
+      confirmDialog(
+        'Lepas Tautan Barang Masuk',
+        '<p>Lepaskan tautan transaksi Barang Masuk ini dari Surat Jalan? Transaksi akan kembali ke daftar <strong>Belum Tertaut</strong> agar bisa dipasangkan ke SJ yang benar. <strong>Jumlah stok gudang tidak akan berubah.</strong></p>',
+        () => {
+          const latest = curData();
+          const actor = appState.masukAdminName || appState.W.user || 'Admin Gudang';
+          const res = unlinkMasukFromSuratJalan(latest, rid, actor);
+          if (res.ok === false) {
+            showToast(res.error, 'warn');
+            return;
+          }
+          writeWarehouseData(warehouse, latest);
+          renderApp();
+          showToast('Tautan Barang Masuk dilepas (stok tidak berubah)', 'ok');
+        },
+        false
+      );
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-va-link-plate-to-active]').forEach((btn) => {
     btn.onclick = () => {
-      builderState = createEmptyBuilderState();
-      builderState.vehiclePlate = btn.dataset.vaCreateFromPlate || '';
-      builderState.tgl = btn.dataset.vaCreateTgl || todayISO();
+      const plate = btn.dataset.vaLinkPlateToActive || '';
+      const samePlateActive = activeArrivalsAll.filter((a) => a.vehiclePlate === plate);
+      if (samePlateActive.length === 1) {
+        expandedArrivalKeys.add(samePlateActive[0].arrivalKey);
+        openLinkMasukDialog(samePlateActive[0].arrivalKey, plate);
+        return;
+      }
+      if (activeArrivalsAll.length === 1) {
+        expandedArrivalKeys.add(activeArrivalsAll[0].arrivalKey);
+        openLinkMasukDialog(activeArrivalsAll[0].arrivalKey, plate);
+        return;
+      }
+      const picker = document.createElement('dialog');
+      picker.className = 'card';
+      picker.style.cssText = 'width:min(94vw,520px);background:var(--surface);color:var(--text);border:1px solid var(--border-strong);border-radius:var(--radius)';
+      const sortedChoices = [
+        ...samePlateActive,
+        ...activeArrivalsAll.filter((a) => a.vehiclePlate !== plate),
+      ];
+      picker.innerHTML =
+        '<h3 style="margin:0 0 6px">Pilih Kedatangan / Surat Jalan Tujuan</h3>' +
+        '<p class="muted" style="margin:0 0 12px;font-size:12.5px">Pilih kedatangan aktif tempat menautkan Barang Masuk plat <strong class="mono">' +
+        esc(plate) +
+        '</strong>:</p>' +
+        '<div style="display:flex;flex-direction:column;gap:8px;max-height:55vh;overflow:auto">' +
+        sortedChoices
+          .map(
+            (a) =>
+              '<button type="button" class="btn" style="justify-content:space-between;text-align:left;padding:10px 12px" data-pick-arr="' +
+              esc(a.arrivalKey) +
+              '"><span><strong class="mono">' +
+              esc(a.receivingId) +
+              '</strong> · <span class="mono">' +
+              esc(a.vehiclePlate) +
+              '</span> (' +
+              esc(formatDateId(a.tgl)) +
+              ')</span><span class="badge ' +
+              esc(a.statusBadgeCls) +
+              '">Sisa ' +
+              fmtNum(a.totalRemainingQty) +
+              ' PCS</span></button>'
+          )
+          .join('') +
+        '</div>' +
+        '<div style="display:flex;justify-content:flex-end;margin-top:12px"><button type="button" class="btn" data-pick-close>Batal</button></div>';
+      root.append(picker);
+      picker.onclose = () => picker.remove();
+      picker.querySelector<HTMLButtonElement>('[data-pick-close]')!.onclick = () => picker.close();
+      picker.querySelectorAll<HTMLButtonElement>('[data-pick-arr]').forEach((b) => {
+        b.onclick = () => {
+          const k = b.dataset.pickArr || '';
+          picker.close();
+          if (k) {
+            expandedArrivalKeys.add(k);
+            openLinkMasukDialog(k, plate);
+          }
+        };
+      });
+      picker.showModal();
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-va-create-from-plate]').forEach((btn) => {
+    btn.onclick = () => {
+      const plateKey = btn.dataset.vaPlateKey || '';
+      const matchedRecap = unregisteredPlates.find((u) => u.plateKey === plateKey);
+      const signedInUser = window.__sgpCloud?.getUser?.();
+      const defaultAdmin =
+        String((signedInUser && signedInUser.displayName) || appState.masukAdminName || appState.W.user || '').trim() ||
+        'Admin Gudang';
+      if (matchedRecap) {
+        const prefilled = buildPrefilledDraftFromPlateRecap(matchedRecap, defaultAdmin);
+        builderState = {
+          ...prefilled,
+          editingArrivalKey: '',
+          lockedSjNumbers: [],
+          prefilledFromPlate: matchedRecap.vehiclePlate,
+        };
+      } else {
+        builderState = createEmptyBuilderState();
+        builderState.vehiclePlate = btn.dataset.vaCreateFromPlate || '';
+        builderState.tgl = btn.dataset.vaCreateTgl || todayISO();
+      }
       showCreateForm = true;
       suratJalanTab = 'aktif';
       renderApp();
     };
   });
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-edit-arrival]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-va-edit-arrival]').forEach((btn) => {
     btn.onclick = () => {
       const arr = arrivals.find((a) => a.arrivalKey === (btn.dataset.vaEditArrival || ''));
       if (!arr) return;
@@ -1448,7 +1995,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-delete-arrival]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-va-delete-arrival]').forEach((btn) => {
     btn.onclick = () => {
       const key = btn.dataset.vaDeleteArrival || '';
       const arr = arrivals.find((a) => a.arrivalKey === key);
@@ -1575,9 +2122,9 @@ export function renderDocumentComparison(root, d, _legacy) {
     XLSX.writeFile(book, filenamePrefix + '-' + todayISO() + '.xlsx');
   }
 
-  const arrExportBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-arr-export-btn');
+  const arrExportBtn = root.querySelector<HTMLButtonElement>('#va-arr-export-btn');
   if (arrExportBtn) arrExportBtn.onclick = () => exportArrivalsExcel(filteredActive, 'Surat-Jalan-Aktif');
-  const doneExportBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-done-export-btn');
+  const doneExportBtn = root.querySelector<HTMLButtonElement>('#va-done-export-btn');
   if (doneExportBtn) doneExportBtn.onclick = () => exportArrivalsExcel(filteredCompleted, 'Surat-Jalan-Selesai');
 
   // =========================================================================
@@ -1830,7 +2377,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     showToast('Surat jalan sudah berubah. Muat ulang daftar.', 'warn');
   }
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-delete]').forEach((button) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-sj-delete]').forEach((button) => {
     button.onclick = () => {
       const doc = button.dataset.sjDelete!;
       if (!window.confirm('Hapus Surat Jalan ' + label(doc) + ' beserta semua baris SKU? Barang Masuk tetap tercatat.')) return;
@@ -1855,7 +2402,7 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-edit]').forEach((button) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-sj-edit]').forEach((button) => {
     button.onclick = () => {
       const doc = button.dataset.sjEdit!;
       const current = editableDocument(doc);
@@ -2078,6 +2625,13 @@ function renderSimplifiedCreateFormHtml(
     '<button type="button" class="btn btn-sm" id="va-cancel-edit-builder">Tutup</button>' +
     '</div>';
 
+  if (state.prefilledFromPlate && !state.editingArrivalKey) {
+    html +=
+      '<div class="inline-alert info" style="margin:0 0 12px;font-size:12.5px">ℹ Daftar SKU &amp; Qty awal diisi otomatis dari Barang Masuk Stockkeeper plat <strong>' +
+      esc(state.prefilledFromPlate) +
+      '</strong>. Silakan lengkapi <strong>No. Surat Jalan</strong>, <strong>No. PO</strong>, <strong>Supplier</strong>, serta sesuaikan Qty bila dokumen fisik berbeda.</div>';
+  }
+
   if (state.lockedSjNumbers.length > 0) {
     html +=
       '<div class="inline-alert warn" style="margin:0 0 12px">SJ berikut sudah berstatus Selesai dan terkunci: <strong>' +
@@ -2230,12 +2784,12 @@ function bindCreateFormHandlers(
 ): void {
   function syncBuilderFromDom() {
     if (!builderState) return;
-    const plateEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-plate');
-    const tglEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-tgl');
-    const drvEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-driver');
-    const supEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-supplier');
-    const admEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-admin');
-    const ketEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-ket');
+    const plateEl = root.querySelector<HTMLInputElement>('#va-b-plate');
+    const tglEl = root.querySelector<HTMLInputElement>('#va-b-tgl');
+    const drvEl = root.querySelector<HTMLInputElement>('#va-b-driver');
+    const supEl = root.querySelector<HTMLInputElement>('#va-b-supplier');
+    const admEl = root.querySelector<HTMLInputElement>('#va-b-admin');
+    const ketEl = root.querySelector<HTMLInputElement>('#va-b-ket');
     if (plateEl) builderState.vehiclePlate = normalizeVehiclePlate(plateEl.value);
     if (tglEl) builderState.tgl = tglEl.value;
     if (drvEl) builderState.driverName = drvEl.value.trim();
@@ -2244,16 +2798,16 @@ function bindCreateFormHandlers(
     if (ketEl) builderState.ket = ketEl.value.trim();
 
     builderState.sjs.forEach((sj, si) => {
-      const sjNoEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-sj-no="' + si + '"]');
-      const sjSupEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-sj-sup="' + si + '"]');
+      const sjNoEl = root.querySelector<HTMLInputElement>('[data-b-sj-no="' + si + '"]');
+      const sjSupEl = root.querySelector<HTMLInputElement>('[data-b-sj-sup="' + si + '"]');
       if (sjNoEl) sj.sjNumber = sjNoEl.value.trim();
       if (sjSupEl) sj.supplier = sjSupEl.value.trim();
       sj.pos.forEach((po, pi) => {
-        const poNoEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-po-no="' + si + ':' + pi + '"]');
+        const poNoEl = root.querySelector<HTMLInputElement>('[data-b-po-no="' + si + ':' + pi + '"]');
         if (poNoEl) po.poNumber = poNoEl.value.trim();
         po.items.forEach((it, ii) => {
-          const skuEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-item-sku="' + si + ':' + pi + ':' + ii + '"]');
-          const qtyEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-item-qty="' + si + ':' + pi + ':' + ii + '"]');
+          const skuEl = root.querySelector<HTMLInputElement>('[data-b-item-sku="' + si + ':' + pi + ':' + ii + '"]');
+          const qtyEl = root.querySelector<HTMLInputElement>('[data-b-item-qty="' + si + ':' + pi + ':' + ii + '"]');
           if (skuEl) {
             const raw = skuEl.value.trim();
             const prod = masterByCode.get(normSku(raw)) || masterByCode.get(normBarcode(raw));
@@ -2273,7 +2827,7 @@ function bindCreateFormHandlers(
   function updateBuilderLiveSummary() {
     let qtyCnt = 0;
     let skuCnt = 0;
-    (root as HTMLElement).querySelectorAll<HTMLInputElement>('[data-b-item-qty]').forEach((inp) => {
+    root.querySelectorAll<HTMLInputElement>('[data-b-item-qty]').forEach((inp) => {
       skuCnt++;
       const v = Number(inp.value);
       if (Number.isFinite(v) && v > 0) qtyCnt += Math.floor(v);
@@ -2287,7 +2841,7 @@ function bindCreateFormHandlers(
     }
   }
 
-  (root as HTMLElement).querySelectorAll<HTMLInputElement>('[data-b-item-sku]').forEach((inp) => {
+  root.querySelectorAll<HTMLInputElement>('[data-b-item-sku]').forEach((inp) => {
     const refreshItemName = () => {
       const key = inp.dataset.bItemSku || '';
       const raw = inp.value.trim();
@@ -2303,11 +2857,11 @@ function bindCreateFormHandlers(
     inp.addEventListener('change', refreshItemName);
   });
 
-  (root as HTMLElement).querySelectorAll<HTMLInputElement>('[data-b-item-qty]').forEach((inp) => {
+  root.querySelectorAll<HTMLInputElement>('[data-b-item-qty]').forEach((inp) => {
     inp.addEventListener('input', updateBuilderLiveSummary);
   });
 
-  const addSjBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-b-add-sj');
+  const addSjBtn = root.querySelector<HTMLButtonElement>('#va-b-add-sj');
   if (addSjBtn) {
     addSjBtn.onclick = () => {
       syncBuilderFromDom();
@@ -2315,28 +2869,28 @@ function bindCreateFormHandlers(
       renderApp();
     };
   }
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-del-sj]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-b-del-sj]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       const si = Number(btn.dataset.bDelSj);
       if (builderState!.sjs.length > 1) { builderState!.sjs.splice(si, 1); renderApp(); }
     };
   });
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-add-po]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-b-add-po]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       builderState!.sjs[Number(btn.dataset.bAddPo)]?.pos.push({ poNumber: '', items: [{ sku: '', barcode: '', nama: '', qty: 0 }] });
       renderApp();
     };
   });
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-del-po]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-b-del-po]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       const [si, pi] = (btn.dataset.bDelPo || '').split(':').map(Number);
       if (builderState!.sjs[si] && builderState!.sjs[si].pos.length > 1) { builderState!.sjs[si].pos.splice(pi, 1); renderApp(); }
     };
   });
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-add-item]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-b-add-item]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       const [si, pi] = (btn.dataset.bAddItem || '').split(':').map(Number);
@@ -2344,7 +2898,7 @@ function bindCreateFormHandlers(
       renderApp();
     };
   });
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-b-del-item]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-b-del-item]').forEach((btn) => {
     btn.onclick = () => {
       syncBuilderFromDom();
       const [si, pi, ii] = (btn.dataset.bDelItem || '').split(':').map(Number);
@@ -2353,25 +2907,25 @@ function bindCreateFormHandlers(
     };
   });
 
-  const resetBuilderBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-b-reset');
+  const resetBuilderBtn = root.querySelector<HTMLButtonElement>('#va-b-reset');
   if (resetBuilderBtn) {
     resetBuilderBtn.onclick = () => { builderState = createEmptyBuilderState(); renderApp(); };
   }
-  const cancelEditBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-cancel-edit-builder');
+  const cancelEditBtn = root.querySelector<HTMLButtonElement>('#va-cancel-edit-builder');
   if (cancelEditBtn) {
     cancelEditBtn.onclick = () => { builderState = createEmptyBuilderState(); showCreateForm = false; renderApp(); };
   }
 
   // Auto-fill last known driver & supplier when a returning vehicle plate is entered (saves re-typing!)
-  const plateInputEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-plate');
+  const plateInputEl = root.querySelector<HTMLInputElement>('#va-b-plate');
   if (plateInputEl) {
     plateInputEl.addEventListener('change', () => {
       const pNorm = normalizeVehiclePlate(plateInputEl.value);
       if (!pNorm) return;
       const latestArr = buildVehicleArrivals(_register, _receipts).find((a) => a.vehiclePlate === pNorm);
       if (!latestArr) return;
-      const drvEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-driver');
-      const supEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-supplier');
+      const drvEl = root.querySelector<HTMLInputElement>('#va-b-driver');
+      const supEl = root.querySelector<HTMLInputElement>('#va-b-supplier');
       if (drvEl && !drvEl.value.trim() && latestArr.driverName) drvEl.value = latestArr.driverName;
       if (supEl && !supEl.value.trim() && latestArr.suppliers[0]) supEl.value = latestArr.suppliers[0];
       syncBuilderFromDom();
@@ -2379,7 +2933,7 @@ function bindCreateFormHandlers(
     });
   }
 
-  const saveBuilderBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-b-save');
+  const saveBuilderBtn = root.querySelector<HTMLButtonElement>('#va-b-save');
   if (saveBuilderBtn) {
     saveBuilderBtn.onclick = () => {
       if (isSavingArrival || warehouse !== appState.W.cur || !builderState) return;
@@ -2536,7 +3090,7 @@ function bindCreateFormHandlers(
     }
     const seen = new Set<string>();
     const docHeaders = new Map<string, string>();
-    const fallbackAdmin = ((root as HTMLElement).querySelector<HTMLInputElement>('#va-b-admin')?.value || appState.W.user || '').trim();
+    const fallbackAdmin = (root.querySelector<HTMLInputElement>('#va-b-admin')?.value || appState.W.user || '').trim();
     return uploaded.slice(1).flatMap((cells, index) => {
       if (!cells.some((cell) => String(cell ?? '').trim())) return [];
       const [number, date, supplier, plate, driver, skuRaw, quantity] = cells;
@@ -2613,7 +3167,7 @@ function bindCreateFormHandlers(
     return rows;
   }
 
-  const bulkTplBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#sj-bulk-template');
+  const bulkTplBtn = root.querySelector<HTMLButtonElement>('#sj-bulk-template');
   if (bulkTplBtn) {
     bulkTplBtn.onclick = () => {
       if (typeof XLSX === 'undefined') { showToast('Library Excel belum siap.', 'warn'); return; }

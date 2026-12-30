@@ -40,7 +40,7 @@ const DEFAULT_SELECTORS: AnchantoSelectors = {
   passwordInput:
     'input[formcontrolname="password"], input#password, input[type="password"], input[name*="pass" i], input[id*="pass" i]',
   submitButton:
-    'form button.btn-red, button:has-text("SUBMIT"), button[type="submit"], input[type="submit"], button:has-text("Sign In"), button:has-text("Login"), button:has-text("Log In")',
+    'form button.btn-red, form button:text-is("SUBMIT"), button[type="submit"]:not(.sso-link):not(:has-text("SSO")), input[type="submit"], button:has-text("Log In"):not(:has-text("SSO")), button:has-text("Login"):not(:has-text("SSO")), button:has-text("Sign In"):not(:has-text("SSO"))',
   inventoryUrlPath: '/inventory',
   inventoryNavLink:
     'a[data-role="link"][data-nav="Inventory"], a[href="/inventory"], a[href*="inventory" i], nav a:has-text("Inventory"), [role="menuitem"]:has-text("Inventory"), a:has-text("Stock")',
@@ -266,11 +266,35 @@ function mapTableHeaders(headers: string[]): ColumnIndices {
 
 async function isOnLoginPage(page: Page, selectors: AnchantoSelectors): Promise<boolean> {
   const url = page.url().toLowerCase();
-  if (url.includes('/login') || url.includes('/signin') || url.includes('/sign-in') || url.includes('/auth')) {
+  if (
+    url.includes('/login') ||
+    url.includes('/sso-login') ||
+    url.includes('/signin') ||
+    url.includes('/sign-in') ||
+    url.includes('/auth')
+  ) {
     return true;
   }
   const hasPass = (await page.locator(selectors.passwordInput).count()) > 0;
   return hasPass;
+}
+
+/**
+ * Evaluate comma-separated selectors in STRICT PRIORITY ORDER (instead of DOM document order),
+ * preventing an earlier non-primary button (like "Sign in with SSO") from shadowing the real SUBMIT button.
+ */
+async function resolveFirstByPriority(page: Page, selectorList: string) {
+  const parts = selectorList
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const sel of parts) {
+    const loc = page.locator(sel).first();
+    if ((await loc.count().catch(() => 0)) > 0) {
+      return loc;
+    }
+  }
+  return page.locator(selectorList).first();
 }
 
 async function hasAuthenticatedAppShell(page: Page, selectors: AnchantoSelectors): Promise<boolean> {
@@ -372,19 +396,22 @@ async function performLogin(
     };
   }
 
-  const emailLoc = page.locator(selectors.emailInput).first();
-  const passLoc = page.locator(selectors.passwordInput).first();
-  const submitLoc = page.locator(selectors.submitButton).first();
+  const emailLoc = await resolveFirstByPriority(page, selectors.emailInput);
+  const passLoc = await resolveFirstByPriority(page, selectors.passwordInput);
+  const submitLoc = await resolveFirstByPriority(page, selectors.submitButton);
 
-  if ((await emailLoc.count()) === 0 || (await passLoc.count()) === 0) {
+  if ((await emailLoc.count()) === 0 || (await passLoc.count()) === 0 || (await submitLoc.count()) === 0) {
     await logPageDiag(page, 'missing-login-inputs', selectors);
     return {
       ok: false,
       errorCode: 'SELECTOR_CHANGED',
       errorMessage:
-        'Halaman login Anchanto tidak menampilkan kolom email/password yang dikenali. Perbarui Selector Overrides di Integration Settings bila struktur portal berubah.',
+        'Halaman login Anchanto tidak menampilkan kolom email/password/tombol SUBMIT yang dikenali. Perbarui Selector Overrides di Integration Settings bila struktur portal berubah.',
     };
   }
+
+  const submitBtnText = ((await submitLoc.textContent().catch(() => '')) || '').replace(/\s+/g, ' ').trim();
+  console.log(`[worker][diag] Filling credentials & targeting submit button="${submitBtnText}"`);
 
   await emailLoc.click({ timeout: 10_000 }).catch(() => undefined);
   await emailLoc.fill(username);
@@ -415,9 +442,11 @@ async function performLogin(
 
   await submitLoc.click();
 
-  // Wait for either URL to leave /login OR an error alert/challenge to appear
+  // Wait for either URL to leave /login (and NOT /sso-login) OR an error alert/challenge to appear
   await Promise.race([
-    page.waitForURL((u) => !/\/(login|signin|sign-in)/i.test(u.pathname), { timeout: 30_000 }).catch(() => undefined),
+    page
+      .waitForURL((u) => !/\/(login|sso-login|signin|sign-in)/i.test(u.pathname), { timeout: 30_000 })
+      .catch(() => undefined),
     page
       .locator('[role="alert"], .toast-error, .alert-danger, .ant-message-error, .error-message')
       .first()
@@ -451,7 +480,7 @@ async function performLogin(
       errorCode: 'AUTH_FAILED',
       errorMessage: errSnippet
         ? `Login Anchanto ditolak: ${errSnippet}`
-        : 'Login Anchanto gagal. Periksa kembali username/email, password, atau portal URL.',
+        : `Login Anchanto gagal (tetap di ${page.url()}). Periksa kembali username/email, password, atau portal URL.`,
     };
   }
 
@@ -463,6 +492,14 @@ async function performLogin(
     .catch(() => undefined);
   await page.waitForTimeout(1000);
   await logPageDiag(page, 'after-submit', selectors);
+
+  if (wmsPortal && !(await hasAuthenticatedAppShell(page, selectors))) {
+    return {
+      ok: false,
+      errorCode: 'AUTH_FAILED',
+      errorMessage: `Login Anchanto belum mencapai dashboard WMS (URL: ${page.url()}). Periksa kredensial atau apakah akun memerlukan verifikasi tambahan.`,
+    };
+  }
 
   return { ok: true };
 }
@@ -485,7 +522,7 @@ async function navigateToInventory(
   const origin = new URL(claimed.credentials.portalUrl).origin;
 
   // 1. Try clicking visible primary sidebar Inventory link (a[data-role="link"][data-nav="Inventory"])
-  const navLink = page.locator(selectors.inventoryNavLink).first();
+  const navLink = await resolveFirstByPriority(page, selectors.inventoryNavLink);
   if ((await navLink.count()) > 0 && (await navLink.isVisible().catch(() => false))) {
     console.log('[worker][diag] Clicking sidebar Inventory navLink...');
     const productsResp = wmsPortal

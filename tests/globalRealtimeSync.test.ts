@@ -16,6 +16,7 @@ import {
   triggerWarehouseLiveReconnect,
 } from '../src/warehouseLive.ts';
 import { applyClientSnapshotDelta, computeClientSnapshotDelta } from '../src/app/core/warehouseDelta.ts';
+import { reconcileBatches, partitionRejected } from '../src/app/core/directSync.ts';
 
 test('isPgLiveStreamEnabled defaults ON when Neon DB is configured and respects explicit opt-out', () => {
   const prev = process.env;
@@ -478,4 +479,89 @@ test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempote
     (fullRecovery.json.warehouses.gp1.masuk as any[]).map((r) => r.id).sort(),
     ['in_dev_a_1', 'in_dev_b_1', 'in_idem_001', 'in_other_rev5']
   );
+});
+
+test('reconcileBatches resolves concurrent g_mx9u03fg / batches conflicts without freezing sync', () => {
+  const baseBatch = {
+    id: 'bat_1',
+    masukId: 'in_1',
+    tglMasuk: '2026-12-30',
+    lok: 'A01',
+    barcode: '8990001',
+    sku: 'SKU-001',
+    nama: 'Body Lotion',
+    batch: '',
+    exp: '2027-08-31',
+    qty: 100,
+    status: 'AKTIF',
+    ket: 'Dari Barang Masuk',
+    by: 'Staff A',
+    created_at: '30/12/2026 16:00:00',
+    updated_at: '30/12/2026 16:00:00',
+  };
+
+  // Case A: Server timestamp drift (1 second later) vs local edit
+  {
+    const base = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch }], masuk: [] } } };
+    const local = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch, lok: 'B02', updated_at: '30/12/2026 16:01:00' }], masuk: [] } } };
+    const remote = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch, created_at: '30/12/2026 16:00:01', updated_at: '30/12/2026 16:00:01' }], masuk: [] } } };
+    reconcileBatches(base, local, remote);
+    assert.equal(local.warehouses.g_mx9u03fg.batches[0].lok, 'B02');
+    assert.equal(local.warehouses.g_mx9u03fg.batches[0].created_at, '30/12/2026 16:00:01');
+    assert.deepEqual(computeClientSnapshotDelta(base, remote), {});
+  }
+
+  // Case B: Concurrent defect qty deductions (100 -> 95 locally, 100 -> 97 remotely => 92 combined)
+  {
+    const base = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch }], masuk: [] } } };
+    const local = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch, qty: 95, updated_at: '30/12/2026 16:02:00' }], masuk: [] } } };
+    const remote = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch, qty: 97, updated_at: '30/12/2026 16:01:30' }], masuk: [] } } };
+    reconcileBatches(base, local, remote);
+    assert.equal(local.warehouses.g_mx9u03fg.batches[0].qty, 92);
+    assert.equal(local.warehouses.g_mx9u03fg.batches[0].status, 'AKTIF');
+    assert.deepEqual(computeClientSnapshotDelta(base, remote), {});
+  }
+
+  // Case C: Disjoint field edits (local changed lok, remote changed ket) -> both preserved!
+  {
+    const base = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch }], masuk: [] } } };
+    const local = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch, lok: 'C03', updated_at: '30/12/2026 16:03:00' }], masuk: [] } } };
+    const remote = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch, ket: 'Catatan Admin', updated_at: '30/12/2026 16:02:30' }], masuk: [] } } };
+    reconcileBatches(base, local, remote);
+    assert.equal(local.warehouses.g_mx9u03fg.batches[0].lok, 'C03');
+    assert.equal(local.warehouses.g_mx9u03fg.batches[0].ket, 'Catatan Admin');
+    assert.deepEqual(computeClientSnapshotDelta(base, remote), {});
+  }
+
+  // Case D: Local no-op timestamp touch vs remote real edit -> remote wins cleanly
+  {
+    const base = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch }], masuk: [] } } };
+    const local = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch, updated_at: '30/12/2026 16:04:00' }], masuk: [] } } };
+    const remote = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { batches: [{ ...baseBatch, status: 'HABIS', qty: 0, updated_at: '30/12/2026 16:03:50' }], masuk: [] } } };
+    reconcileBatches(base, local, remote);
+    assert.equal(local.warehouses.g_mx9u03fg.batches[0].status, 'HABIS');
+    assert.equal(local.warehouses.g_mx9u03fg.batches[0].qty, 0);
+    assert.deepEqual(computeClientSnapshotDelta(base, remote), {});
+  }
+
+  // Case E: partitionRejected carries companion new batch row together with its new masuk row
+  {
+    const newMasuk = { id: 'in_new', sku: 'SKU-001', lok: 'A01', qty: 10, tgl: '2026-12-30', exp: '2027-09-01' };
+    const newBatch = { ...baseBatch, id: 'bat_new', masukId: 'in_new', qty: 10, exp: '2027-09-01' };
+    const delta = {
+      warehouses: {
+        g_mx9u03fg: {
+          collections: {
+            masuk: { upserts: [newMasuk] },
+            batches: { upserts: [newBatch] },
+          },
+        },
+      },
+    };
+    const empty = { warehouses: { g_mx9u03fg: { masuk: [], batches: [] } } };
+    const res = partitionRejected(delta, empty, empty, 'Perubahan bersamaan di g_mx9u03fg / batches');
+    assert.deepEqual(res.retry.warehouses.g_mx9u03fg.collections.masuk.upserts, [newMasuk]);
+    assert.deepEqual(res.retry.warehouses.g_mx9u03fg.collections.batches.upserts, [newBatch]);
+    assert.equal(res.rejected, null);
+  }
 });

@@ -1,5 +1,5 @@
 import {inboundBatch,submitInbound} from './archiveInbound.ts';
-import { partitionRejected, reconcileCounts, reconcileMovements, recoverableRows } from './directSync.ts';
+import { partitionRejected, reconcileBatches, reconcileCounts, reconcileMovements, recoverableRows } from './directSync.ts';
 import { reviewPrefix, saveReviewDraft, showDraftButton } from './syncReview.ts';
 import {
   getWarehouseLiveState,
@@ -668,10 +668,19 @@ export function findWarehouseSyncConflict(base, local, remote): string | null {
       const other = remoteCollections[collection];
       const remoteRecords = new Map((other.upserts || []).map(record => [clientDeltaRecordKey(collection, record), record]));
       const remoteRemovals = new Set(other.removes || []);
+      const stripMeta = (r: any) => {
+        if (!r || typeof r !== 'object' || Array.isArray(r)) return r;
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(r)) {
+          if (k === 'tx_at' || k === 'created_at' || k === 'created_by' || k === 'updated_at' || k === 'updated_by') continue;
+          out[k] = v;
+        }
+        return out;
+      };
       for (const record of patch.upserts || []) {
         const key = clientDeltaRecordKey(collection, record);
         if (remoteRemovals.has(key) || (remoteRecords.has(key) &&
-            stableStringify(record) !== stableStringify(remoteRecords.get(key)))) return warehouse + ' / ' + collection;
+            stableStringify(stripMeta(record)) !== stableStringify(stripMeta(remoteRecords.get(key))))) return warehouse + ' / ' + collection;
       }
       if ((patch.removes || []).some(key => remoteRecords.has(key))) return warehouse + ' / ' + collection;
     }
@@ -1200,6 +1209,7 @@ export async function pushSharedWarehouseState(
       if (conflictBaseSnap) {
         conflictBaseSnap = cloneJsonSafe(conflictBaseSnap);
         reconcileMovements(conflictBaseSnap, localSnapConflict, remoteLatest);
+        reconcileBatches(conflictBaseSnap, localSnapConflict, remoteLatest);
         reconcileCounts(conflictBaseSnap, localSnapConflict, remoteLatest);
       }
       const conflict = conflictBaseSnap && findWarehouseSyncConflict(conflictBaseSnap, localSnapConflict, remoteLatest);

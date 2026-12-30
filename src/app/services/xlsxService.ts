@@ -449,16 +449,27 @@ export function syncMasukBatchQty(dNow, row) {
   dNow.batches = dNow.batches || [];
   var bIdx = dNow.batches.findIndex(function (b) { return !isRecordDeleted(b) && b.masukId === row.id; });
   if (bIdx >= 0) {
-    var beforeBatch = Object.assign({}, dNow.batches[bIdx]);
-    dNow.batches[bIdx].qty = row.qty;
-    dNow.batches[bIdx].exp = row.exp;
-    dNow.batches[bIdx].lok = row.lok;
-    dNow.batches[bIdx].tglMasuk = row.tgl;
-    dNow.batches[bIdx].barcode = row.barcode;
-    dNow.batches[bIdx].sku = row.sku;
-    dNow.batches[bIdx].nama = row.nama;
-    dNow.batches[bIdx].by = row.by;
-    stampUpdateMetadata(dNow.batches[bIdx], beforeBatch, { actor: row.updated_by || row.by });
+    var cur = dNow.batches[bIdx];
+    var changed =
+      Number(cur.qty) !== Number(row.qty) ||
+      String(cur.exp || '') !== String(row.exp || '') ||
+      String(cur.lok || '') !== String(row.lok || '') ||
+      String(cur.tglMasuk || '') !== String(row.tgl || '') ||
+      String(cur.barcode || '') !== String(row.barcode || '') ||
+      String(cur.sku || '') !== String(row.sku || '') ||
+      String(cur.nama || '') !== String(row.nama || '') ||
+      String(cur.by || '') !== String(row.by || '');
+    if (!changed) return;
+    var beforeBatch = Object.assign({}, cur);
+    cur.qty = row.qty;
+    cur.exp = row.exp;
+    cur.lok = row.lok;
+    cur.tglMasuk = row.tgl;
+    cur.barcode = row.barcode;
+    cur.sku = row.sku;
+    cur.nama = row.nama;
+    cur.by = row.by;
+    stampUpdateMetadata(cur, beforeBatch, { actor: row.updated_by || row.by });
   } else {
     dNow.batches.push(stampCreateMetadata({
       id: uid(),

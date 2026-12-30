@@ -1,11 +1,234 @@
-import {stableStringify} from './warehouseDelta.ts';
+import {clientDeltaRecordKey, stableStringify} from './warehouseDelta.ts';
 
 const movements = ['masuk','keluar','pindah'];
 const metadata = new Set(['updated_at','updated_by','created_at','created_by']);
+const batchMetadata = new Set(['updated_at','updated_by','created_at','created_by','tx_at']);
 const business = row => Object.fromEntries(Object.entries(row).filter(([k])=>!metadata.has(k)));
+const batchBusiness = row => Object.fromEntries(Object.entries(row || {}).filter(([k])=>!batchMetadata.has(k)));
 const independent = row => row && !row.deleted_at && !row.sjApprovalDocument &&
   row.dccExpectedStock == null && !/^(Adjustment DCC|CYCLE COUNT)/i.test(row.ket || '') &&
   !row.ancanthoDone && !row.transferDone && !row.linkedId && !row.transferId;
+
+function parseBatchTsMs(row: any): number {
+  const raw = String(row?.updated_at || row?.created_at || row?.tx_at || '').trim();
+  if (!raw) return 0;
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/.exec(raw);
+  if (m) {
+    return Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6])) - 7 * 3600000;
+  }
+  const iso = Date.parse(raw);
+  return Number.isFinite(iso) ? iso : 0;
+}
+
+// Reconcile Monitor Expire / Batch records safely so server timestamp stamping,
+// derived masuk->batch updates, or concurrent batch edits never deadlock warehouse sync.
+export function reconcileBatches(base: any, local: any, remote: any) {
+  for (const [wid, localWh] of Object.entries<any>(local.warehouses || {})) {
+    const prevWh = base.warehouses?.[wid];
+    const remoteWh = remote.warehouses?.[wid];
+    if (!prevWh || !remoteWh) continue;
+
+    const prevArr: any[] = Array.isArray(prevWh.batches) ? prevWh.batches : [];
+    const localArr: any[] = Array.isArray(localWh.batches) ? localWh.batches : [];
+    const remoteArr: any[] = Array.isArray(remoteWh.batches) ? remoteWh.batches : [];
+
+    const oldMap = new Map<string, any>();
+    for (const r of prevArr) { const k = clientDeltaRecordKey('batches', r); if (k) oldMap.set(k, r); }
+    const localMap = new Map<string, any>();
+    for (const r of localArr) { const k = clientDeltaRecordKey('batches', r); if (k) localMap.set(k, r); }
+    const remoteMap = new Map<string, any>();
+    for (const r of remoteArr) { const k = clientDeltaRecordKey('batches', r); if (k) remoteMap.set(k, r); }
+
+    const localMasukById = new Map<string, any>(
+      (Array.isArray(localWh.masuk) ? localWh.masuk : []).filter((r: any) => r?.id).map((r: any) => [String(r.id), r])
+    );
+    const remoteMasukById = new Map<string, any>(
+      (Array.isArray(remoteWh.masuk) ? remoteWh.masuk : []).filter((r: any) => r?.id).map((r: any) => [String(r.id), r])
+    );
+
+    const allIds = new Set<string>([...oldMap.keys(), ...localMap.keys(), ...remoteMap.keys()]);
+    let prevMutated = false;
+    let localMutated = false;
+
+    const upsertBase = (id: string, val: any | null) => {
+      prevMutated = true;
+      if (val === null) oldMap.delete(id);
+      else oldMap.set(id, { ...val });
+    };
+    const upsertLocal = (id: string, val: any | null) => {
+      localMutated = true;
+      if (val === null) localMap.delete(id);
+      else localMap.set(id, { ...val });
+    };
+
+    for (const id of allIds) {
+      const was = oldMap.get(id);
+      const mine = localMap.get(id);
+      const curr = remoteMap.get(id);
+
+      const localChanged = stableStringify(mine) !== stableStringify(was);
+      const remoteChanged = stableStringify(curr) !== stableStringify(was);
+      if (!localChanged || !remoteChanged) continue;
+      if (stableStringify(mine) === stableStringify(curr)) continue;
+
+      // Case 1: Both exist and have identical business fields (pure server/client timestamp drift)
+      if (mine && curr && stableStringify(batchBusiness(mine)) === stableStringify(batchBusiness(curr))) {
+        upsertLocal(id, curr);
+        upsertBase(id, curr);
+        continue;
+      }
+
+      // Case 2: Both exist and remote only drifted on audit timestamps vs base
+      if (mine && curr && was && stableStringify(batchBusiness(was)) === stableStringify(batchBusiness(curr))) {
+        upsertBase(id, curr);
+        upsertLocal(id, {
+          ...mine,
+          created_at: curr.created_at ?? mine.created_at,
+          created_by: curr.created_by ?? mine.created_by,
+          tx_at: curr.tx_at ?? mine.tx_at,
+        });
+        continue;
+      }
+
+      // Case 3: Both exist and local only drifted on audit timestamps vs base (e.g. no-op syncMasukBatchQty)
+      if (mine && curr && was && stableStringify(batchBusiness(was)) === stableStringify(batchBusiness(mine))) {
+        upsertLocal(id, curr);
+        upsertBase(id, curr);
+        continue;
+      }
+
+      // Case 4: Local removed batch while remote kept/modified it
+      if (!mine && was && curr) {
+        if (stableStringify(batchBusiness(was)) === stableStringify(batchBusiness(curr))) {
+          upsertBase(id, curr);
+          continue;
+        }
+        const parentId = String(was.masukId || curr.masukId || '');
+        const localParent = parentId ? localMasukById.get(parentId) : null;
+        if (parentId && (!localParent || localParent.deleted_at || !localParent.exp)) {
+          upsertBase(id, curr);
+        } else {
+          upsertLocal(id, curr);
+          upsertBase(id, curr);
+        }
+        continue;
+      }
+
+      // Case 5: Remote removed batch while local kept/modified it
+      if (mine && was && !curr) {
+        const parentId = String(mine.masukId || was.masukId || '');
+        const remoteParent = parentId ? remoteMasukById.get(parentId) : null;
+        if (
+          stableStringify(batchBusiness(was)) === stableStringify(batchBusiness(mine)) ||
+          (parentId && (!remoteParent || remoteParent.deleted_at || !remoteParent.exp))
+        ) {
+          upsertLocal(id, null);
+          upsertBase(id, null);
+        } else {
+          upsertBase(id, null);
+        }
+        continue;
+      }
+
+      // Case 6: Both sides changed business fields on the same batch record
+      if (mine && curr) {
+        // 6a. Concurrent additive qty deductions (e.g., two Defect deductions on the same batch)
+        if (was && !was.deleted_at && !mine.deleted_at && !curr.deleted_at) {
+          const stripQtyStatus = (r: any) => {
+            const b = batchBusiness(r);
+            delete b.qty;
+            delete b.status;
+            return stableStringify(b);
+          };
+          if (stripQtyStatus(was) === stripQtyStatus(mine) && stripQtyStatus(was) === stripQtyStatus(curr)) {
+            const localDelta = Number(mine.qty || 0) - Number(was.qty || 0);
+            const remoteDelta = Number(curr.qty || 0) - Number(was.qty || 0);
+            if (Number.isFinite(localDelta) && Number.isFinite(remoteDelta) && localDelta <= 0 && remoteDelta <= 0) {
+              const nextQty = Math.max(0, Number(curr.qty || 0) + localDelta);
+              const nextStatus =
+                nextQty <= 0 || mine.status === 'HABIS' || curr.status === 'HABIS'
+                  ? 'HABIS'
+                  : (mine.status || curr.status || 'AKTIF');
+              upsertBase(id, curr);
+              upsertLocal(id, {
+                ...curr,
+                qty: nextQty,
+                status: nextStatus,
+                updated_at: mine.updated_at || curr.updated_at,
+                updated_by: mine.updated_by || curr.updated_by,
+              });
+              continue;
+            }
+          }
+        }
+
+        // 6b. Field-level 3-way merge with newer-timestamp tie-break (preserves both sides' disjoint edits)
+        const localNewer = parseBatchTsMs(mine) >= parseBatchTsMs(curr);
+        const merged: Record<string, any> = { ...curr };
+        const keys = new Set<string>([
+          ...Object.keys(batchBusiness(was)),
+          ...Object.keys(batchBusiness(mine)),
+          ...Object.keys(batchBusiness(curr)),
+        ]);
+        for (const k of keys) {
+          const bVal = was ? was[k] : undefined;
+          const lVal = mine[k];
+          const rVal = curr[k];
+          if (stableStringify(lVal) === stableStringify(rVal)) {
+            if (rVal === undefined) delete merged[k];
+            else merged[k] = rVal;
+          } else if (was && stableStringify(rVal) === stableStringify(bVal)) {
+            if (lVal === undefined) delete merged[k];
+            else merged[k] = lVal;
+          } else if (was && stableStringify(lVal) === stableStringify(bVal)) {
+            if (rVal === undefined) delete merged[k];
+            else merged[k] = rVal;
+          } else if (k === 'deleted_at' || k === 'deleted_by') {
+            if (mine.deleted_at || curr.deleted_at) {
+              merged.deleted_at = mine.deleted_at || curr.deleted_at;
+              merged.deleted_by = mine.deleted_by || curr.deleted_by;
+            }
+          } else {
+            const winVal = localNewer ? lVal : rVal;
+            if (winVal === undefined) delete merged[k];
+            else merged[k] = winVal;
+          }
+        }
+        // Align derived masuk-linked batch fields if parent masuk already agrees across local & remote
+        const parentId = String(merged.masukId || '');
+        if (parentId) {
+          const lp = localMasukById.get(parentId);
+          const rp = remoteMasukById.get(parentId);
+          const agreedParent = lp && rp && stableStringify(business(lp)) === stableStringify(business(rp)) ? rp : null;
+          if (agreedParent) {
+            if (agreedParent.deleted_at) {
+              merged.deleted_at = agreedParent.deleted_at;
+              merged.deleted_by = agreedParent.deleted_by || merged.deleted_by;
+            } else if (agreedParent.exp) {
+              merged.qty = agreedParent.qty;
+              merged.exp = agreedParent.exp;
+              merged.lok = agreedParent.lok;
+              merged.tglMasuk = agreedParent.tgl;
+              merged.barcode = agreedParent.barcode;
+              merged.sku = agreedParent.sku;
+              merged.nama = agreedParent.nama;
+              merged.by = agreedParent.by;
+            }
+          }
+        }
+        if (localNewer) {
+          merged.updated_at = mine.updated_at || curr.updated_at;
+          merged.updated_by = mine.updated_by || curr.updated_by;
+        }
+        upsertBase(id, curr);
+        upsertLocal(id, merged);
+      }
+    }
+
+    if (prevMutated) prevWh.batches = Array.from(oldMap.values());
+    if (localMutated) localWh.batches = Array.from(localMap.values());
+  }
+}
 
 // Only a server timestamp difference or a disjoint descriptive edit is safe to merge.
 export function reconcileMovements(base, local, remote) {
@@ -165,6 +388,27 @@ export function partitionRejected(delta, base, remote, reason:string) {
       }
       if(keep.length) edit.upserts=keep.reverse(); else delete edit.upserts;
       if(!edit.upserts && !edit.removes?.length) delete collections[name];
+    }
+    // Carry brand-new companion batches linked to retried masuk rows so masuk + batch stay atomic
+    const batchEdit = collections.batches;
+    if (batchEdit?.upserts?.length && sent.size > 0) {
+      const prevBatchIds = new Set((base.warehouses[wid]?.batches || []).map((b: any) => b?.id));
+      const currBatchIds = new Set((wh.batches || []).map((b: any) => b?.id));
+      const keepBatches: any[] = [];
+      const sendBatches: any[] = [];
+      for (const b of batchEdit.upserts) {
+        if (b?.id && b.masukId && sent.has(b.masukId) && !prevBatchIds.has(b.id) && !currBatchIds.has(b.id)) {
+          sendBatches.push(b);
+        } else {
+          keepBatches.push(b);
+        }
+      }
+      if (sendBatches.length) {
+        retry.warehouses[wid] ??= { collections: {} };
+        retry.warehouses[wid].collections.batches = { upserts: sendBatches };
+      }
+      if (keepBatches.length) batchEdit.upserts = keepBatches; else delete batchEdit.upserts;
+      if (!batchEdit.upserts && !batchEdit.removes?.length) delete collections.batches;
     }
     const logs=collections.auditLogs;
     if(logs?.upserts){

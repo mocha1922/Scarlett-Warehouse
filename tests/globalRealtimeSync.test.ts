@@ -10,11 +10,14 @@ import { runInNewContext } from 'node:vm';
 import { isPgLiveStreamEnabled } from '../api/_postgres.ts';
 import {
   getWarehouseLiveState,
+  hasWarehouseLiveToken,
   isWarehouseLiveConnected,
   onWarehouseLiveRevision,
   setWarehouseLiveToken,
   triggerWarehouseLiveReconnect,
 } from '../src/warehouseLive.ts';
+import { areDeltasDisjointForRebase } from '../api/_delta.ts';
+import { reconcileMutationsAndAuditLogs } from '../src/app/core/auditTimestamp.ts';
 import { applyClientSnapshotDelta, computeClientSnapshotDelta } from '../src/app/core/warehouseDelta.ts';
 import { reconcileBatches, reconcileMetadataDrift, partitionRejected } from '../src/app/core/directSync.ts';
 
@@ -323,7 +326,7 @@ test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempote
     ket: 'Device B Inbound',
   };
 
-  // Device A commits first -> Revision 2
+  // Device A commits first -> Revision 2 (returns canonical server-stamped committedDelta!)
   const resA = await api('/api/warehouse/state', {
     method: 'PUT',
     token: tokenA,
@@ -337,62 +340,124 @@ test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempote
   });
   assert.equal(resA.status, 200);
   assert.equal(resA.json.revision, 2);
+  assert.ok(resA.json.committedDelta?.warehouses?.gp1?.collections?.masuk?.upserts?.length === 1);
+  const stampedTxA = resA.json.committedDelta.warehouses.gp1.collections.masuk.upserts[0];
+  assert.ok(typeof stampedTxA.created_at === 'string' && stampedTxA.created_at.length > 0);
+  assert.ok(typeof stampedTxA.updated_at === 'string' && stampedTxA.updated_at.length > 0);
 
-  // Device B submits concurrently from stale baseRevision 1 -> expects 409 with delta containing txA
-  const resBConflict = await api('/api/warehouse/state', {
+  // Device B submits a DISJOINT record concurrently from stale baseRevision 1 ->
+  // Server-Side Safe Auto-Rebase commits atomically in 1 round-trip (200 OK, rebased: true, NO 409!)
+  // and returns serverDelta containing txA + committedDelta containing server-stamped txB!
+  const resBRebased = await api('/api/warehouse/state', {
     method: 'PUT',
     token: tokenA,
     pinToken: superPinToken,
     body: {
       mode: 'delta',
       baseRevision: 1,
-      clientMutationId: 'mut_device_b_tx1_attempt1',
+      clientMutationId: 'mut_device_b_tx1_auto_rebased',
       delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txB] } } } } },
     },
   });
-  assert.equal(resBConflict.status, 409);
-  assert.equal(resBConflict.json.conflict, true);
-  assert.equal(resBConflict.json.mode, 'delta');
-  assert.equal(resBConflict.json.revision, 2);
+  assert.equal(resBRebased.status, 200);
+  assert.equal(resBRebased.json.ok, true);
+  assert.equal(resBRebased.json.rebased, true);
+  assert.equal(resBRebased.json.revision, 3);
+  assert.ok(resBRebased.json.serverDelta?.warehouses?.gp1?.collections?.masuk?.upserts?.some((r: any) => r.id === 'in_dev_a_1'));
+  assert.ok(resBRebased.json.committedDelta?.warehouses?.gp1?.collections?.masuk?.upserts?.some((r: any) => r.id === 'in_dev_b_1'));
 
-  // Device B applies conflict delta, preserves both txA and txB, and retries on baseRevision 2 -> Revision 3
-  const remoteOnB = applyClientSnapshotDelta(devB.warehousesMeta, devB.warehouses, resBConflict.json.delta);
-  assert.equal((remoteOnB.warehouses.gp1.masuk as any[]).some((r) => r.id === 'in_dev_a_1'), true);
+  // Device B applies serverDelta + committedDelta locally and matches server cleanly
+  const afterServerDeltaB = applyClientSnapshotDelta(devB.warehousesMeta, devB.warehouses, resBRebased.json.serverDelta);
+  const afterBothB = applyClientSnapshotDelta(afterServerDeltaB.warehousesMeta, afterServerDeltaB.warehouses, resBRebased.json.committedDelta);
+  assert.deepEqual(
+    (afterBothB.warehouses.gp1.masuk as any[]).map((r) => r.id).sort(),
+    ['in_dev_a_1', 'in_dev_b_1']
+  );
 
-  const mergedOnB = {
-    warehousesMeta: remoteOnB.warehousesMeta,
-    warehouses: {
-      ...remoteOnB.warehouses,
-      gp1: {
-        ...remoteOnB.warehouses.gp1,
-        masuk: [...(remoteOnB.warehouses.gp1.masuk as any[]), txB],
-      },
-    },
-  };
-  const retryDeltaB = computeClientSnapshotDelta(remoteOnB, mergedOnB);
-  const resBMerged = await api('/api/warehouse/state', {
+  // TRUE CONFLICT PROTECTION: Two devices editing the SAME record ID (in_dev_a_1) concurrently ->
+  // Server MUST still return 409 Conflict (never silently overwrite!)
+  const resEditA = await api('/api/warehouse/state', {
     method: 'PUT',
     token: tokenA,
     pinToken: superPinToken,
     body: {
       mode: 'delta',
-      baseRevision: 2,
-      clientMutationId: 'mut_device_b_tx1_merged',
-      delta: retryDeltaB,
+      baseRevision: 3,
+      clientMutationId: 'mut_same_rec_a',
+      delta: { warehouses: { gp1: { collections: { masuk: { upserts: [{ ...stampedTxA, ket: 'Edited by A' }] } } } } },
     },
   });
-  assert.equal(resBMerged.status, 200);
-  assert.equal(resBMerged.json.revision, 3);
+  assert.equal(resEditA.status, 200);
+  assert.equal(resEditA.json.revision, 4);
 
-  // Device C (monitor still at rev 1) pulls incremental delta (?since=1) and receives BOTH txA & txB!
+  const resSameRecConflict = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 3,
+      clientMutationId: 'mut_same_rec_b_conflict',
+      delta: { warehouses: { gp1: { collections: { masuk: { upserts: [{ ...stampedTxA, ket: 'Edited by B' }] } } } } },
+    },
+  });
+  assert.equal(resSameRecConflict.status, 409);
+  assert.equal(resSameRecConflict.json.conflict, true);
+  assert.equal(resSameRecConflict.json.mode, 'delta');
+  assert.equal(resSameRecConflict.json.revision, 4);
+
+  // Device C (monitor still at rev 1) pulls incremental delta (?since=1) and receives BOTH txA (edited) & txB!
   const devCDelta = await api('/api/warehouse/state?compact=1&since=1', { token: tokenA });
   assert.equal(devCDelta.status, 200);
   assert.equal(devCDelta.json.changed, true);
   assert.equal(devCDelta.json.mode, 'delta');
-  assert.equal(devCDelta.json.revision, 3);
+  assert.equal(devCDelta.json.revision, 4);
   const devCNext = applyClientSnapshotDelta(devC.warehousesMeta, devC.warehouses, devCDelta.json.delta);
   const devCIds = (devCNext.warehouses.gp1.masuk as any[]).map((r) => r.id).sort();
   assert.deepEqual(devCIds, ['in_dev_a_1', 'in_dev_b_1']);
+  assert.equal((devCNext.warehouses.gp1.masuk as any[]).find((r) => r.id === 'in_dev_a_1')?.ket, 'Edited by A');
+
+  // STOCK LEDGER GUARD DURING AUTO-REBASE:
+  // Opening stock at A01 is 100 + txA 25 = 125. Device A takes 120 (leaves 5) at rev 5;
+  // Device B concurrently tries to take 10 from stale rev 4 -> auto-rebase runs checkLedger on lockedState -> 422!
+  const outA = {
+    id: 'out_dev_a_1',
+    tgl: '2026-12-30',
+    sku: 'SKU-001',
+    barcode: '8990001',
+    nama: 'Scarlett Body Lotion',
+    lok: 'A01',
+    qty: 120,
+    n: 1,
+    ket: 'Large outbound A',
+  };
+  const resOutA = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 4,
+      clientMutationId: 'mut_out_a_120',
+      delta: { warehouses: { gp1: { collections: { keluar: { upserts: [outA] } } } } },
+    },
+  });
+  assert.equal(resOutA.status, 200);
+  assert.equal(resOutA.json.revision, 5);
+
+  const outBOver = { ...outA, id: 'out_dev_b_over', qty: 10, ket: 'Oversell attempt B' };
+  const resOutBOver = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 4,
+      clientMutationId: 'mut_out_b_oversell',
+      delta: { warehouses: { gp1: { collections: { keluar: { upserts: [outBOver] } } } } },
+    },
+  });
+  assert.equal(resOutBOver.status, 422);
 
   // Scenario 3: Server-side clientMutationId idempotency after simulated dropped ACK
   const txIdem = {
@@ -412,38 +477,38 @@ test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempote
     pinToken: superPinToken,
     body: {
       mode: 'delta',
-      baseRevision: 3,
+      baseRevision: 5,
       clientMutationId: 'mut_idempotency_key_999',
       delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txIdem] } } } } },
     },
   });
   assert.equal(firstSend.status, 200);
-  assert.equal(firstSend.json.revision, 4);
+  assert.equal(firstSend.json.revision, 6);
 
-  // Another device commits Revision 5 before Device A retries the dropped ACK
-  const txOther = { ...txIdem, id: 'in_other_rev5', qty: 7 };
-  const rev5 = await api('/api/warehouse/state', {
+  // Another device commits Revision 7 before Device A retries the dropped ACK
+  const txOther = { ...txIdem, id: 'in_other_rev7', qty: 7 };
+  const rev7 = await api('/api/warehouse/state', {
     method: 'PUT',
     token: tokenA,
     pinToken: superPinToken,
     body: {
       mode: 'delta',
-      baseRevision: 4,
-      clientMutationId: 'mut_other_rev5_key',
+      baseRevision: 6,
+      clientMutationId: 'mut_other_rev7_key',
       delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txOther] } } } } },
     },
   });
-  assert.equal(rev5.status, 200);
-  assert.equal(rev5.json.revision, 5);
+  assert.equal(rev7.status, 200);
+  assert.equal(rev7.json.revision, 7);
 
-  // Device A retries EXACT SAME request (stale baseRevision 3, same clientMutationId) -> 200 idempotentReplay!
+  // Device A retries EXACT SAME request (stale baseRevision 5, same clientMutationId) -> 200 idempotentReplay!
   const retryDroppedAck = await api('/api/warehouse/state', {
     method: 'PUT',
     token: tokenA,
     pinToken: superPinToken,
     body: {
       mode: 'delta',
-      baseRevision: 3,
+      baseRevision: 5,
       clientMutationId: 'mut_idempotency_key_999',
       delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txIdem] } } } } },
     },
@@ -451,15 +516,15 @@ test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempote
   assert.equal(retryDroppedAck.status, 200);
   assert.equal(retryDroppedAck.json.ok, true);
   assert.equal(retryDroppedAck.json.idempotentReplay, true);
-  assert.equal(retryDroppedAck.json.revision, 4);
-  assert.equal(retryDroppedAck.json.latestRevision, 5);
+  assert.equal(retryDroppedAck.json.revision, 6);
+  assert.equal(retryDroppedAck.json.latestRevision, 7);
 
   // Verify final DB state has exactly 4 unique inbound rows (no duplicates!)
   const finalFull = await api('/api/warehouse/state', { token: tokenA, pinToken: superPinToken });
   assert.equal(finalFull.status, 200);
-  assert.equal(finalFull.json.revision, 5);
+  assert.equal(finalFull.json.revision, 7);
   const finalIds = (finalFull.json.warehouses.gp1.masuk as any[]).map((r) => r.id).sort();
-  assert.deepEqual(finalIds, ['in_dev_a_1', 'in_dev_b_1', 'in_idem_001', 'in_other_rev5']);
+  assert.deepEqual(finalIds, ['in_dev_a_1', 'in_dev_b_1', 'in_idem_001', 'in_other_rev7']);
 
   // Verify ETag 304 conditional request returns 304 when unchanged
   const etag = finalFull.headers.get('etag');
@@ -474,11 +539,103 @@ test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempote
   assert.equal(fullRecovery.status, 200);
   assert.equal(fullRecovery.json.changed, true);
   assert.equal(fullRecovery.json.mode, 'full');
-  assert.equal(fullRecovery.json.revision, 5);
+  assert.equal(fullRecovery.json.revision, 7);
   assert.deepEqual(
     (fullRecovery.json.warehouses.gp1.masuk as any[]).map((r) => r.id).sort(),
-    ['in_dev_a_1', 'in_dev_b_1', 'in_idem_001', 'in_other_rev5']
+    ['in_dev_a_1', 'in_dev_b_1', 'in_idem_001', 'in_other_rev7']
   );
+
+  // Scenario 5: Stockkeeper saves Barang Masuk when legacy master/opening/lokasi/suppliers lack metadata ->
+  // reconcileMutationsAndAuditLogs MUST NOT mutate untouched collections/metaMaps -> 200 OK (ZERO phantom 403!)
+  const skServerBase = (await api('/api/warehouse/state', { token: tokenA })).json;
+  const skLocalBefore = structuredClone(skServerBase.warehouses.gp1);
+  const skLocalAfter = structuredClone(skServerBase.warehouses.gp1);
+  skLocalAfter.masuk.push({
+    id: 'in_sk_clean_1',
+    tgl: '2026-12-30',
+    sku: 'SKU-001',
+    barcode: '8990001',
+    nama: 'Scarlett Body Lotion',
+    lok: 'A02',
+    qty: 5,
+    n: 1,
+    ket: 'Input Stockkeeper',
+    by: 'Staff Lapangan',
+  });
+  reconcileMutationsAndAuditLogs('gp1', skLocalBefore, skLocalAfter, { actor: 'Staff Lapangan' });
+  // Untouched legacy master, opening, lokasiMeta, supplierMeta must stay completely pristine!
+  assert.deepEqual(skLocalAfter.master, skLocalBefore.master);
+  assert.deepEqual(skLocalAfter.opening, skLocalBefore.opening);
+  assert.deepEqual(skLocalAfter.lokasiMeta, skLocalBefore.lokasiMeta);
+  assert.deepEqual(skLocalAfter.supplierMeta, skLocalBefore.supplierMeta);
+  // Strip auditLogs like Stockkeeper push does and send delta as Stockkeeper (NO pinToken!)
+  const skDelta = computeClientSnapshotDelta(
+    { warehousesMeta: skServerBase.warehousesMeta, warehouses: { gp1: { ...skLocalBefore, auditLogs: [] } } },
+    { warehousesMeta: skServerBase.warehousesMeta, warehouses: { gp1: { ...skLocalAfter, auditLogs: [] } } }
+  );
+  assert.deepEqual(Object.keys(skDelta?.warehouses?.gp1?.collections || {}), ['masuk']);
+  assert.equal(skDelta?.warehouses?.gp1?.metaMaps, undefined);
+  const skPushRes = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    body: {
+      mode: 'delta',
+      baseRevision: skServerBase.revision,
+      clientMutationId: 'mut_sk_clean_no_403',
+      delta: skDelta,
+    },
+  });
+  assert.equal(skPushRes.status, 200);
+  assert.equal(skPushRes.json.revision, 8);
+});
+
+test('areDeltasDisjointForRebase enforces strict safety boundaries', () => {
+  const dA = { warehouses: { gp1: { collections: { masuk: { upserts: [{ id: 'tx_1', qty: 5 }] } } } } };
+  const dB = { warehouses: { gp1: { collections: { masuk: { upserts: [{ id: 'tx_2', qty: 8 }] } } } } };
+  const dSame = { warehouses: { gp1: { collections: { masuk: { upserts: [{ id: 'tx_1', qty: 9 }] } } } } };
+  const dOtherWh = { warehouses: { g_baru: { collections: { masuk: { upserts: [{ id: 'tx_1', qty: 9 }] } } } } };
+  const dSj = { warehouses: { gp1: { collections: { inboundRegister: { upserts: [{ id: 'sj_1', qty: 5 }] } } } } };
+  const dDcc = { warehouses: { gp1: { collections: { keluar: { upserts: [{ id: 'dcc_1', dccExpectedStock: 10, qty: 2, ket: 'Adjustment DCC 2026-12-30' }] } } } } };
+  const dCutoff = { warehouses: { gp1: { scalars: { cutoff: '2026-12-01' } } } };
+  const dMeta = { warehousesMeta: [{ id: 'gp1', nama: 'Renamed' }] };
+
+  assert.equal(areDeltasDisjointForRebase(dA, dB), true);
+  assert.equal(areDeltasDisjointForRebase(dA, dOtherWh), true);
+  assert.equal(areDeltasDisjointForRebase(dA, dSame), false);
+  assert.equal(areDeltasDisjointForRebase(dA, dSj), false);
+  assert.equal(areDeltasDisjointForRebase(dA, dDcc), false);
+  assert.equal(areDeltasDisjointForRebase(dA, dCutoff), false);
+  assert.equal(areDeltasDisjointForRebase(dA, dMeta), false);
+});
+
+test('hasWarehouseLiveToken tracks configured unified live token cleanly', (t) => {
+  const streams: any[] = [];
+  class Stream extends EventTarget {
+    readyState = 0;
+    close() { this.readyState = 2; }
+    constructor() { super(); streams.push(this); }
+  }
+  const win = new EventTarget();
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  const nav = { onLine: true };
+  for (const [k, v] of Object.entries({ window: win, document: doc, navigator: nav, EventSource: Stream })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, { value: v, configurable: true });
+    t.after(() => {
+      if (old) Object.defineProperty(globalThis, k, old);
+      else Reflect.deleteProperty(globalThis, k);
+    });
+  }
+  try {
+    onWarehouseLiveRevision(() => {});
+    assert.equal(hasWarehouseLiveToken(), false);
+    setWarehouseLiveToken('pg-unified123');
+    assert.equal(hasWarehouseLiveToken(), true);
+    assert.equal(isWarehouseLiveConnected(), false); // still handshaking, yet token IS configured!
+  } finally {
+    onWarehouseLiveRevision(null);
+    assert.equal(hasWarehouseLiveToken(), false);
+  }
 });
 
 test('reconcileBatches resolves concurrent g_mx9u03fg / batches conflicts without freezing sync', () => {

@@ -217,12 +217,15 @@ export interface SaveWarehouseStateResult {
   ok: boolean;
   conflict?: boolean;
   noop?: boolean;
+  rebased?: boolean;
   idempotentReplay?: boolean;
   latestRevision?: number;
   revision: number;
   updatedAt: number;
   updatedBy: string;
   serverTimeMs?: number;
+  serverDelta?: WarehouseSnapshotDelta;
+  committedDelta?: WarehouseSnapshotDelta;
   storageMode: StorageMode;
 }
 
@@ -1183,7 +1186,7 @@ export function initCloudBridge(): void {
               ...buildAuthHeaders(authToken, pinToken), ...deviceHeader(payload.baseRevision),
             },
             body: bodyStr,
-            ...(useKeepalive ? { keepalive: true } : {}),
+            ...(useKeepalive ? { keepalive: true } : { signal: AbortSignal.timeout(25000) }),
           });
           clearBridgeCaches('/api/warehouse/');
           return saved;

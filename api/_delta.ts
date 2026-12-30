@@ -502,3 +502,130 @@ export function trimAuditLogsInWarehouses(
 
   return { warehouses: out, auditLogsMeta };
 }
+
+const REBASE_STOCK_COLLECTIONS = new Set(['masuk', 'keluar', 'pindah', 'opening', 'allstock']);
+
+function hasSensitiveStockMutation(patch: WarehousePatch): boolean {
+  const cols = patch.collections;
+  if (!cols) return false;
+  for (const name of ['masuk', 'keluar'] as const) {
+    const upserts = cols[name]?.upserts;
+    if (!Array.isArray(upserts)) continue;
+    for (const raw of upserts) {
+      if (!isPlainObject(raw)) continue;
+      if (
+        raw.dccExpectedStock !== undefined ||
+        raw.stockRemoval === true ||
+        typeof raw.sjApprovalDocument === 'string' ||
+        raw.ancanthoDone === true ||
+        /^Adjustment DCC |^CYCLE COUNT /i.test(String(raw.ket || ''))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Conservative server-side disjointness check for atomic auto-rebase inside the
+ * PostgreSQL FOR UPDATE lock. Returns true ONLY when incomingDelta touches 100%
+ * disjoint warehouses/records/metaMaps/scalars compared to interveningDelta and
+ * has no cross-record coupling (warehouse list edits, cutoff/mode changes, DCC
+ * adjustments, stock removals, or Surat Jalan approvals in the same warehouse).
+ */
+export function areDeltasDisjointForRebase(
+  intervening: WarehouseSnapshotDelta,
+  incoming: WarehouseSnapshotDelta
+): boolean {
+  if (
+    intervening.warehousesMeta !== undefined ||
+    incoming.warehousesMeta !== undefined ||
+    (Array.isArray(intervening.removedWarehouses) && intervening.removedWarehouses.length > 0) ||
+    (Array.isArray(incoming.removedWarehouses) && incoming.removedWarehouses.length > 0)
+  ) {
+    return false;
+  }
+
+  const intWhs = intervening.warehouses || {};
+  const inWhs = incoming.warehouses || {};
+
+  for (const [wid, inPatch] of Object.entries(inWhs)) {
+    const intPatch = intWhs[wid];
+    if (!intPatch) continue;
+
+    // 1. Scalar key overlap + cutoff/mode coupling with stock movements
+    const inScalars = inPatch.scalars || {};
+    const intScalars = intPatch.scalars || {};
+    for (const k of Object.keys(inScalars)) {
+      if (Object.prototype.hasOwnProperty.call(intScalars, k)) return false;
+    }
+    const inChangedStockMode =
+      Object.prototype.hasOwnProperty.call(inScalars, 'cutoff') ||
+      Object.prototype.hasOwnProperty.call(inScalars, 'mode');
+    const intChangedStockMode =
+      Object.prototype.hasOwnProperty.call(intScalars, 'cutoff') ||
+      Object.prototype.hasOwnProperty.call(intScalars, 'mode');
+    const inTouchesStock = Object.keys(inPatch.collections || {}).some((c) => REBASE_STOCK_COLLECTIONS.has(c));
+    const intTouchesStock = Object.keys(intPatch.collections || {}).some((c) => REBASE_STOCK_COLLECTIONS.has(c));
+    if ((inChangedStockMode && intTouchesStock) || (intChangedStockMode && inTouchesStock)) {
+      return false;
+    }
+
+    // 2. MetaMap key overlap (lokasiMeta / supplierMeta)
+    const inMaps = inPatch.metaMaps || {};
+    const intMaps = intPatch.metaMaps || {};
+    for (const [mapKey, inDiff] of Object.entries(inMaps)) {
+      const intDiff = intMaps[mapKey];
+      if (!intDiff) continue;
+      for (const entryKey of Object.keys(inDiff)) {
+        if (Object.prototype.hasOwnProperty.call(intDiff, entryKey)) return false;
+      }
+    }
+
+    // 3. Coupled workflows in the same warehouse must fall back to explicit 409 conflict
+    const inCols = inPatch.collections || {};
+    const intCols = intPatch.collections || {};
+    const inTouchesSj = Boolean(inCols.inboundRegister);
+    const intTouchesSj = Boolean(intCols.inboundRegister);
+    if (
+      (inTouchesSj && (intTouchesSj || Boolean(intCols.masuk))) ||
+      (intTouchesSj && Boolean(inCols.masuk))
+    ) {
+      return false;
+    }
+    if (
+      (hasSensitiveStockMutation(inPatch) && (intTouchesStock || intTouchesSj)) ||
+      (hasSensitiveStockMutation(intPatch) && (inTouchesStock || inTouchesSj))
+    ) {
+      return false;
+    }
+
+    // 4. Strict per-record key disjointness for every non-auditLogs collection
+    for (const [colKey, inColPatch] of Object.entries(inCols)) {
+      if (colKey === 'auditLogs') continue;
+      const intColPatch = intCols[colKey];
+      if (!intColPatch) continue;
+
+      const intKeys = new Set<string>();
+      for (const rem of intColPatch.removes || []) {
+        if (rem) intKeys.add(rem);
+      }
+      for (const item of intColPatch.upserts || []) {
+        const k = deltaRecordKey(colKey, item);
+        if (k) intKeys.add(k);
+      }
+      if (intKeys.size === 0) continue;
+
+      for (const rem of inColPatch.removes || []) {
+        if (rem && intKeys.has(rem)) return false;
+      }
+      for (const item of inColPatch.upserts || []) {
+        const k = deltaRecordKey(colKey, item);
+        if (!k || intKeys.has(k)) return false;
+      }
+    }
+  }
+
+  return true;
+}

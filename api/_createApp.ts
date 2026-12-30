@@ -25,6 +25,7 @@ import express, { type NextFunction, type Request, type RequestHandler, type Res
 import { z } from 'zod';
 import {
   applyWarehouseDelta,
+  areDeltasDisjointForRebase,
   computeSnapshotDelta,
   mergeSnapshotDeltas,
   stableStringify,
@@ -3299,21 +3300,7 @@ export function createApp(options?: CreateAppOptions) {
         const deltas = await readWarehouseDeltas(sinceRaw, meta.revision);
         const sequence = collectContiguousDeltas(deltas, sinceRaw, meta.revision);
         if (sequence && sequence.length > 0) {
-          let mergedDelta = mergeSnapshotDeltas(sequence);
-          if (effectiveRole === 'stockkeeper' && mergedDelta.warehouses) {
-            const cleanedWhs: Record<string, typeof mergedDelta.warehouses[string]> = {};
-            for (const [wid, wp] of Object.entries(mergedDelta.warehouses)) {
-              if (wp.collections && 'auditLogs' in wp.collections) {
-                const { auditLogs: _omitted, ...restCols } = wp.collections;
-                const nextWp = { ...wp, collections: restCols };
-                if (Object.keys(restCols).length === 0) delete nextWp.collections;
-                cleanedWhs[wid] = nextWp;
-              } else {
-                cleanedWhs[wid] = wp;
-              }
-            }
-            mergedDelta = { ...mergedDelta, warehouses: cleanedWhs };
-          }
+          const mergedDelta = redactDeltaForRole(mergeSnapshotDeltas(sequence), effectiveRole);
           res.json({
             changed: true,
             mode: 'delta',
@@ -3783,6 +3770,30 @@ export function createApp(options?: CreateAppOptions) {
     })
   );
 
+  function redactDeltaForRole(
+    delta: WarehouseSnapshotDelta,
+    effectiveRole: AppAuthRole
+  ): WarehouseSnapshotDelta {
+    if (effectiveRole !== 'stockkeeper' || !delta.warehouses) return delta;
+    const cleanedWhs: Record<string, typeof delta.warehouses[string]> = {};
+    for (const [wid, wp] of Object.entries(delta.warehouses)) {
+      if (wp.collections && 'auditLogs' in wp.collections) {
+        const { auditLogs: _omitted, ...restCols } = wp.collections;
+        const nextWp = { ...wp, collections: restCols };
+        if (Object.keys(restCols).length === 0) delete nextWp.collections;
+        if (nextWp.collections || nextWp.metaMaps || nextWp.scalars) {
+          cleanedWhs[wid] = nextWp;
+        }
+      } else {
+        cleanedWhs[wid] = wp;
+      }
+    }
+    const nextDelta: WarehouseSnapshotDelta = { ...delta };
+    if (Object.keys(cleanedWhs).length > 0) nextDelta.warehouses = cleanedWhs;
+    else delete nextDelta.warehouses;
+    return nextDelta;
+  }
+
   async function buildConflictResponsePayload(
     latestState: SharedWarehouseState,
     baseRevision: number,
@@ -3793,21 +3804,7 @@ export function createApp(options?: CreateAppOptions) {
       const deltas = await readWarehouseDeltas(baseRevision, latestState.revision);
       const sequence = collectContiguousDeltas(deltas, baseRevision, latestState.revision);
       if (sequence && sequence.length > 0) {
-        let mergedDelta = mergeSnapshotDeltas(sequence);
-        if (effectiveRole === 'stockkeeper' && mergedDelta.warehouses) {
-          const cleanedWhs: Record<string, typeof mergedDelta.warehouses[string]> = {};
-          for (const [wid, wp] of Object.entries(mergedDelta.warehouses)) {
-            if (wp.collections && 'auditLogs' in wp.collections) {
-              const { auditLogs: _omitted, ...restCols } = wp.collections;
-              const nextWp = { ...wp, collections: restCols };
-              if (Object.keys(restCols).length === 0) delete nextWp.collections;
-              cleanedWhs[wid] = nextWp;
-            } else {
-              cleanedWhs[wid] = wp;
-            }
-          }
-          mergedDelta = { ...mergedDelta, warehouses: cleanedWhs };
-        }
+        const mergedDelta = redactDeltaForRole(mergeSnapshotDeltas(sequence), effectiveRole);
         return {
           conflict: true,
           mode: 'delta',
@@ -4191,12 +4188,6 @@ export function createApp(options?: CreateAppOptions) {
 
       const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
       const effectiveRole = resolveRequestRole(authState.session, pinSession);
-      if (req.method === 'GET' && req.query.devices === '1') {
-        res.set('Cache-Control','private, no-store');
-        if (effectiveRole !== 'super_admin') { res.sendStatus(403); return; }
-        res.json({devices:await deviceReport()});
-        return;
-      }
       if (req.get('X-Sync-Device') && getStorageMode()==='postgres')
         void recordDevice(req.get('X-Sync-Device'),authState.session?.sub || 'operator',effectiveRole).catch(()=>{});
 
@@ -4230,22 +4221,47 @@ export function createApp(options?: CreateAppOptions) {
       }
 
       if (hasPostgresConfig()) {
-        let prepError: { status: number; error: string } | null = null;
+        const commitCtx: {
+          prepError: { status: number; error: string } | null;
+          rebasedServerDelta: WarehouseSnapshotDelta | null;
+          committedDeltaForClient: WarehouseSnapshotDelta | null;
+        } = {
+          prepError: null,
+          rebasedServerDelta: null,
+          committedDeltaForClient: null,
+        };
+        const canRebaseRequest = bodyData.mode === 'delta' && !forceOverwrite && baseRevision > 0;
         const casOutcome = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
           'sgp:warehouse:state',
           'sgp:warehouse:deltas',
           baseRevision,
           forceOverwrite,
-          (lockedRaw) => {
+          (lockedRaw, rebaseCtx) => {
             const lockedState = sanitizeWarehouseState(lockedRaw);
+            if (rebaseCtx?.isRebase) {
+              if (bodyData.mode !== 'delta') return { conflict: true };
+              const sequence = collectContiguousDeltas(
+                rebaseCtx.interveningEntries,
+                rebaseCtx.expectedRevision,
+                rebaseCtx.currentRevision
+              );
+              if (!sequence || sequence.length === 0) return { conflict: true };
+              const mergedIntervening = mergeSnapshotDeltas(sequence);
+              const incomingDelta = bodyData.delta as WarehouseSnapshotDelta;
+              if (!areDeltasDisjointForRebase(mergedIntervening, incomingDelta)) {
+                return { conflict: true };
+              }
+              commitCtx.rebasedServerDelta = mergedIntervening;
+            }
             const prep = prepareNextStateAndDelta(lockedState, bodyData, effectiveRole, actorEmail, nowMs);
             if ('error' in prep) {
-              prepError = { status: prep.status, error: prep.error };
+              commitCtx.prepError = { status: prep.status, error: prep.error };
               return { conflict: true };
             }
             if (!('nextState' in prep)) {
               return { noop: true };
             }
+            commitCtx.committedDeltaForClient = prep.deltaEntry.delta;
             return {
               nextState: prep.nextState,
               deltaEntry: prep.deltaEntry,
@@ -4253,12 +4269,15 @@ export function createApp(options?: CreateAppOptions) {
             };
           },
           undefined,
-          { clientMutationId: bodyData.clientMutationId }
+          {
+            clientMutationId: bodyData.clientMutationId,
+            allowRebase: canRebaseRequest,
+            maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
+          }
         );
 
-        if (prepError) {
-          const errVal = prepError as { status: number; error: string };
-          res.status(errVal.status).json({ error: errVal.error });
+        if (commitCtx.prepError) {
+          res.status(commitCtx.prepError.status).json({ error: commitCtx.prepError.error });
           return;
         }
 
@@ -4295,6 +4314,9 @@ export function createApp(options?: CreateAppOptions) {
           res.json({
             ok: true,
             noop: true,
+            ...(casOutcome.rebased && commitCtx.rebasedServerDelta
+              ? { rebased: true, serverDelta: redactDeltaForRole(commitCtx.rebasedServerDelta, effectiveRole) }
+              : {}),
             revision: unchanged.revision,
             updatedAt: unchanged.updatedAt,
             updatedBy: unchanged.updatedBy,
@@ -4310,6 +4332,12 @@ export function createApp(options?: CreateAppOptions) {
         await publishWarehouseRevision(casOutcome.nextState.revision);
         res.json({
           ok: true,
+          ...(casOutcome.rebased && commitCtx.rebasedServerDelta
+            ? { rebased: true, serverDelta: redactDeltaForRole(commitCtx.rebasedServerDelta, effectiveRole) }
+            : {}),
+          ...(bodyData.mode === 'delta' && commitCtx.committedDeltaForClient
+            ? { committedDelta: redactDeltaForRole(commitCtx.committedDeltaForClient, effectiveRole) }
+            : {}),
           revision: casOutcome.nextState.revision,
           updatedAt: casOutcome.nextState.updatedAt,
           updatedBy: casOutcome.nextState.updatedBy,
@@ -4351,9 +4379,28 @@ export function createApp(options?: CreateAppOptions) {
             return { status: preAuth.status, body: { error: preAuth.error } };
           }
         }
+        let rebasedServerDelta: WarehouseSnapshotDelta | null = null;
         if (!forceOverwrite && currentState.revision > 0 && baseRevision < currentState.revision) {
-          const conflictBody = await buildConflictResponsePayload(currentState, baseRevision, effectiveRole, storageMode);
-          return { status: 409, body: conflictBody };
+          let canRebase = false;
+          if (
+            bodyData.mode === 'delta' &&
+            baseRevision > 0 &&
+            currentState.revision - baseRevision <= MAX_DELTA_LOG_ENTRIES
+          ) {
+            const deltas = await readWarehouseDeltas(baseRevision, currentState.revision);
+            const sequence = collectContiguousDeltas(deltas, baseRevision, currentState.revision);
+            if (sequence && sequence.length > 0) {
+              const mergedIntervening = mergeSnapshotDeltas(sequence);
+              if (areDeltasDisjointForRebase(mergedIntervening, bodyData.delta as WarehouseSnapshotDelta)) {
+                rebasedServerDelta = mergedIntervening;
+                canRebase = true;
+              }
+            }
+          }
+          if (!canRebase) {
+            const conflictBody = await buildConflictResponsePayload(currentState, baseRevision, effectiveRole, storageMode);
+            return { status: 409, body: conflictBody };
+          }
         }
         const prep = prepareNextStateAndDelta(currentState, bodyData, effectiveRole, actorEmail, nowMs);
         if ('error' in prep) {
@@ -4365,6 +4412,9 @@ export function createApp(options?: CreateAppOptions) {
             body: {
               ok: true,
               noop: true,
+              ...(rebasedServerDelta
+                ? { rebased: true, serverDelta: redactDeltaForRole(rebasedServerDelta, effectiveRole) }
+                : {}),
               revision: currentState.revision,
               updatedAt: currentState.updatedAt,
               updatedBy: currentState.updatedBy,
@@ -4390,6 +4440,12 @@ export function createApp(options?: CreateAppOptions) {
           status: 200,
           body: {
             ok: true,
+            ...(rebasedServerDelta
+              ? { rebased: true, serverDelta: redactDeltaForRole(rebasedServerDelta, effectiveRole) }
+              : {}),
+            ...(bodyData.mode === 'delta'
+              ? { committedDelta: redactDeltaForRole(prep.deltaEntry.delta, effectiveRole) }
+              : {}),
             revision: prep.nextState.revision,
             updatedAt: prep.nextState.updatedAt,
             updatedBy: prep.nextState.updatedBy,

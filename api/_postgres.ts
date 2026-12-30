@@ -472,10 +472,18 @@ export interface PgCasDeltaDecision<TState, TDeltaEntry> {
   maxDeltaEntries?: number;
 }
 
+export interface PgCasRebaseContext<TDeltaEntry> {
+  isRebase: boolean;
+  expectedRevision: number;
+  currentRevision: number;
+  interveningEntries: TDeltaEntry[];
+}
+
 export interface PgCasDeltaOutcome<TState> {
   ok: boolean;
   conflict: boolean;
   noop?: boolean;
+  rebased?: boolean;
   idempotentReplay?: boolean;
   idempotentMeta?: { revision: number; updatedAt: number; updatedBy: string };
   latestState: TState | null;
@@ -490,9 +498,12 @@ export async function pgCasWarehouseStateWithDelta<
   deltasKey: string,
   expectedRevision: number,
   forceOverwrite: boolean,
-  decideNext: (currentState: TState | null) => PgCasDeltaDecision<TState, TDeltaEntry>,
+  decideNext: (
+    currentState: TState | null,
+    rebaseCtx?: PgCasRebaseContext<TDeltaEntry>
+  ) => PgCasDeltaDecision<TState, TDeltaEntry>,
   beforeCommit?: (client: PoolClient) => Promise<void>,
-  options?: { clientMutationId?: string }
+  options?: { clientMutationId?: string; allowRebase?: boolean; maxDeltaEntries?: number }
 ): Promise<PgCasDeltaOutcome<TState>> {
   const pool = getPool();
   if (!pool) return { ok: false, conflict: false, latestState: null };
@@ -555,18 +566,53 @@ export async function pgCasWarehouseStateWithDelta<
       }
     }
 
-    if (!forceOverwrite && currentRevision > 0 && expectedRevision < currentRevision) {
-      await client.query('ROLLBACK');
-      inTx = false;
-      return { ok: false, conflict: true, latestState: currentState };
-    }
+    let rebaseCtx: PgCasRebaseContext<TDeltaEntry> = {
+      isRebase: false,
+      expectedRevision,
+      currentRevision,
+      interveningEntries: [],
+    };
+
     if (!forceOverwrite && currentRevision !== expectedRevision) {
-      await client.query('ROLLBACK');
-      inTx = false;
-      return { ok: false, conflict: true, latestState: currentState };
+      const maxRebaseWindow = Math.max(1, options?.maxDeltaEntries || 300);
+      const canTryRebase =
+        Boolean(options?.allowRebase) &&
+        expectedRevision > 0 &&
+        currentRevision > expectedRevision &&
+        currentRevision - expectedRevision <= maxRebaseWindow;
+
+      if (!canTryRebase) {
+        await client.query('ROLLBACK');
+        inTx = false;
+        return { ok: false, conflict: true, latestState: currentState };
+      }
+
+      // Read intervening deltas inside the same FOR UPDATE lock so rebase is strictly atomic.
+      const deltaRes = await client.query<{ entry: unknown }>(
+        `SELECT delta.entry
+         FROM sgp_store AS store
+         CROSS JOIN LATERAL jsonb_array_elements(
+           CASE WHEN jsonb_typeof(store.value) = 'array' THEN store.value ELSE '[]'::jsonb END
+         ) AS delta(entry)
+         WHERE store.key = $1
+           AND jsonb_typeof(delta.entry->'revision') = 'number'
+           AND delta.entry->'revision' > to_jsonb($2::bigint)
+           AND delta.entry->'revision' <= to_jsonb($3::bigint)`,
+        [deltasKey, expectedRevision, currentRevision]
+      );
+      const interveningEntries = deltaRes.rows
+        .map((r) => parseJsonColumn<TDeltaEntry>(r.entry))
+        .filter((e): e is TDeltaEntry => Boolean(e));
+
+      rebaseCtx = {
+        isRebase: true,
+        expectedRevision,
+        currentRevision,
+        interveningEntries,
+      };
     }
 
-    const decision = decideNext(currentState);
+    const decision = decideNext(currentState, rebaseCtx);
     if (decision.conflict) {
       await client.query('ROLLBACK');
       inTx = false;
@@ -575,7 +621,14 @@ export async function pgCasWarehouseStateWithDelta<
     if (decision.noop || !decision.nextState) {
       await client.query('ROLLBACK');
       inTx = false;
-      return { ok: true, conflict: false, noop: true, latestState: currentState, nextState: currentState || undefined };
+      return {
+        ok: true,
+        conflict: false,
+        noop: true,
+        rebased: rebaseCtx.isRebase,
+        latestState: currentState,
+        nextState: currentState || undefined,
+      };
     }
 
     const nextState = decision.nextState;
@@ -647,7 +700,7 @@ export async function pgCasWarehouseStateWithDelta<
     }
     await client.query('COMMIT');
     inTx = false;
-    return { ok: true, conflict: false, latestState: nextState, nextState };
+    return { ok: true, conflict: false, rebased: rebaseCtx.isRebase, latestState: nextState, nextState };
   } catch (err) {
     if (inTx) {
       await client.query('ROLLBACK').catch(() => {});

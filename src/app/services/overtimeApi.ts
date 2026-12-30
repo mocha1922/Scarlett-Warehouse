@@ -1,5 +1,5 @@
 import { registerUiCacheClearer } from '../../cloudBridge.ts';
-import { isWarehouseLiveConnected } from '../../warehouseLive.ts';
+import { hasWarehouseLiveToken, isWarehouseLiveConnected } from '../../warehouseLive.ts';
 import {
   broadcastLocalOvertimeRevision,
   hasRevisionChannel,
@@ -438,13 +438,14 @@ export function startOvertimeLiveWatcher(opts: {
     }
   };
 
-  const connect = () => {
+  let bootGraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const openSecondaryStream = () => {
     if (stopped || document.hidden || navigator.onLine === false) return;
-    // Reuse unified /api/warehouse/live/:channel SSE stream when already connected (avoids opening a 2nd SSE connection!).
-    if (isWarehouseLiveConnected()) {
+    if (isWarehouseLiveConnected() || hasWarehouseLiveToken()) {
       closeSource();
       stopFallback();
-      opts.onStatus?.(true);
+      opts.onStatus?.(isWarehouseLiveConnected());
       return;
     }
     if (!opts.liveEnabled || !opts.liveChannel || typeof EventSource === 'undefined') {
@@ -481,8 +482,42 @@ export function startOvertimeLiveWatcher(opts: {
     };
   };
 
+  const connect = () => {
+    if (stopped || document.hidden || navigator.onLine === false) return;
+    // Reuse unified /api/warehouse/live/:channel SSE stream whenever it is connected OR configured (token present).
+    // The unified stream already listens on scarlett_domain_revision and dispatches scarlett:domain-sync,
+    // so opening a second /api/overtime/live/:channel SSE stream wastes a Neon LISTEN connection & Vercel invocation!
+    if (isWarehouseLiveConnected() || hasWarehouseLiveToken()) {
+      if (bootGraceTimer) { clearTimeout(bootGraceTimer); bootGraceTimer = null; }
+      closeSource();
+      stopFallback();
+      opts.onStatus?.(isWarehouseLiveConnected());
+      return;
+    }
+    // Give the main warehouse state bootstrap a short grace window (800ms) to receive X-Warehouse-Live before opening a secondary stream.
+    if (!bootGraceTimer && !source && opts.liveEnabled && opts.liveChannel && typeof EventSource !== 'undefined') {
+      bootGraceTimer = setTimeout(() => {
+        bootGraceTimer = null;
+        openSecondaryStream();
+      }, 800);
+      return;
+    }
+    openSecondaryStream();
+  };
+
+  const onLiveStatus = () => {
+    if (stopped) return;
+    if (isWarehouseLiveConnected() || hasWarehouseLiveToken()) {
+      if (bootGraceTimer) { clearTimeout(bootGraceTimer); bootGraceTimer = null; }
+      closeSource();
+      stopFallback();
+      opts.onStatus?.(isWarehouseLiveConnected());
+    }
+  };
+
   const onVisibility = () => {
     if (document.hidden) {
+      if (bootGraceTimer) { clearTimeout(bootGraceTimer); bootGraceTimer = null; }
       closeSource();
       stopFallback();
     } else {
@@ -491,6 +526,7 @@ export function startOvertimeLiveWatcher(opts: {
     }
   };
 
+  window.addEventListener('scarlett:live-status', onLiveStatus);
   document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('online', connect);
   connect();
@@ -499,8 +535,10 @@ export function startOvertimeLiveWatcher(opts: {
     stopped = true;
     unsubShared();
     window.removeEventListener('scarlett:domain-sync', onDomainSync);
+    window.removeEventListener('scarlett:live-status', onLiveStatus);
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('online', connect);
+    if (bootGraceTimer) clearTimeout(bootGraceTimer);
     if (retryTimer) clearTimeout(retryTimer);
     if (debounceTimer) clearTimeout(debounceTimer);
     stopFallback();

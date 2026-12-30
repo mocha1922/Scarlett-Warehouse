@@ -554,17 +554,24 @@ export function reconcileMutationsAndAuditLogs(
           );
         }
       } else {
-        // Strictly enforce immutable created_at / created_by / tx_at
+        const prevDel = Boolean(prevItem.deleted_at);
+        const nextDel = Boolean(it.deleted_at);
+        const contentChanged = stripMetaForEquality(prevItem) !== stripMetaForEquality(it);
+
+        // CRITICAL: Never mutate/backfill untouched legacy rows in read-only or other collections
+        // (e.g., master, opening, allstock, inboundRegister, defect, cycleCounts) during a write.
+        // Backfilling untouched records creates phantom diffs that trigger 403 RBAC errors for Stockkeeper/Admin!
+        if (!contentChanged && prevDel === nextDel) {
+          return;
+        }
+
+        // Strictly enforce immutable created_at / created_by / tx_at on mutated records only
         if (prevItem.created_at) it.created_at = prevItem.created_at;
         else if (!it.created_at) it.created_at = prevItem.tx_at || nowStr;
         if (prevItem.created_by) it.created_by = prevItem.created_by;
         else if (!it.created_by) it.created_by = prevItem.by || actor;
         if (prevItem.tx_at) it.tx_at = prevItem.tx_at;
         else if (!it.tx_at) it.tx_at = it.created_at;
-
-        const prevDel = Boolean(prevItem.deleted_at);
-        const nextDel = Boolean(it.deleted_at);
-        const contentChanged = stripMetaForEquality(prevItem) !== stripMetaForEquality(it);
 
         if (!prevDel && nextDel) {
           if (!it.deleted_by) it.deleted_by = actor;
@@ -627,10 +634,6 @@ export function reconcileMutationsAndAuditLogs(
               })
             );
           }
-        } else {
-          // Ensure updated_at / updated_by exist
-          if (!it.updated_at) it.updated_at = prevItem.updated_at || it.created_at;
-          if (!it.updated_by) it.updated_by = prevItem.updated_by || it.created_by;
         }
       }
     });
@@ -656,10 +659,11 @@ export function reconcileMutationsAndAuditLogs(
     });
   });
 
-  // Maintain lokasiMeta
+  // Maintain lokasiMeta ONLY for newly added or removed locations (never backfill untouched legacy locations!)
   const prevLokSet = new Set<string>((Array.isArray(prev.lokasi) ? prev.lokasi : []).map((l: any) => normLoc(l)).filter(Boolean));
   const nextLokSet = new Set<string>((Array.isArray(nextWh.lokasi) ? nextWh.lokasi : []).map((l: any) => normLoc(l)).filter(Boolean));
   nextLokSet.forEach((locKey) => {
+    if (prevLokSet.has(locKey)) return;
     const curMeta = nextWh.lokasiMeta[locKey];
     if (!curMeta) {
       nextWh.lokasiMeta[locKey] = {
@@ -674,7 +678,7 @@ export function reconcileMutationsAndAuditLogs(
       curMeta.updated_at = nowStr;
       curMeta.updated_by = actor;
     }
-    if (!prevLokSet.has(locKey) && !hasExplicitBatchLog && !alreadyLoggedEntityKeys.has(`MASTER_LOKASI:${locKey}`)) {
+    if (!hasExplicitBatchLog && !alreadyLoggedEntityKeys.has(`MASTER_LOKASI:${locKey}`)) {
       nextWh.auditLogs.unshift(
         createAuditLogEntry({
           warehouseId: wid,
@@ -723,11 +727,12 @@ export function reconcileMutationsAndAuditLogs(
     }
   });
 
-  // Maintain supplierMeta
+  // Maintain supplierMeta ONLY for newly added or removed suppliers (never backfill untouched legacy suppliers!)
   const normSup = (s: any) => String(s || '').trim().toUpperCase().replace(/\s+/g, ' ');
   const prevSupSet = new Set<string>((Array.isArray(prev.suppliers) ? prev.suppliers : []).map(normSup).filter(Boolean));
   const nextSupSet = new Set<string>((Array.isArray(nextWh.suppliers) ? nextWh.suppliers : []).map(normSup).filter(Boolean));
   nextSupSet.forEach((supKey) => {
+    if (prevSupSet.has(supKey)) return;
     const curMeta = nextWh.supplierMeta[supKey];
     if (!curMeta) {
       nextWh.supplierMeta[supKey] = {
@@ -742,7 +747,7 @@ export function reconcileMutationsAndAuditLogs(
       curMeta.updated_at = nowStr;
       curMeta.updated_by = actor;
     }
-    if (!prevSupSet.has(supKey) && !hasExplicitBatchLog && !alreadyLoggedEntityKeys.has(`SUPPLIER:${supKey}`)) {
+    if (!hasExplicitBatchLog && !alreadyLoggedEntityKeys.has(`SUPPLIER:${supKey}`)) {
       nextWh.auditLogs.unshift(
         createAuditLogEntry({
           warehouseId: wid,

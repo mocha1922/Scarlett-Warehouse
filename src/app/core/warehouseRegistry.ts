@@ -302,6 +302,145 @@ export function saveSyncPersistence(saveBase?: boolean) {
   updateSyncStatusUI();
 }
 
+function normalizeWarehouseForSyncBase(rawWh: any) {
+  var wh = Object.assign(defaultWhData(), rawWh || {});
+  if (Array.isArray(wh.suppliers)) {
+    wh.suppliers = wh.suppliers.map(function (s: any) { return String(s || '').trim(); }).filter(Boolean);
+  }
+  if (Array.isArray(wh.inboundRegister)) {
+    wh.inboundRegister = migrateLegacySuratJalanList(wh.inboundRegister);
+  }
+  return wh;
+}
+
+function normalizeSnapshotForSyncBase(snap: any) {
+  if (!snap || !snap.warehouses || typeof snap.warehouses !== 'object') return snap;
+  var normWhs: Record<string, any> = {};
+  Object.keys(snap.warehouses).forEach(function (wid) {
+    normWhs[wid] = normalizeWarehouseForSyncBase(snap.warehouses[wid]);
+  });
+  return {
+    warehousesMeta: Array.isArray(snap.warehousesMeta) ? snap.warehousesMeta : [],
+    warehouses: normWhs,
+  };
+}
+
+function filterDeltaToHydratedWarehouses(delta: any, allowedIds: Set<string> | null) {
+  if (!delta || typeof delta !== 'object') return delta;
+  if (!allowedIds || !delta.warehouses || typeof delta.warehouses !== 'object') return delta;
+  var filteredWhs: Record<string, any> = {};
+  Object.keys(delta.warehouses).forEach(function (wid) {
+    if (allowedIds.has(wid)) filteredWhs[wid] = delta.warehouses[wid];
+  });
+  var out: Record<string, any> = {};
+  if (delta.warehousesMeta) out.warehousesMeta = delta.warehousesMeta;
+  if (delta.removedWarehouses) out.removedWarehouses = delta.removedWarehouses;
+  if (Object.keys(filteredWhs).length > 0) out.warehouses = filteredWhs;
+  return out;
+}
+
+function restoreBaseAuditLogsForStockkeeper(targetSnap: any, baseSnap: any) {
+  if (!targetSnap?.warehouses || !baseSnap?.warehouses) return targetSnap;
+  Object.keys(targetSnap.warehouses).forEach(function (wid) {
+    var baseLogs = baseSnap.warehouses[wid]?.auditLogs;
+    if (Array.isArray(baseLogs) && baseLogs.length > 0 && targetSnap.warehouses[wid]) {
+      targetSnap.warehouses[wid] = Object.assign({}, targetSnap.warehouses[wid], {
+        auditLogs: cloneJsonSafe(baseLogs),
+      });
+    }
+  });
+  return targetSnap;
+}
+
+function stripAuditMetaOnly(rec: any) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return rec;
+  var out: Record<string, unknown> = {};
+  Object.keys(rec).forEach(function (k) {
+    if (k === 'created_at' || k === 'created_by' || k === 'updated_at' || k === 'updated_by' || k === 'tx_at') return;
+    out[k] = rec[k];
+  });
+  return out;
+}
+
+/**
+ * Self-heals phantom audit-metadata backfill noise left in local storage by older builds
+ * on collections/metaMaps that the active role cannot edit. Never drops real business edits:
+ * only prunes a forbidden collection or metaMap if 100% of business fields still match baseSnap.
+ */
+function prunePhantomBackfillNoise(role: string, baseSnap: any, outboundSnap: any) {
+  if (role === 'super_admin' || !baseSnap?.warehouses || !outboundSnap?.warehouses) return outboundSnap;
+  var forbiddenCols =
+    role === 'stockkeeper'
+      ? ['master', 'opening', 'allstock', 'defect', 'inboundRegister']
+      : ['master', 'opening', 'allstock', 'defect', 'cycleCounts'];
+  var nextWhs: Record<string, any> = {};
+  Object.keys(outboundSnap.warehouses).forEach(function (wid) {
+    var localWh = outboundSnap.warehouses[wid];
+    var baseWh = baseSnap.warehouses[wid];
+    if (!localWh || !baseWh || typeof localWh !== 'object' || typeof baseWh !== 'object') {
+      nextWhs[wid] = localWh;
+      return;
+    }
+    var wh = Object.assign({}, localWh);
+    forbiddenCols.forEach(function (col) {
+      var bArr = Array.isArray(baseWh[col]) ? baseWh[col] : [];
+      var lArr = Array.isArray(wh[col]) ? wh[col] : [];
+      if (bArr.length !== lArr.length || stableStringify(bArr) === stableStringify(lArr)) return;
+      var bMap = new Map<string, any>();
+      bArr.forEach(function (r: any) {
+        var k = clientDeltaRecordKey(col, r);
+        if (k) bMap.set(k, r);
+      });
+      var onlyMetaNoise = lArr.every(function (r: any) {
+        var k = clientDeltaRecordKey(col, r);
+        var bRec = k ? bMap.get(k) : undefined;
+        return Boolean(bRec) && stableStringify(stripAuditMetaOnly(r)) === stableStringify(stripAuditMetaOnly(bRec));
+      });
+      if (onlyMetaNoise) {
+        wh[col] = cloneJsonSafe(bArr);
+      }
+    });
+    if (stableStringify(baseWh.lokasi || []) === stableStringify(wh.lokasi || [])) {
+      var bLokMeta = baseWh.lokasiMeta && typeof baseWh.lokasiMeta === 'object' ? baseWh.lokasiMeta : {};
+      var lLokMeta = wh.lokasiMeta && typeof wh.lokasiMeta === 'object' ? wh.lokasiMeta : {};
+      if (stableStringify(bLokMeta) !== stableStringify(lLokMeta)) {
+        var baseLokSet = new Set((Array.isArray(baseWh.lokasi) ? baseWh.lokasi : []).map(normLoc).filter(Boolean));
+        var allKnown = Object.keys(lLokMeta).every(function (k) {
+          return Object.prototype.hasOwnProperty.call(bLokMeta, k) || baseLokSet.has(normLoc(k));
+        });
+        var existingUnchanged = Object.keys(bLokMeta).every(function (k) {
+          return stableStringify(bLokMeta[k]) === stableStringify(lLokMeta[k]);
+        });
+        if (allKnown && existingUnchanged) {
+          wh.lokasiMeta = cloneJsonSafe(bLokMeta);
+        }
+      }
+    }
+    if (role === 'stockkeeper' && stableStringify(baseWh.suppliers || []) === stableStringify(wh.suppliers || [])) {
+      var bSupMeta = baseWh.supplierMeta && typeof baseWh.supplierMeta === 'object' ? baseWh.supplierMeta : {};
+      var lSupMeta = wh.supplierMeta && typeof wh.supplierMeta === 'object' ? wh.supplierMeta : {};
+      if (stableStringify(bSupMeta) !== stableStringify(lSupMeta)) {
+        var baseSupSet = new Set(
+          (Array.isArray(baseWh.suppliers) ? baseWh.suppliers : [])
+            .map(function (s: any) { return String(s || '').trim().toUpperCase().replace(/\s+/g, ' '); })
+            .filter(Boolean)
+        );
+        var allSupKnown = Object.keys(lSupMeta).every(function (k) {
+          return Object.prototype.hasOwnProperty.call(bSupMeta, k) || baseSupSet.has(String(k || '').trim().toUpperCase().replace(/\s+/g, ' '));
+        });
+        var existingSupUnchanged = Object.keys(bSupMeta).every(function (k) {
+          return stableStringify(bSupMeta[k]) === stableStringify(lSupMeta[k]);
+        });
+        if (allSupKnown && existingSupUnchanged) {
+          wh.supplierMeta = cloneJsonSafe(bSupMeta);
+        }
+      }
+    }
+    nextWhs[wid] = wh;
+  });
+  return { warehousesMeta: outboundSnap.warehousesMeta, warehouses: nextWhs };
+}
+
 export function cloneJsonSafe(val) {
   try {
     return JSON.parse(JSON.stringify(val));
@@ -489,8 +628,9 @@ export function applySharedStateLocally(remote, serverBase?: any) {
   appState.stokDataVersion += 1;
   window.__sgpCloud?.warehouse?.invalidateQueryCaches?.();
   if (serverBase) {
-    appState.sharedSyncState.lastSyncedSnapshot = serverBase;
-    safeSet(SYNC_BASE_KEY, serverBase);
+    var normalizedServerBase = normalizeSnapshotForSyncBase(serverBase);
+    appState.sharedSyncState.lastSyncedSnapshot = normalizedServerBase;
+    safeSet(SYNC_BASE_KEY, normalizedServerBase);
   }
   saveSyncPersistence(!serverBase);
 }
@@ -1291,7 +1431,11 @@ export async function pushSharedWarehouseState(
       outboundSnap = { warehousesMeta: outboundSnap.warehousesMeta, warehouses: filteredOutboundWhs };
     }
     // Exclude audit history from both sides so a Stockkeeper save does not request audit deletions.
-    var deltaBase = canDelta && isServerStockkeeper ? stripAuditLogsFromSnapshot(baseSnap) : baseSnap;
+    var normalizedBaseSnap = canDelta ? normalizeSnapshotForSyncBase(baseSnap) : baseSnap;
+    if (canDelta && normalizedBaseSnap) {
+      outboundSnap = prunePhantomBackfillNoise(getEffectiveRole(), normalizedBaseSnap, outboundSnap);
+    }
+    var deltaBase = canDelta && isServerStockkeeper ? stripAuditLogsFromSnapshot(normalizedBaseSnap) : normalizedBaseSnap;
     var deltaPayload = canDelta ? computeClientSnapshotDelta(deltaBase, outboundSnap) : null;
 
     if (canDelta && deltaPayload && Object.keys(deltaPayload).length === 0) {
@@ -1336,8 +1480,86 @@ export async function pushSharedWarehouseState(
     if (res && res.ok) {
       appState.sharedSyncState.initialCloudLoaded = true;
       appState.sharedSyncState.revision = Number(res.revision || 0);
-      appState.sharedSyncState.snapshot = cloneJsonSafe(outboundSnap);
-      appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
+      var hydratedAllowSet =
+        appState.sharedSyncState.partialWarehouses && Array.isArray(appState.sharedSyncState.hydratedWarehouseIds)
+          ? new Set<string>(appState.sharedSyncState.hydratedWarehouseIds)
+          : null;
+      var syncedBase: any = cloneJsonSafe(outboundSnap);
+      if (isServerStockkeeper && baseSnap) {
+        syncedBase = restoreBaseAuditLogsForStockkeeper(syncedBase, baseSnap);
+      }
+      var rebasedDelta =
+        res.rebased && res.serverDelta
+          ? filterDeltaToHydratedWarehouses(res.serverDelta, hydratedAllowSet)
+          : null;
+      var committedDelta =
+        res.committedDelta
+          ? filterDeltaToHydratedWarehouses(res.committedDelta, hydratedAllowSet)
+          : null;
+
+      if (rebasedDelta && Object.keys(rebasedDelta).length > 0) {
+        syncedBase = applyClientSnapshotDelta(syncedBase.warehousesMeta, syncedBase.warehouses, rebasedDelta);
+      }
+      if (committedDelta && Object.keys(committedDelta).length > 0) {
+        syncedBase = applyClientSnapshotDelta(syncedBase.warehousesMeta, syncedBase.warehouses, committedDelta);
+      }
+      syncedBase = normalizeSnapshotForSyncBase(syncedBase);
+
+      var shouldRenderAfterCommit = false;
+      if (!appState.sharedSyncState.dirty) {
+        // Apply server-rebased remote changes + authoritative server-stamped timestamps into local cache
+        // so writer & PostgreSQL remain 100% byte-for-byte identical after every save!
+        var touchedCommitWids = new Set<string>([
+          ...Object.keys((rebasedDelta && rebasedDelta.warehouses) || {}),
+          ...Object.keys((committedDelta && committedDelta.warehouses) || {}),
+        ]);
+        if (touchedCommitWids.size > 0) {
+          var currentLocalForStamp = buildHydratedSnapshotFromLocal();
+          var nextLocalForStamp: any = currentLocalForStamp;
+          if (rebasedDelta && Object.keys(rebasedDelta).length > 0) {
+            nextLocalForStamp = applyClientSnapshotDelta(
+              nextLocalForStamp.warehousesMeta,
+              nextLocalForStamp.warehouses,
+              rebasedDelta
+            );
+            shouldRenderAfterCommit = true;
+          }
+          if (committedDelta && Object.keys(committedDelta).length > 0) {
+            nextLocalForStamp = applyClientSnapshotDelta(
+              nextLocalForStamp.warehousesMeta,
+              nextLocalForStamp.warehouses,
+              committedDelta
+            );
+          }
+          touchedCommitWids.forEach(function (twid) {
+            if (hydratedAllowSet && !hydratedAllowSet.has(twid)) return;
+            if (nextLocalForStamp.warehouses && nextLocalForStamp.warehouses[twid]) {
+              writeWarehouseData(twid, Object.assign(defaultWhData(), nextLocalForStamp.warehouses[twid]), true);
+            }
+          });
+        }
+      } else if (rebasedDelta && Object.keys(rebasedDelta).length > 0) {
+        // User made a new edit while this PUT was in flight: safely merge non-conflicting remote changes without touching the new edit!
+        var midFlightLocal = buildHydratedSnapshotFromLocal();
+        var safeRemoteUpdate = independentChanges(outboundSnap, midFlightLocal, rebasedDelta);
+        if (safeRemoteUpdate && Object.keys(safeRemoteUpdate.safe.warehouses || {}).length > 0) {
+          var appliedMid = applyClientSnapshotDelta(
+            midFlightLocal.warehousesMeta,
+            midFlightLocal.warehouses,
+            safeRemoteUpdate.safe
+          );
+          Object.keys(safeRemoteUpdate.safe.warehouses).forEach(function (twid) {
+            if (hydratedAllowSet && !hydratedAllowSet.has(twid)) return;
+            if (appliedMid.warehouses && appliedMid.warehouses[twid]) {
+              writeWarehouseData(twid, Object.assign(defaultWhData(), appliedMid.warehouses[twid]), true);
+            }
+          });
+          shouldRenderAfterCommit = true;
+        }
+      }
+
+      appState.sharedSyncState.snapshot = syncedBase;
+      appState.sharedSyncState.lastSyncedSnapshot = syncedBase;
       appState.sharedSyncState.pending = appState.sharedSyncState.dirty;
       if (!appState.sharedSyncState.dirty && appState.sharedSyncState.pendingMutationId === sentMutationId) {
         appState.sharedSyncState.pendingMutationId = '';
@@ -1356,6 +1578,9 @@ export async function pushSharedWarehouseState(
         : (appState.sharedSyncState.storageMode === 'postgres' ? 'Neon PostgreSQL' : 'server');
       saveSyncPersistence(true);
       refreshRealtimeSubscription();
+      if (shouldRenderAfterCommit) {
+        triggerRenderOrDefer();
+      }
       // If server confirmed an idempotent replay while newer revisions already exist, catch up immediately.
       if (res.idempotentReplay && typeof res.latestRevision === 'number' && res.latestRevision > appState.sharedSyncState.revision) {
         liveRevision = Math.max(liveRevision, res.latestRevision);
@@ -1423,12 +1648,35 @@ export async function pushSharedWarehouseState(
           auditLogsMeta: err.auditLogsMeta,
         };
       }
+      if (!remoteLatest && isDeltaConflict && window.__sgpCloud?.warehouse?.getState) {
+        // Fallback when local conflict base is missing/corrupted: fetch fresh full server snapshot instead of retrying blindly.
+        try {
+          var fullFallback = await window.__sgpCloud.warehouse.getState(null, appState.appAuthToken || null);
+          if (fullFallback && Array.isArray(fullFallback.warehousesMeta) && fullFallback.warehouses) {
+            remoteLatest = fullFallback;
+          }
+        } catch {
+          /* fall through to retry */
+        }
+      }
       if (!remoteLatest) {
         appState.sharedSyncState.pending = true;
         appState.sharedSyncState.dirty = true;
         saveSyncPersistence(false);
         scheduleSharedSyncRetry();
         return;
+      }
+      if (remoteLatest.warehouses) {
+        remoteLatest = {
+          ...remoteLatest,
+          ...normalizeSnapshotForSyncBase({
+            warehousesMeta: remoteLatest.warehousesMeta,
+            warehouses: remoteLatest.warehouses,
+          }),
+        };
+      }
+      if (conflictBaseSnap && conflictBaseSnap.warehouses) {
+        conflictBaseSnap = normalizeSnapshotForSyncBase(cloneJsonSafe(conflictBaseSnap));
       }
       var localSnapConflict = buildHydratedSnapshotFromLocal();
       var hydratedSetConflict =
@@ -1442,7 +1690,6 @@ export async function pushSharedWarehouseState(
         ) };
       }
       if (conflictBaseSnap) {
-        conflictBaseSnap = cloneJsonSafe(conflictBaseSnap);
         reconcileMovements(conflictBaseSnap, localSnapConflict, remoteLatest);
         reconcileBatches(conflictBaseSnap, localSnapConflict, remoteLatest);
         reconcileMetadataDrift(conflictBaseSnap, localSnapConflict, remoteLatest);
@@ -1533,8 +1780,41 @@ export async function pushSharedWarehouseState(
         if (resolvedRes && resolvedRes.ok) {
           appState.sharedSyncState.initialCloudLoaded = true;
           appState.sharedSyncState.revision = Number(resolvedRes.revision || 0);
-          appState.sharedSyncState.snapshot = cloneJsonSafe(outboundMergedSnap);
-          appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
+          var conflictHydratedSet = hydratedSetConflict ? new Set<string>(hydratedSetConflict) : null;
+          var resolvedBase: any = cloneJsonSafe(outboundMergedSnap);
+          if (conflictIsServerStockkeeper && cleanRemoteSnap) {
+            resolvedBase = restoreBaseAuditLogsForStockkeeper(resolvedBase, cleanRemoteSnap);
+          }
+          var resolvedServerDelta =
+            resolvedRes.rebased && resolvedRes.serverDelta
+              ? filterDeltaToHydratedWarehouses(resolvedRes.serverDelta, conflictHydratedSet)
+              : null;
+          var resolvedCommittedDelta =
+            resolvedRes.committedDelta
+              ? filterDeltaToHydratedWarehouses(resolvedRes.committedDelta, conflictHydratedSet)
+              : null;
+          if (resolvedServerDelta && Object.keys(resolvedServerDelta).length > 0) {
+            resolvedBase = applyClientSnapshotDelta(resolvedBase.warehousesMeta, resolvedBase.warehouses, resolvedServerDelta);
+          }
+          if (resolvedCommittedDelta && Object.keys(resolvedCommittedDelta).length > 0) {
+            resolvedBase = applyClientSnapshotDelta(resolvedBase.warehousesMeta, resolvedBase.warehouses, resolvedCommittedDelta);
+          }
+          resolvedBase = normalizeSnapshotForSyncBase(resolvedBase);
+          if (!appState.sharedSyncState.dirty && (resolvedServerDelta || resolvedCommittedDelta)) {
+            var resolvedTouched = new Set<string>([
+              ...Object.keys((resolvedServerDelta && resolvedServerDelta.warehouses) || {}),
+              ...Object.keys((resolvedCommittedDelta && resolvedCommittedDelta.warehouses) || {}),
+            ]);
+            resolvedTouched.forEach(function (twid) {
+              if (conflictHydratedSet && !conflictHydratedSet.has(twid)) return;
+              if (resolvedBase.warehouses && resolvedBase.warehouses[twid]) {
+                writeWarehouseData(twid, Object.assign(defaultWhData(), resolvedBase.warehouses[twid]), true);
+              }
+            });
+            triggerRenderOrDefer();
+          }
+          appState.sharedSyncState.snapshot = resolvedBase;
+          appState.sharedSyncState.lastSyncedSnapshot = resolvedBase;
           appState.sharedSyncState.pending = appState.sharedSyncState.dirty;
           if (!appState.sharedSyncState.dirty) appState.sharedSyncState.pendingMutationId = '';
           appState.sharedSyncState.retryDelayMs = 2000;
@@ -1899,13 +2179,39 @@ export async function hydrateWarehouseIfNeeded(wid?: string): Promise<boolean> {
     const state = appState.sharedSyncState;
     const base=state.lastSyncedSnapshot;
     const auth=appState.authTransitionSeq, pin=appState.pinTransitionSeq;
-    const busy=()=>state.inFlight || state.pending || state.dirty || state.pushTimer ||
+    // Allow read-only hydration of an unloaded warehouse even when another warehouse is paused in conflict review.
+    const readonlyPausedSwitch = Boolean(
+      conflictPaused &&
+      !state.inFlight &&
+      !state.dirty &&
+      !state.pushTimer &&
+      base?.warehouses &&
+      !Object.prototype.hasOwnProperty.call(base.warehouses, targetId)
+    );
+    const busy=()=>state.inFlight || state.dirty || state.pushTimer ||
+      (!readonlyPausedSwitch && state.pending) ||
       base!==state.lastSyncedSnapshot || auth!==appState.authTransitionSeq || pin!==appState.pinTransitionSeq;
     if (busy()) return false;
     const res = await cloud.warehouse.getState(null, appState.appAuthToken || null, { warehouseId: targetId });
     if (busy() || Number(res?.revision)<state.revision) return false;
     if (res && Array.isArray(res.warehousesMeta) && res.warehouses?.[targetId]) {
       const currentRevision = Number(state.revision || 0);
+      if (readonlyPausedSwitch) {
+        const incomingWh = Object.assign(defaultWhData(), res.warehouses[targetId] || {});
+        writeWarehouseData(targetId, incomingWh, true);
+        const nextHydrated = Array.from(new Set([...(state.hydratedWarehouseIds || []), targetId]));
+        state.hydratedWarehouseIds = nextHydrated;
+        state.partialWarehouses = res.warehousesMeta.some((m: any) => !nextHydrated.includes(m.id));
+        if (state.lastSyncedSnapshot?.warehouses) {
+          state.lastSyncedSnapshot.warehouses[targetId] = normalizeWarehouseForSyncBase(incomingWh);
+          safeSet(SYNC_BASE_KEY, state.lastSyncedSnapshot);
+        }
+        if (state.snapshot?.warehouses) {
+          state.snapshot.warehouses[targetId] = normalizeWarehouseForSyncBase(incomingWh);
+        }
+        triggerRenderOrDefer();
+        return true;
+      }
       // A single warehouse response must not skip revisions for the other warehouses.
       applySharedStateLocally(res.partialWarehouses
         ? { ...res, revision: Math.min(currentRevision, Number(res.revision || 0)) }
@@ -1985,6 +2291,16 @@ export function triggerManualSyncNow() {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     showToast('Perangkat sedang offline. Data lokal akan dikirim otomatis saat koneksi kembali.', 'warn');
     updateSyncStatusUI();
+    return;
+  }
+  const state = appState.sharedSyncState;
+  // When paused on a PIN/permission block, open Recovery Modal directly (with 1-click PIN unlock) instead of firing another wasted 403 PUT.
+  if (
+    conflictPaused &&
+    getEffectiveRole() !== 'super_admin' &&
+    /PIN|Admin\/Super Admin|berwenang|berhak/i.test(state.lastError || '')
+  ) {
+    openSyncRecoveryModal();
     return;
   }
   if (!isWarehouseLiveConnected()) {

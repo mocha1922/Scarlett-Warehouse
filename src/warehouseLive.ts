@@ -24,10 +24,27 @@ let onStatus: (() => void) | undefined;
 let watchdog: ReturnType<typeof setTimeout> | undefined;
 let domainChannel: BroadcastChannel | null = null;
 
+function emitLiveStatus() {
+  onStatus?.();
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('scarlett:live-status', {
+          detail: {
+            connected: isWarehouseLiveConnected(),
+            state: getWarehouseLiveState(),
+            hasToken: Boolean(liveToken),
+          },
+        })
+      );
+    } catch { /* ignore */ }
+  }
+}
+
 function setLiveState(next: WarehouseLiveConnectionState) {
   if (liveState === next) return;
   liveState = next;
-  onStatus?.();
+  emitLiveStatus();
 }
 
 function dispatchDomainSyncEvent(detail: DomainSyncEventDetail) {
@@ -67,6 +84,10 @@ function closeDomainChannel() {
   domainChannel = null;
 }
 
+export function hasWarehouseLiveToken(): boolean {
+  return Boolean(liveToken);
+}
+
 export function isWarehouseLiveConnected(): boolean {
   return following || (confirmed && source?.readyState === 1);
 }
@@ -88,9 +109,9 @@ function closeStream(nextState: WarehouseLiveConnectionState = 'disconnected') {
   confirmed = false;
   if (liveState !== nextState) {
     liveState = nextState;
-    onStatus?.();
+    emitLiveStatus();
   } else if (wasConfirmed) {
-    onStatus?.();
+    emitLiveStatus();
   }
 }
 
@@ -154,7 +175,7 @@ function connect() {
     if (!confirmed) {
       confirmed = true;
       liveState = 'connected';
-      onStatus?.();
+      emitLiveStatus();
     } else if (liveState !== 'connected') {
       setLiveState('connected');
     }
@@ -167,7 +188,7 @@ function suspend(){
   shared?.close();
   shared=null;
   closeStream('disconnected');
-  if(following){ following=false; onStatus?.(); }
+  if(following){ following=false; emitLiveStatus(); }
 }
 
 function resume() {
@@ -181,7 +202,7 @@ function resume() {
         following=revision!==null;
         if (following) liveState = 'connected';
         else if (!source) liveState = 'reconnecting';
-        if(wasFollowing!==following) onStatus?.();
+        if(wasFollowing!==following) emitLiveStatus();
         if(revision!==null && revision>0) onRevision?.(revision);
       });
     } catch { shared=null; }
@@ -203,6 +224,7 @@ export function setWarehouseLiveToken(token: string | null) {
   suspend();
   liveToken = next;
   resume();
+  emitLiveStatus();
 }
 
 export function onWarehouseLiveRevision(listener: ((revision: number) => void) | null, status?: () => void) {

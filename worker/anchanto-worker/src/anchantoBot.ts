@@ -30,6 +30,9 @@ export interface AnchantoSelectors {
   nextPageButton: string;
 }
 
+const DESKTOP_CHROME_UA =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+
 const DEFAULT_SELECTORS: AnchantoSelectors = {
   // Anchanto WMS (scrwms.anchanto.com Angular reactive form) prioritized, followed by OMS/generic fallbacks
   emailInput:
@@ -69,14 +72,83 @@ function isAnchantoWmsPortal(portalUrl: string, portalType?: string): boolean {
 }
 
 /**
+ * Safe, zero-secret page diagnostic snapshot for worker troubleshooting logs.
+ * NEVER reads input values, cookies, localStorage, sessionStorage, or authorization headers.
+ */
+async function logPageDiag(page: Page, stage: string, selectors: AnchantoSelectors): Promise<void> {
+  try {
+    const info = await page.evaluate(
+      ({ invSel, tblSel, rowSel }) => {
+        const title = document.title || '';
+        const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, .modal-title'))
+          .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter(Boolean)
+          .slice(0, 5);
+        const bodySample = (document.body?.innerText || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 240);
+        const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
+        const hasAppMenu = Boolean(document.querySelector('.primary-menu, app-menu, a[data-nav="Inventory"]'));
+        const invLinks = document.querySelectorAll('a[data-nav="Inventory"], a[href*="/inventory"]').length;
+        const tables = document.querySelectorAll('table').length;
+        const mainTableRows = document.querySelectorAll('table.main-table tbody tr').length;
+        const dialogs = document.querySelectorAll('[role="dialog"], ngb-modal-window, .modal.show').length;
+        const lsKeyCount = (() => {
+          try {
+            return window.localStorage.length;
+          } catch {
+            return -1;
+          }
+        })();
+        const ssKeyCount = (() => {
+          try {
+            return window.sessionStorage.length;
+          } catch {
+            return -1;
+          }
+        })();
+        return {
+          title,
+          headings,
+          bodySample,
+          hasPasswordInput,
+          hasAppMenu,
+          invLinks,
+          tables,
+          mainTableRows,
+          dialogs,
+          lsKeyCount,
+          ssKeyCount,
+          invSelLen: invSel.length,
+          tblSelLen: tblSel.length,
+          rowSelLen: rowSel.length,
+        };
+      },
+      {
+        invSel: selectors.inventoryNavLink,
+        tblSel: selectors.tableContainer,
+        rowSel: selectors.tableRows,
+      }
+    );
+    console.log(
+      `[worker][diag][${stage}] url=${page.url()} | title="${info.title}" | appMenu=${info.hasAppMenu} invLinks=${info.invLinks} tables=${info.tables} mainRows=${info.mainTableRows} dialogs=${info.dialogs} passInput=${info.hasPasswordInput} ls=${info.lsKeyCount} ss=${info.ssKeyCount} | headings=${JSON.stringify(info.headings)} | text="${info.bodySample}"`
+    );
+  } catch (err) {
+    console.log(`[worker][diag][${stage}] url=${page.url()} (diag err: ${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
+/**
  * Dismiss Anchanto WMS cookie consent modal (<app-cookie-consent> / ngb-modal-window.cookie-consent-sheet).
  * Without choosing a cookie preference, Anchanto WMS keeps the login SUBMIT button disabled.
- * Prefers "Reject optional cookies" (strictly necessary cookies only; Anchanto explicitly states core WMS is unaffected).
  */
 async function dismissCookieConsentIfPresent(page: Page): Promise<boolean> {
-  const modal = page.locator(
-    'ngb-modal-window.cookie-consent-sheet, ngb-modal-window[aria-labelledby="cookieConsentTitle"], app-cookie-consent'
-  ).first();
+  const modal = page
+    .locator(
+      'ngb-modal-window.cookie-consent-sheet, ngb-modal-window[aria-labelledby="cookieConsentTitle"], app-cookie-consent'
+    )
+    .first();
 
   if ((await modal.count().catch(() => 0)) === 0) return false;
   if (!(await modal.isVisible().catch(() => false))) return false;
@@ -201,6 +273,14 @@ async function isOnLoginPage(page: Page, selectors: AnchantoSelectors): Promise<
   return hasPass;
 }
 
+async function hasAuthenticatedAppShell(page: Page, selectors: AnchantoSelectors): Promise<boolean> {
+  if (await isOnLoginPage(page, selectors)) return false;
+  const appShell = page.locator(
+    `a[data-role="link"][data-nav="Inventory"], .primary-menu, app-menu, table.main-table, ${selectors.inventoryNavLink}`
+  );
+  return (await appShell.count().catch(() => 0)) > 0;
+}
+
 async function performLogin(
   page: Page,
   claimed: ClaimedJobPayload,
@@ -219,25 +299,31 @@ async function performLogin(
   const wmsPortal = isAnchantoWmsPortal(portalUrl, portalType);
   const origin = new URL(portalUrl).origin;
 
-  // If we have a saved session on Anchanto WMS and portalUrl points to /login, try the dashboard directly first
-  // so valid sessions skip re-login while expired sessions redirect cleanly back to /login.
+  // If we have a saved session on Anchanto WMS and portalUrl points to /login, test /dashboard/operational-view first.
+  // If session is valid (in cookies/localStorage), app shell loads; if session expired (or token lived in sessionStorage),
+  // Angular bounces to /login (or fails to render app shell) and we proceed cleanly to credential login!
   const entryUrl =
     hasRestoredSession && wmsPortal && /\/login\/?$/i.test(new URL(portalUrl).pathname)
       ? `${origin}/dashboard/operational-view`
       : portalUrl;
 
+  console.log(
+    `[worker][diag] performLogin start: portalType=${portalType} wms=${wmsPortal} hasRestoredSession=${hasRestoredSession} entryUrl=${entryUrl}`
+  );
+
   await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 });
-  // Wait for Angular/SPA shell past splash screen (cookie modal, login form, or main nav)
+  // Wait for Angular/SPA shell past splash screen
   await page
     .locator(
-      `ngb-modal-window.cookie-consent-sheet, ${selectors.emailInput}, ${selectors.inventoryNavLink}, table.main-table`
+      `ngb-modal-window.cookie-consent-sheet, input[formcontrolname="email_id"], input[type="password"], a[data-role="link"][data-nav="Inventory"], .primary-menu, table.main-table`
     )
     .first()
     .waitFor({ state: 'attached', timeout: 25_000 })
     .catch(() => undefined);
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(1500);
 
   await dismissCookieConsentIfPresent(page);
+  await logPageDiag(page, 'after-entry', selectors);
 
   const preChallenge = await detectSecurityChallenge(page);
   if (preChallenge) {
@@ -249,9 +335,33 @@ async function performLogin(
     };
   }
 
-  // If saved storageState already keeps us authenticated, skip credential entry!
-  if (!(await isOnLoginPage(page, selectors))) {
+  // Only skip credential login if we positively confirm the authenticated app shell (or non-login non-WMS app)
+  if (await hasAuthenticatedAppShell(page, selectors)) {
+    console.log('[worker][diag] Restored session verified active (app shell present).');
     return { ok: true };
+  }
+
+  // If restored session check didn't land on /login OR app shell, navigate explicitly to login portalUrl
+  if (!(await isOnLoginPage(page, selectors))) {
+    if (wmsPortal || hasRestoredSession) {
+      const loginUrl = /\/login\/?$/i.test(new URL(portalUrl).pathname) ? portalUrl : `${origin}/login`;
+      console.log(`[worker][diag] App shell belum muncul pada ${page.url()}, membuka halaman login ${loginUrl}...`);
+      await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+      await page
+        .locator(`ngb-modal-window.cookie-consent-sheet, ${selectors.emailInput}, a[data-role="link"][data-nav="Inventory"]`)
+        .first()
+        .waitFor({ state: 'attached', timeout: 20_000 })
+        .catch(() => undefined);
+      await page.waitForTimeout(1200);
+      await dismissCookieConsentIfPresent(page);
+      await logPageDiag(page, 'after-login-goto', selectors);
+
+      if (await hasAuthenticatedAppShell(page, selectors)) {
+        return { ok: true };
+      }
+    } else {
+      return { ok: true };
+    }
   }
 
   if (!username || !password) {
@@ -267,6 +377,7 @@ async function performLogin(
   const submitLoc = page.locator(selectors.submitButton).first();
 
   if ((await emailLoc.count()) === 0 || (await passLoc.count()) === 0) {
+    await logPageDiag(page, 'missing-login-inputs', selectors);
     return {
       ok: false,
       errorCode: 'SELECTOR_CHANGED',
@@ -293,6 +404,7 @@ async function performLogin(
   }
 
   if (!(await submitLoc.isEnabled().catch(() => false))) {
+    await logPageDiag(page, 'submit-disabled', selectors);
     return {
       ok: false,
       errorCode: 'AUTH_FAILED',
@@ -325,6 +437,7 @@ async function performLogin(
   }
 
   if (await isOnLoginPage(page, selectors)) {
+    await logPageDiag(page, 'still-on-login', selectors);
     const errSnippet = await page
       .evaluate(() => {
         const el = document.querySelector(
@@ -344,11 +457,12 @@ async function performLogin(
 
   // Let post-login Angular shell settle so cookies + localStorage tokens are fully persisted
   await page
-    .locator(`${selectors.inventoryNavLink}, table.main-table, nav`)
+    .locator(`a[data-role="link"][data-nav="Inventory"], .primary-menu, app-menu, table.main-table, nav`)
     .first()
     .waitFor({ state: 'attached', timeout: 20_000 })
     .catch(() => undefined);
   await page.waitForTimeout(1000);
+  await logPageDiag(page, 'after-submit', selectors);
 
   return { ok: true };
 }
@@ -368,32 +482,71 @@ async function navigateToInventory(
   selectors: AnchantoSelectors
 ): Promise<boolean> {
   const wmsPortal = isAnchantoWmsPortal(claimed.credentials.portalUrl, claimed.credentials.portalType);
+  const origin = new URL(claimed.credentials.portalUrl).origin;
 
   // 1. Try clicking visible primary sidebar Inventory link (a[data-role="link"][data-nav="Inventory"])
   const navLink = page.locator(selectors.inventoryNavLink).first();
   if ((await navLink.count()) > 0 && (await navLink.isVisible().catch(() => false))) {
+    console.log('[worker][diag] Clicking sidebar Inventory navLink...');
     const productsResp = wmsPortal
       ? page.waitForResponse((r) => r.url().includes('/api/v1/products') && r.status() === 200, { timeout: 25_000 }).catch(() => null)
       : Promise.resolve(null);
     await navLink.click().catch(() => undefined);
     await productsResp;
     await page.waitForTimeout(1200);
+    await logPageDiag(page, 'after-nav-click', selectors);
     if (await waitForInventoryTableReady(page, selectors, 20_000)) return true;
   }
 
   // 2. Fallback: direct URL path relative to portal origin
-  const origin = new URL(claimed.credentials.portalUrl).origin;
-  const invUrl = selectors.inventoryUrlPath.startsWith('http')
-    ? selectors.inventoryUrlPath
-    : `${origin}${selectors.inventoryUrlPath.startsWith('/') ? '' : '/'}${selectors.inventoryUrlPath}`;
+  const candidates = wmsPortal
+    ? Array.from(
+        new Set([
+          selectors.inventoryUrlPath.startsWith('http')
+            ? selectors.inventoryUrlPath
+            : `${origin}${selectors.inventoryUrlPath.startsWith('/') ? '' : '/'}${selectors.inventoryUrlPath}`,
+          `${origin}/inventory/1/product/all`,
+        ])
+      )
+    : [
+        selectors.inventoryUrlPath.startsWith('http')
+          ? selectors.inventoryUrlPath
+          : `${origin}${selectors.inventoryUrlPath.startsWith('/') ? '' : '/'}${selectors.inventoryUrlPath}`,
+      ];
 
-  const productsResp2 = wmsPortal
-    ? page.waitForResponse((r) => r.url().includes('/api/v1/products') && r.status() === 200, { timeout: 25_000 }).catch(() => null)
-    : Promise.resolve(null);
-  await page.goto(invUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-  await productsResp2;
-  await page.waitForTimeout(1200);
-  return waitForInventoryTableReady(page, selectors, 25_000);
+  for (const invUrl of candidates) {
+    console.log(`[worker][diag] Navigating directly to inventory candidate: ${invUrl}`);
+    const productsResp2 = wmsPortal
+      ? page.waitForResponse((r) => r.url().includes('/api/v1/products') && r.status() === 200, { timeout: 25_000 }).catch(() => null)
+      : Promise.resolve(null);
+    await page.goto(invUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await productsResp2;
+    await page.waitForTimeout(1500);
+    await logPageDiag(page, 'after-inv-goto', selectors);
+
+    // If Anchanto redirected back to /login (e.g., sessionStorage-only token expired), re-login right here!
+    if (await isOnLoginPage(page, selectors)) {
+      console.log('[worker][diag] Redirected to /login during navigateToInventory; retrying fresh login...');
+      const relogin = await performLogin(page, claimed, selectors, false);
+      if (!relogin.ok) return false;
+      const navAfterRelogin = page.locator(selectors.inventoryNavLink).first();
+      if ((await navAfterRelogin.count()) > 0 && (await navAfterRelogin.isVisible().catch(() => false))) {
+        const resp3 = wmsPortal
+          ? page.waitForResponse((r) => r.url().includes('/api/v1/products') && r.status() === 200, { timeout: 25_000 }).catch(() => null)
+          : Promise.resolve(null);
+        await navAfterRelogin.click().catch(() => undefined);
+        await resp3;
+        await page.waitForTimeout(1200);
+        await logPageDiag(page, 'after-relogin-nav', selectors);
+        if (await waitForInventoryTableReady(page, selectors, 20_000)) return true;
+      }
+      continue;
+    }
+
+    if (await waitForInventoryTableReady(page, selectors, 25_000)) return true;
+  }
+
+  return false;
 }
 
 /**
@@ -557,7 +710,10 @@ async function setAnchantoWmsPageSize(page: Page, preferredSizes: number[] = [20
     return chosen.size;
   } catch (err) {
     await page.keyboard.press('Escape').catch(() => undefined);
-    console.warn('[worker] Gagal mengubah Item Per Page, melanjutkan dengan ukuran default:', err instanceof Error ? err.message : String(err));
+    console.warn(
+      '[worker] Gagal mengubah Item Per Page, melanjutkan dengan ukuran default:',
+      err instanceof Error ? err.message : String(err)
+    );
     return currentVal || null;
   }
 }
@@ -578,7 +734,12 @@ async function readAnchantoWmsRows(
 ): Promise<{ detected: boolean; totalHint: string; rows: CapturedAnchantoRow[] }> {
   const extracted = await page.evaluate(() => {
     const table = document.querySelector('table.main-table');
-    if (!table) return { detected: false, totalHint: '', items: [] as Array<{ sku: string; productName: string; metrics: Record<string, string>; rawStatusText: string }> };
+    if (!table)
+      return {
+        detected: false,
+        totalHint: '',
+        items: [] as Array<{ sku: string; productName: string; metrics: Record<string, string>; rawStatusText: string }>,
+      };
 
     const headers = Array.from(table.querySelectorAll('thead tr#ngtable-row th, thead th')).map((th) =>
       (th.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -800,7 +961,10 @@ async function getActivePaginationPageNumber(page: Page): Promise<string> {
     .trim();
 }
 
-async function canClickNextPage(page: Page, selectors: AnchantoSelectors): Promise<{ canNext: boolean; locator: ReturnType<Page['locator']> }> {
+async function canClickNextPage(
+  page: Page,
+  selectors: AnchantoSelectors
+): Promise<{ canNext: boolean; locator: ReturnType<Page['locator']> }> {
   const nextBtn = page.locator(selectors.nextPageButton).first();
   if ((await nextBtn.count().catch(() => 0)) === 0) {
     return { canNext: false, locator: nextBtn };
@@ -851,10 +1015,26 @@ export async function runAnchantoPlaywrightJob(
 
     context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
+      userAgent: DESKTOP_CHROME_UA,
+      locale: 'en-US',
       storageState: parsedStorageState,
     });
     const page = await context.newPage();
     page.setDefaultTimeout(25_000);
+
+    // Log safe API status diagnostics (URL path + HTTP status only — never headers/tokens/bodies)
+    page.on('response', (resp) => {
+      try {
+        const u = new URL(resp.url());
+        if (u.hostname.includes('anchanto.com') && (u.pathname.includes('/api/') || resp.status() >= 400)) {
+          if (resp.status() >= 400 || u.pathname.includes('/products') || u.pathname.includes('/sign') || u.pathname.includes('/login') || u.pathname.includes('/auth')) {
+            console.log(`[worker][api] ${resp.status()} ${u.hostname}${u.pathname}`);
+          }
+        }
+      } catch {
+        // ignore invalid URLs
+      }
+    });
 
     // 1. Login / Verify existing session
     const loginRes = await performLogin(page, claimed, selectors, Boolean(parsedStorageState));
@@ -885,11 +1065,12 @@ export async function runAnchantoPlaywrightJob(
     // 2. Navigate to Inventory page
     const reachedInventory = await navigateToInventory(page, claimed, selectors);
     if (!reachedInventory) {
+      await logPageDiag(page, 'inventory-not-found', selectors);
       return {
         ok: false,
         errorCode: 'SELECTOR_CHANGED',
         errorMessage:
-          'Berhasil login ke Anchanto tetapi tabel Inventory tidak ditemukan. Periksa URL halaman Inventory atau Selector Overrides di Integration Settings.',
+          `Berhasil login ke Anchanto tetapi tabel Inventory tidak ditemukan (URL terakhir: ${page.url()}). Periksa URL halaman Inventory atau Selector Overrides di Integration Settings.`,
         retryable: false,
       };
     }
@@ -1028,7 +1209,11 @@ export async function runAnchantoPlaywrightJob(
             )
               .replace(/\s+/g, ' ')
               .trim();
-            if (prevFirstSku ? Boolean(curFirstSku && curFirstSku !== prevFirstSku) : Boolean(prevPageLabel && curPageLabel && curPageLabel !== prevPageLabel)) {
+            if (
+              prevFirstSku
+                ? Boolean(curFirstSku && curFirstSku !== prevFirstSku)
+                : Boolean(prevPageLabel && curPageLabel && curPageLabel !== prevPageLabel)
+            ) {
               break;
             }
             await page.waitForTimeout(250);
@@ -1084,7 +1269,7 @@ export async function runAnchantoPlaywrightJob(
  */
 export async function runInteractiveSuperAdminLogin(portalUrl: string): Promise<string> {
   const browser = await chromium.launch({ headless: false });
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, userAgent: DESKTOP_CHROME_UA });
   const page = await context.newPage();
   try {
     console.log(`[interactive-login] Membuka ${portalUrl} — silakan login & selesaikan OTP/CAPTCHA secara manual.`);

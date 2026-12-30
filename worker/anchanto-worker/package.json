@@ -1,0 +1,22 @@
+{
+  "name": "scarlett-anchanto-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Playwright RPA Worker for Scarlett Warehouse Inventory x Anchanto Stock Comparison",
+  "scripts": {
+    "start": "tsx src/worker.ts",
+    "once": "tsx src/worker.ts --once",
+    "interactive-login": "tsx src/worker.ts --interactive-login",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "playwright": "^1.52.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.3"
+  }
+}

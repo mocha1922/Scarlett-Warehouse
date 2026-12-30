@@ -111,6 +111,11 @@ export function getAllowedTabsForRole(role) {
     'lemburan',
     'wf_sp',
     'wf_laporan',
+    'anc_connection',
+    'anc_comparison',
+    'anc_history',
+    'anc_reports',
+    'anc_settings',
   ];
 }
 
@@ -169,6 +174,28 @@ function isOvertimeUrl(): boolean {
       qTab === 'absensi' ||
       qTab === 'kedisiplinan' ||
       qTab === 'sp'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isAnchantoUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    var path = String(window.location.pathname || '').toLowerCase();
+    var hash = String(window.location.hash || '').toLowerCase();
+    var params = new URLSearchParams(window.location.search || '');
+    var qTab = String(params.get('tab') || params.get('menu') || params.get('page') || '').toLowerCase();
+    return (
+      path === '/anchanto' ||
+      path.startsWith('/anchanto/') ||
+      path.includes('anchanto-comparison') ||
+      hash.startsWith('#anc_') ||
+      hash.startsWith('#/anchanto') ||
+      qTab.startsWith('anc_') ||
+      qTab === 'anchanto' ||
+      qTab === 'anchanto-comparison'
     );
   } catch {
     return false;
@@ -272,6 +299,23 @@ export function enforceRoleRouteGuard() {
       // ignore history errors
     }
   }
+  // Block direct URL navigation to Anchanto Stock Comparison for any non-Super Admin role.
+  if (isAnchantoUrl() && role !== 'super_admin') {
+    appState.currentTab = defaultTabForRole(role);
+    try {
+      var cleanAncUrl = new URL(window.location.href);
+      cleanAncUrl.searchParams.delete('tab');
+      cleanAncUrl.searchParams.delete('menu');
+      cleanAncUrl.searchParams.delete('page');
+      cleanAncUrl.hash = '';
+      if (/^\/anchanto(\/|$)/i.test(cleanAncUrl.pathname)) {
+        cleanAncUrl.pathname = '/';
+      }
+      window.history.replaceState(null, '', cleanAncUrl.pathname + cleanAncUrl.search);
+    } catch {
+      // ignore history errors
+    }
+  }
   // Block direct URL navigation to Surat Jalan for Stockkeeper (Admin & Super Admin only).
   if (isSuratJalanUrl() && role === 'stockkeeper') {
     appState.currentTab = defaultTabForRole(role);
@@ -363,6 +407,17 @@ export function getNavGroupsForRole(role) {
         { id: 'lemburan', label: 'Lemburan Inventory' },
         { id: 'wf_sp', label: 'Kedisiplinan & SP' },
         { id: 'wf_laporan', label: 'Rekap & Laporan' }
+      ]
+    },
+    {
+      title: 'Anchanto Comparison',
+      collapsible: false,
+      items: [
+        { id: 'anc_connection', label: 'Anchanto Connection' },
+        { id: 'anc_comparison', label: 'Stock Comparison' },
+        { id: 'anc_history', label: 'Sync History' },
+        { id: 'anc_reports', label: 'Comparison Reports' },
+        { id: 'anc_settings', label: 'Integration Settings' }
       ]
     },
     {

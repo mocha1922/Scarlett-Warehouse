@@ -29,7 +29,14 @@ import {
 } from '../src/app/core/overtime.ts';
 import { getCutoffPeriodBounds, getCutoffPeriodMonthForDate } from '../src/app/core/workforce.ts';
 import { ensureRelationalSchema } from './_dbSchema.js';
-import { directDatabaseUrl, getPool, hasPostgresConfig, redactPgErrorMessage } from './_postgres.js';
+import {
+  directDatabaseUrl,
+  getPool,
+  hasPostgresConfig,
+  isPgLiveStreamEnabled,
+  notifyDomainRevision,
+  redactPgErrorMessage,
+} from './_postgres.js';
 import { AppHttpError, formatServerWibDateTime } from './_storageCore.js';
 
 export interface OvertimeAuthContext {
@@ -572,9 +579,12 @@ async function bumpRevisionInTx(client: PoolClient, actor: string): Promise<numb
 }
 
 async function notifyRevision(pool: Pool, revision: number): Promise<void> {
-  if (process.env.WAREHOUSE_LIVE !== 'pg') return;
+  if (!isPgLiveStreamEnabled()) return;
   if (!Number.isSafeInteger(revision) || revision <= 0) return;
-  await pool.query(`SELECT pg_notify($1, $2)`, [OVERTIME_PG_CHANNEL, String(revision)]).catch(() => {});
+  await Promise.all([
+    pool.query(`SELECT pg_notify($1, $2)`, [OVERTIME_PG_CHANNEL, String(revision)]).catch(() => {}),
+    notifyDomainRevision('overtime', revision, pool),
+  ]);
 }
 
 async function insertAuditLogInTx(
@@ -913,8 +923,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       const { pool, secret } = await requireSuperAdmin(req);
       const settings = await readSettingsRow(pool);
       const liveChannel = overtimeRevisionChannel(secret, Math.floor(Date.now() / 86400000));
-      // Keep PG SSE opt-in (WAREHOUSE_LIVE=pg) so idle tabs do not hold 2GB Fluid Compute instances open for 250s.
-      const liveEnabled = Boolean(process.env.WAREHOUSE_LIVE === 'pg' && directDatabaseUrl());
+      const liveEnabled = isPgLiveStreamEnabled();
       res.json({
         allowed: true,
         role: 'super_admin',
@@ -940,7 +949,7 @@ export function mountOvertimeModule(app: Express, deps: MountOvertimeOptions): v
       }
       const pool = await ensureOvertimePool();
       const settings = await readSettingsRow(pool);
-      res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=10, stale-while-revalidate=5');
+      res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=3, stale-while-revalidate=2');
       res.json({ revision: settings.revision });
     })
   );

@@ -216,11 +216,26 @@ export interface MasterMetaResponse {
 export interface SaveWarehouseStateResult {
   ok: boolean;
   conflict?: boolean;
+  noop?: boolean;
+  idempotentReplay?: boolean;
+  latestRevision?: number;
   revision: number;
   updatedAt: number;
   updatedBy: string;
   serverTimeMs?: number;
   storageMode: StorageMode;
+}
+
+export interface SyncHealthResponse {
+  ok: boolean;
+  storageMode: StorageMode;
+  liveEnabled: boolean;
+  liveTransport: 'ably' | 'pg_sse' | 'poll';
+  revision: number;
+  overtimeRevision: number;
+  anchantoRevision: number;
+  maxDeltaEntries: number;
+  serverTimeMs: number;
 }
 
 const INDO_MONTHS = [
@@ -455,7 +470,7 @@ async function requestJson<T>(url: string, init?: RequestInit, opts?: RequestJso
       headers: reqHeaders,
     });
 
-    if ((url.startsWith('/api/warehouse/state?') || url === '/api/warehouse/state') &&
+    if ((url.startsWith('/api/warehouse/state?') || url === '/api/warehouse/state' || url === '/api/sync/health') &&
         (res.ok || [304, 409, 422].includes(res.status))) {
       setRevisionChannel(res.headers.get('X-Warehouse-Channel'));
       setWarehouseLiveToken(res.headers.get('X-Warehouse-Live'));
@@ -955,6 +970,7 @@ export function initCloudBridge(): void {
             clearBridgeCaches('/api/warehouse/stock-active');
             clearBridgeCaches('/api/warehouse/all-stock');
             clearBridgeCaches('/api/warehouse/audit-logs');
+            clearBridgeCaches('/api/warehouse/master-meta');
           }
           return stateRes;
         }
@@ -1117,17 +1133,27 @@ export function initCloudBridge(): void {
         );
       },
 
+      async getSyncHealth(authToken?: string | null): Promise<SyncHealthResponse> {
+        return requestJson<SyncHealthResponse>('/api/sync/health', {
+          method: 'GET',
+          signal: AbortSignal.timeout(8000),
+          headers: buildAuthHeaders(authToken),
+        });
+      },
+
       async saveState(
         payload: {
           mode?: 'full' | 'delta';
           baseRevision?: number;
           forceOverwrite?: boolean;
+          clientMutationId?: string;
           warehousesMeta?: WarehouseMetaRecord[];
           warehouses?: Record<string, Record<string, unknown>>;
           delta?: WarehouseSnapshotDelta;
         },
         authToken?: string | null,
-        pinToken?: string | null
+        pinToken?: string | null,
+        opts?: { keepalive?: boolean }
       ): Promise<SaveWarehouseStateResult> {
         const curFbUser = getCurrentFirebaseUser();
         if (!curFbUser) {
@@ -1137,22 +1163,27 @@ export function initCloudBridge(): void {
                   mode: 'delta',
                   baseRevision: Number(payload.baseRevision || 0),
                   ...(payload.forceOverwrite ? { forceOverwrite: true } : {}),
+                  ...(payload.clientMutationId ? { clientMutationId: payload.clientMutationId } : {}),
                   delta: payload.delta,
                 }
               : {
                   mode: 'full',
                   baseRevision: Number(payload.baseRevision || 0),
                   ...(payload.forceOverwrite ? { forceOverwrite: true } : {}),
+                  ...(payload.clientMutationId ? { clientMutationId: payload.clientMutationId } : {}),
                   warehousesMeta: payload.warehousesMeta || [],
                   warehouses: payload.warehouses || {},
                 };
+          const bodyStr = JSON.stringify(bodyObj);
+          const useKeepalive = Boolean(opts?.keepalive && bodyStr.length < 55000);
           const saved = await requestJson<SaveWarehouseStateResult>('/api/warehouse/state', {
             method: 'PUT',
             headers: {
               'Content-Type': 'application/json',
               ...buildAuthHeaders(authToken, pinToken), ...deviceHeader(payload.baseRevision),
             },
-            body: JSON.stringify(bodyObj),
+            body: bodyStr,
+            ...(useKeepalive ? { keepalive: true } : {}),
           });
           clearBridgeCaches('/api/warehouse/');
           return saved;

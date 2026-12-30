@@ -39,7 +39,7 @@ import {
 } from '../src/app/core/workforce.ts';
 import { ensureRelationalSchema } from './_dbSchema.js';
 import { ensureOvertimePoolReady, type OvertimeAuthContext } from './_overtimeService.js';
-import { redactPgErrorMessage } from './_postgres.js';
+import { isPgLiveStreamEnabled, notifyDomainRevision, redactPgErrorMessage } from './_postgres.js';
 import { AppHttpError, formatServerWibDateTime } from './_storageCore.js';
 
 export interface MountWorkforceOptions {
@@ -318,9 +318,14 @@ async function notifyWorkforceRevision(pool: Pool): Promise<void> {
     const res = await pool.query<{ revision: string | number }>(
       `UPDATE overtime_settings SET revision = revision + 1 WHERE id = 1 RETURNING revision`
     );
-    if (process.env.WAREHOUSE_LIVE === 'pg') {
+    if (isPgLiveStreamEnabled()) {
       const rev = Number(res.rows[0]?.revision || 0);
-      if (rev > 0) await pool.query(`SELECT pg_notify($1, $2)`, [WORKFORCE_PG_CHANNEL, String(rev)]).catch(() => {});
+      if (rev > 0) {
+        await Promise.all([
+          pool.query(`SELECT pg_notify($1, $2)`, [WORKFORCE_PG_CHANNEL, String(rev)]).catch(() => {}),
+          notifyDomainRevision('workforce', rev, pool),
+        ]);
+      }
     }
   } catch {
     // non-fatal live notification error

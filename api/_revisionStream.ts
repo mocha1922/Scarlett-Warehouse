@@ -38,8 +38,16 @@ function listen() {
   listener = client;
   client.on('error', () => disconnect(client));
   client.on('end', () => disconnect(client));
-  client.on('notification', ({payload}) => {
-    if (listener !== client || !payload || !/^\d+$/.test(payload)) return;
+  client.on('notification', ({channel, payload}) => {
+    if (listener !== client || !payload) return;
+    if (channel === 'scarlett_domain_revision') {
+      if (payload.length > 512) return;
+      for (const res of subscribers) {
+        if (!res.write('event: domain\ndata: ' + payload + '\n\n')) res.end();
+      }
+      return;
+    }
+    if (!/^\d+$/.test(payload)) return;
     const revision=Number(payload);
     if(!Number.isSafeInteger(revision)) return;
     observed=Math.max(observed,revision);
@@ -49,6 +57,7 @@ function listen() {
   });
   ready = client.connect().then(async () => {
     await client.query('LISTEN scarlett_revision');
+    await client.query('LISTEN scarlett_domain_revision');
   }).catch(err => {
     disconnect(client);
     throw err;
@@ -67,12 +76,12 @@ export async function streamRevisions(res: Response, current: () => Promise<numb
     'Cache-Control': 'private, no-store, no-transform',
     'X-Accel-Buffering': 'no',
   });
-  res.write('retry: 5000\n\n');
+  res.write('retry: 3000\n\n');
   subscribers.add(res);
   const heartbeat = setInterval(() => res.write('event: heartbeat\ndata: 1\n\n'), 20000);
   const expiry = setTimeout(() => {
     res.end('event: renew\ndata: 1\n\n');
-  }, 250000);
+  }, 240000);
   const closed = new Promise<void>(resolve => {
     const cleanup = () => {
       res.off('close', cleanup);

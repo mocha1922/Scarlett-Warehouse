@@ -45,6 +45,37 @@ export function directDatabaseUrl() {
   } catch { return undefined; }
 }
 
+export type SyncDomain = 'overtime' | 'workforce' | 'anchanto';
+
+export function isPgLiveStreamEnabled(): boolean {
+  const raw = String(process.env.WAREHOUSE_LIVE || '').trim().toLowerCase();
+  if (raw === 'off' || raw === 'false' || raw === '0' || raw === 'disabled' || raw === 'none') {
+    return false;
+  }
+  return Boolean(directDatabaseUrl());
+}
+
+export async function notifyWarehouseRevisionPg(revision: number): Promise<void> {
+  if (!isPgLiveStreamEnabled()) return;
+  if (!Number.isSafeInteger(revision) || revision <= 0) return;
+  const pool = getPool();
+  if (!pool) return;
+  await pool.query("SELECT pg_notify('scarlett_revision', $1)", [String(revision)]).catch(() => {});
+}
+
+export async function notifyDomainRevision(
+  domain: SyncDomain,
+  revision: number,
+  poolOverride?: Pool | null
+): Promise<void> {
+  if (!isPgLiveStreamEnabled()) return;
+  const rev = Number.isFinite(revision) && revision > 0 ? Math.floor(revision) : Date.now();
+  const pool = poolOverride || getPool();
+  if (!pool) return;
+  const payload = JSON.stringify({ domain, revision: rev, at: Date.now() });
+  await pool.query("SELECT pg_notify('scarlett_domain_revision', $1)", [payload]).catch(() => {});
+}
+
 function resolveSslOption(
   sslModeRaw: string | null,
   host: string
@@ -160,19 +191,31 @@ export function getPool(): Pool | null {
 
 export async function ensureStoreTable(pool: Pool): Promise<void> {
   if (!globalThis._sgpPgSchemaPromise) {
-    globalThis._sgpPgSchemaPromise = pool
-      .query(
+    globalThis._sgpPgSchemaPromise = (async () => {
+      await pool.query(
         `CREATE TABLE IF NOT EXISTS sgp_store (
           key TEXT PRIMARY KEY,
           value JSONB NOT NULL,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )`
-      )
-      .then(() => undefined)
-      .catch((err) => {
-        globalThis._sgpPgSchemaPromise = undefined;
-        throw err;
-      });
+      );
+      await pool.query(
+        `CREATE TABLE IF NOT EXISTS warehouse_sync_idempotency (
+          mutation_id TEXT PRIMARY KEY,
+          revision INTEGER NOT NULL,
+          updated_at BIGINT NOT NULL DEFAULT 0,
+          updated_by TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`
+      );
+      await pool.query(
+        `CREATE INDEX IF NOT EXISTS idx_warehouse_sync_idem_created
+         ON warehouse_sync_idempotency (created_at)`
+      );
+    })().catch((err) => {
+      globalThis._sgpPgSchemaPromise = undefined;
+      throw err;
+    });
   }
   await globalThis._sgpPgSchemaPromise;
 }
@@ -263,19 +306,31 @@ export async function pgGetCombinedRevisions(warehouseKey: string): Promise<{
   hit: boolean;
   revision: number;
   overtimeRevision: number;
+  anchantoRevision: number;
 }> {
   const pool = getPool();
-  if (!pool) return { hit: false, revision: 0, overtimeRevision: 0 };
+  if (!pool) return { hit: false, revision: 0, overtimeRevision: 0, anchantoRevision: 0 };
   try {
     await ensureStoreTable(pool);
-    const result = await pool.query<{ revision: number; ot_revision: number }>(
+    const result = await pool.query<{ revision: number; ot_revision: number; anc_revision: string | number }>(
       `SELECT
         COALESCE((SELECT (value->>'revision')::integer FROM sgp_store WHERE key = $1 LIMIT 1), 0) AS revision,
         CASE
           WHEN to_regclass('public.overtime_settings') IS NOT NULL
           THEN COALESCE((SELECT revision::integer FROM overtime_settings WHERE id = 1 LIMIT 1), 0)
           ELSE 0
-        END AS ot_revision`,
+        END AS ot_revision,
+        CASE
+          WHEN to_regclass('public.anchanto_connections') IS NOT NULL
+            AND to_regclass('public.anchanto_sync_jobs') IS NOT NULL
+            AND to_regclass('public.anchanto_settings') IS NOT NULL
+          THEN GREATEST(
+            COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint FROM anchanto_connections WHERE id = 1 LIMIT 1), 0),
+            COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM MAX(updated_at)) * 1000)::bigint FROM anchanto_sync_jobs), 0),
+            COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint FROM anchanto_settings WHERE id = 1 LIMIT 1), 0)
+          )
+          ELSE 0
+        END AS anc_revision`,
       [warehouseKey]
     );
     const row = result.rows[0];
@@ -283,10 +338,11 @@ export async function pgGetCombinedRevisions(warehouseKey: string): Promise<{
       hit: true,
       revision: Number(row?.revision || 0),
       overtimeRevision: Number(row?.ot_revision || 0),
+      anchantoRevision: Number(row?.anc_revision || 0),
     };
   } catch (err) {
     console.error('PostgreSQL combined revision read error:', redactPgErrorMessage(err));
-    return { hit: false, revision: 0, overtimeRevision: 0 };
+    return { hit: false, revision: 0, overtimeRevision: 0, anchantoRevision: 0 };
   }
 }
 
@@ -420,6 +476,8 @@ export interface PgCasDeltaOutcome<TState> {
   ok: boolean;
   conflict: boolean;
   noop?: boolean;
+  idempotentReplay?: boolean;
+  idempotentMeta?: { revision: number; updatedAt: number; updatedBy: string };
   latestState: TState | null;
   nextState?: TState;
 }
@@ -433,7 +491,8 @@ export async function pgCasWarehouseStateWithDelta<
   expectedRevision: number,
   forceOverwrite: boolean,
   decideNext: (currentState: TState | null) => PgCasDeltaDecision<TState, TDeltaEntry>,
-  beforeCommit?: (client: PoolClient) => Promise<void>
+  beforeCommit?: (client: PoolClient) => Promise<void>,
+  options?: { clientMutationId?: string }
 ): Promise<PgCasDeltaOutcome<TState>> {
   const pool = getPool();
   if (!pool) return { ok: false, conflict: false, latestState: null };
@@ -445,6 +504,10 @@ export async function pgCasWarehouseStateWithDelta<
     console.error('PostgreSQL connect error:', redactPgErrorMessage(err));
     return { ok: false, conflict: false, latestState: null };
   }
+  const mutationId =
+    typeof options?.clientMutationId === 'string'
+      ? options.clientMutationId.trim().slice(0, 120)
+      : '';
   let inTx = false;
   try {
     await client.query('BEGIN');
@@ -461,6 +524,36 @@ export async function pgCasWarehouseStateWithDelta<
       currentState && typeof currentState.revision === 'number' && Number.isFinite(currentState.revision)
         ? Math.floor(currentState.revision)
         : 0;
+
+    // Server-side idempotency guard checked inside the FOR UPDATE lock:
+    // if a network drop caused the client to retry an already-committed mutation, return its original revision safely.
+    if (mutationId) {
+      const idemRes = await client.query<{
+        revision: number;
+        updated_at: string | number;
+        updated_by: string;
+      }>(
+        'SELECT revision, updated_at, updated_by FROM warehouse_sync_idempotency WHERE mutation_id = $1 LIMIT 1',
+        [mutationId]
+      );
+      if (idemRes.rows.length > 0) {
+        const row = idemRes.rows[0];
+        await client.query('ROLLBACK');
+        inTx = false;
+        return {
+          ok: true,
+          conflict: false,
+          idempotentReplay: true,
+          idempotentMeta: {
+            revision: Number(row.revision || currentRevision),
+            updatedAt: Number(row.updated_at || 0),
+            updatedBy: String(row.updated_by || ''),
+          },
+          latestState: currentState,
+          nextState: currentState || undefined,
+        };
+      }
+    }
 
     if (!forceOverwrite && currentRevision > 0 && expectedRevision < currentRevision) {
       await client.query('ROLLBACK');
@@ -500,7 +593,7 @@ export async function pgCasWarehouseStateWithDelta<
     }
 
     if (decision.deltaEntry) {
-      const maxEntries = Math.max(1, decision.maxDeltaEntries || 180);
+      const maxEntries = Math.max(1, decision.maxDeltaEntries || 300);
       const revision = decision.deltaEntry.revision;
       const minRev = Math.max(1, revision - maxEntries + 1);
       // Append inside PostgreSQL so the previous log never crosses the network.
@@ -527,9 +620,29 @@ export async function pgCasWarehouseStateWithDelta<
       );
     }
 
-    if(beforeCommit) await beforeCommit(client);
-    // Only emit PG LISTEN/NOTIFY when PG SSE streaming is explicitly opted in (saves Neon/Vercel Fluid compute).
-    if (process.env.WAREHOUSE_LIVE === 'pg' && directDatabaseUrl()) {
+    if (mutationId) {
+      const stamped = nextState as { updatedAt?: unknown; updatedBy?: unknown };
+      const nextUpdatedAt =
+        typeof stamped.updatedAt === 'number' && Number.isFinite(stamped.updatedAt)
+          ? Math.floor(stamped.updatedAt)
+          : Date.now();
+      const nextUpdatedBy = typeof stamped.updatedBy === 'string' ? stamped.updatedBy : '';
+      await client.query(
+        `INSERT INTO warehouse_sync_idempotency (mutation_id, revision, updated_at, updated_by)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (mutation_id) DO NOTHING`,
+        [mutationId, nextState.revision, nextUpdatedAt, nextUpdatedBy]
+      );
+      if (nextState.revision % 20 === 0) {
+        await client
+          .query(`DELETE FROM warehouse_sync_idempotency WHERE created_at < NOW() - INTERVAL '24 hours'`)
+          .catch(() => {});
+      }
+    }
+
+    if (beforeCommit) await beforeCommit(client);
+    // Emit PostgreSQL LISTEN/NOTIFY on every commit when PG live stream is active (shared single LISTEN per Fluid instance).
+    if (isPgLiveStreamEnabled()) {
       await client.query("SELECT pg_notify('scarlett_revision', $1)", [String(nextState.revision)]);
     }
     await client.query('COMMIT');

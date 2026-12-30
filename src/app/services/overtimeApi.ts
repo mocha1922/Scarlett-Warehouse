@@ -1,4 +1,5 @@
 import { registerUiCacheClearer } from '../../cloudBridge.ts';
+import { isWarehouseLiveConnected } from '../../warehouseLive.ts';
 import {
   broadcastLocalOvertimeRevision,
   hasRevisionChannel,
@@ -388,8 +389,15 @@ export function startOvertimeLiveWatcher(opts: {
     }, 300);
   };
 
-  // Piggyback on the shared CDN-cached /api/warehouse/revision/:channel (zero extra Function invocations!).
+  // Piggyback on the unified warehouse SSE domain stream & shared revision channel (1 SSE per browser = zero duplicate connections!).
   const unsubShared = subscribeSharedOvertimeRevision((rev) => notify(rev));
+
+  const onDomainSync = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ domain?: string; revision?: number }>).detail;
+    if (!detail || (detail.domain !== 'overtime' && detail.domain !== 'workforce')) return;
+    if (Number.isSafeInteger(Number(detail.revision))) notify(Number(detail.revision));
+  };
+  window.addEventListener('scarlett:domain-sync', onDomainSync);
 
   const stopFallback = () => {
     if (fallbackTimer) {
@@ -400,8 +408,8 @@ export function startOvertimeLiveWatcher(opts: {
 
   const pollOnce = () => {
     if (stopped || document.hidden || navigator.onLine === false) return;
-    // Skip redundant call when shared warehouse revision loop already polls overtimeRevision every 15-45s!
-    if (hasRevisionChannel()) return;
+    // Skip redundant call when unified SSE or shared warehouse revision channel is active!
+    if (isWarehouseLiveConnected() || hasRevisionChannel()) return;
     const url = opts.liveChannel
       ? `/api/overtime/revision/${encodeURIComponent(opts.liveChannel)}`
       : '/api/overtime/revision';
@@ -420,7 +428,7 @@ export function startOvertimeLiveWatcher(opts: {
 
   const startFallback = () => {
     if (stopped || fallbackTimer) return;
-    fallbackTimer = setInterval(pollOnce, 30000);
+    fallbackTimer = setInterval(pollOnce, 25000);
   };
 
   const closeSource = () => {
@@ -432,6 +440,13 @@ export function startOvertimeLiveWatcher(opts: {
 
   const connect = () => {
     if (stopped || document.hidden || navigator.onLine === false) return;
+    // Reuse unified /api/warehouse/live/:channel SSE stream when already connected (avoids opening a 2nd SSE connection!).
+    if (isWarehouseLiveConnected()) {
+      closeSource();
+      stopFallback();
+      opts.onStatus?.(true);
+      return;
+    }
     if (!opts.liveEnabled || !opts.liveChannel || typeof EventSource === 'undefined') {
       opts.onStatus?.(false);
       startFallback();
@@ -483,6 +498,7 @@ export function startOvertimeLiveWatcher(opts: {
   return () => {
     stopped = true;
     unsubShared();
+    window.removeEventListener('scarlett:domain-sync', onDomainSync);
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('online', connect);
     if (retryTimer) clearTimeout(retryTimer);

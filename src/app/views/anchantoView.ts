@@ -28,6 +28,7 @@ import {
   type AnchantoSettingsResponse,
   type AnchantoSyncJobDTO,
 } from '../services/anchantoApi.ts';
+import { subscribeSharedAnchantoRevision } from '../../warehouseRevision.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { confirmDialog, iconSvg, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
@@ -54,6 +55,49 @@ let historyStatusFilter = 'ALL';
 let newlyRotatedWorkerToken = '';
 let activePollTimer: ReturnType<typeof setTimeout> | null = null;
 let renderSeq = 0;
+let currentAnchantoRoot: HTMLElement | null = null;
+let currentAnchantoSection: AnchantoSection | null = null;
+let anchantoRealtimeWired = false;
+let anchantoRealtimeDebounce: ReturnType<typeof setTimeout> | null = null;
+
+function isAnchantoTabActive(): boolean {
+  const t = String(appState.currentTab || '');
+  return t.startsWith('anc_') && getEffectiveRole() === 'super_admin';
+}
+
+function isEditingInsideAnchantoRoot(): boolean {
+  const ae = document.activeElement;
+  if (!ae || !currentAnchantoRoot || !currentAnchantoRoot.contains(ae)) return false;
+  const tag = String(ae.tagName || '').toUpperCase();
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+  // Allow search filter inputs or readonly inputs to refresh cleanly, protect credential/settings forms
+  if (ae instanceof HTMLInputElement && (ae.type === 'search' || ae.readOnly)) return false;
+  return true;
+}
+
+function scheduleAnchantoRealtimeRefresh(): void {
+  if (!isAnchantoTabActive() || !currentAnchantoRoot || !currentAnchantoSection) return;
+  if (document.hidden || isEditingInsideAnchantoRoot()) return;
+  if (anchantoRealtimeDebounce) clearTimeout(anchantoRealtimeDebounce);
+  anchantoRealtimeDebounce = setTimeout(() => {
+    anchantoRealtimeDebounce = null;
+    if (!isAnchantoTabActive() || !currentAnchantoRoot || !currentAnchantoSection) return;
+    if (document.hidden || isEditingInsideAnchantoRoot()) return;
+    renderAnchantoSection(currentAnchantoRoot, currentAnchantoSection);
+  }, 450);
+}
+
+function ensureAnchantoRealtimeListener(): void {
+  if (anchantoRealtimeWired) return;
+  anchantoRealtimeWired = true;
+  window.addEventListener('scarlett:domain-sync', (ev: Event) => {
+    const detail = (ev as CustomEvent<{ domain?: string }>).detail;
+    if (detail?.domain === 'anchanto') scheduleAnchantoRealtimeRefresh();
+  });
+  subscribeSharedAnchantoRevision(() => {
+    scheduleAnchantoRealtimeRefresh();
+  });
+}
 
 function clearPollTimer(): void {
   if (activePollTimer !== null) {
@@ -161,6 +205,9 @@ function guardSuperAdmin(root: HTMLElement): boolean {
 export function renderAnchantoSection(root: HTMLElement, section: AnchantoSection): void {
   clearPollTimer();
   if (!guardSuperAdmin(root)) return;
+  ensureAnchantoRealtimeListener();
+  currentAnchantoRoot = root;
+  currentAnchantoSection = section;
   const seq = ++renderSeq;
 
   root.innerHTML =

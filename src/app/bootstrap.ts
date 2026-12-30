@@ -6,8 +6,8 @@ import {
   getWhMeta,
   hydrateWarehouseIfNeeded,
   loadRegistry,
-  pullSharedWarehouseState,
   saveRegistry,
+  triggerManualSyncNow,
   whPrefix,
 } from './core/warehouseRegistry.ts';
 import { registerUiCacheClearer } from '../cloudBridge.ts';
@@ -276,9 +276,12 @@ function bindGlobalControls(): void {
 
   document.getElementById('theme-toggle')?.addEventListener('click', cycleTheme);
 
+  document.getElementById('cloud-sync-status')?.addEventListener('click', () => {
+    triggerManualSyncNow();
+  });
+
   document.getElementById('cloud-sync-retry')?.addEventListener('click', () => {
-    if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending) return;
-    void pullSharedWarehouseState('manual');
+    triggerManualSyncNow();
   });
 
   document.getElementById('banner-backup-btn')?.addEventListener('click', () => {

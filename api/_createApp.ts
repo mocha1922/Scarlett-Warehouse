@@ -11,7 +11,7 @@ import {
   inspectSuratJalanForForceComplete,
 } from '../src/app/core/forceCompleteSuratJalan.js';
 import {recordDevice,deviceReport} from './_deviceHealth.js';
-import { directDatabaseUrl, streamRevisions } from './_revisionStream.js';
+import { streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
 import { createWarehouseLiveToken, publishWarehouseRevision } from './_warehouseLive.js';
 import { mountCombinedCycleCount } from './_combinedCycleCount.js';
@@ -35,6 +35,8 @@ import {
 import {
   getPostgresFallbackSeed,
   hasPostgresConfig,
+  isPgLiveStreamEnabled,
+  notifyWarehouseRevisionPg,
   pgCasWarehouseStateWithDelta,
   pgGetCombinedRevisions,
   pgGetJson,
@@ -123,7 +125,8 @@ const MAX_RATE_ENTRIES = 5000;
 
 let cachedSessionSecret: Buffer | null = null;
 const ephemSessionSecret = crypto.randomBytes(32);
-const MAX_DELTA_LOG_ENTRIES = 180;
+const MAX_DELTA_LOG_ENTRIES = 300;
+const stateMutationIdemCache = new Map<string, { revision: number; updatedAt: number; updatedBy: string }>();
 let memoryPinStore: StoredPinRecord | null = null;
 let memoryAuthStore: StoredAuthRecord | null = null;
 let memoryOperatorUsers: StoredOperatorUser[] | null = null;
@@ -952,6 +955,8 @@ async function writeSharedWarehouseState(state: SharedWarehouseState): Promise<v
     memoryWarehouseState = state;
     auditIndexCache.clear();
     invalidateServerStockIndexCache();
+    void notifyWarehouseRevisionPg(state.revision);
+    void publishWarehouseRevision(state.revision);
     return;
   }
   if (getKvConfig()) {
@@ -1945,6 +1950,7 @@ const saveWarehouseStateSchema = z.object({
   warehousesMeta: z.array(warehouseMetaSchema).min(1).max(50),
   warehouses: z.record(z.string().trim().min(1).max(64), z.record(z.string(), z.unknown())),
   forceOverwrite: z.boolean().optional(),
+  clientMutationId: z.string().trim().min(8).max(120).optional(),
 });
 
 const collectionPatchSchema = z.object({
@@ -1969,6 +1975,7 @@ const saveWarehouseStateDeltaSchema = z.object({
   baseRevision: z.number().int().min(0),
   delta: warehouseDeltaSchema,
   forceOverwrite: z.boolean().optional(),
+  clientMutationId: z.string().trim().min(8).max(120).optional(),
 });
 
 const saveWarehouseStateBodySchema = z.union([saveWarehouseStateDeltaSchema, saveWarehouseStateSchema]);
@@ -3159,9 +3166,13 @@ export function createApp(options?: CreateAppOptions) {
       res.sendStatus(503);
       return;
     }
-    // Edge-cached 10s (+5s SWR): absorbs multi-device polling at Vercel CDN with zero Function invocations or Neon queries.
-    res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=10, stale-while-revalidate=5');
-    res.json({ revision: combined.revision, overtimeRevision: combined.overtimeRevision });
+    // Short CDN edge cache (3s + 2s SWR): keeps fallback sync near-realtime while absorbing multi-device bursts at edge.
+    res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=3, stale-while-revalidate=2');
+    res.json({
+      revision: combined.revision,
+      overtimeRevision: combined.overtimeRevision,
+      anchantoRevision: combined.anchantoRevision,
+    });
   }));
 
   function attachSyncHeaders(res: Response, secret: Buffer) {
@@ -3170,11 +3181,61 @@ export function createApp(options?: CreateAppOptions) {
     res.setHeader('X-Warehouse-Channel', channel);
     const liveToken = createWarehouseLiveToken();
     if (liveToken) res.setHeader('X-Warehouse-Live', liveToken);
-    // PG-backed SSE holds a 2GB Fluid Function open for 250s; keep opt-in (WAREHOUSE_LIVE=pg) to protect Fluid Provisioned Memory.
-    else if (process.env.WAREHOUSE_LIVE === 'pg' && directDatabaseUrl()) {
+    else if (isPgLiveStreamEnabled()) {
       res.setHeader('X-Warehouse-Live', 'pg-' + channel);
     }
   }
+
+  app.get(
+    '/api/sync/health',
+    asyncHandler(async (req: Request, res: Response) => {
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
+      if (!authState.satisfied) {
+        res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'private, no-store');
+      attachSyncHeaders(res, secret);
+      const storageMode = getStorageMode();
+      const liveToken = createWarehouseLiveToken();
+      const pgLive = isPgLiveStreamEnabled();
+      const liveTransport = liveToken ? 'ably' : pgLive ? 'pg_sse' : 'poll';
+      if (hasPostgresConfig()) {
+        const combined = await pgGetCombinedRevisions('sgp:warehouse:state');
+        if (!combined.hit) {
+          res.status(503).json({ ok: false, error: 'Database PostgreSQL tidak dapat dijangkau.' });
+          return;
+        }
+        res.json({
+          ok: true,
+          storageMode,
+          liveEnabled: Boolean(liveToken || pgLive),
+          liveTransport,
+          revision: combined.revision,
+          overtimeRevision: combined.overtimeRevision,
+          anchantoRevision: combined.anchantoRevision,
+          maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
+          serverTimeMs: getNowMs(),
+        });
+        return;
+      }
+      const state = await readSharedWarehouseState(false);
+      res.json({
+        ok: true,
+        storageMode,
+        liveEnabled: Boolean(liveToken || pgLive),
+        liveTransport,
+        revision: state.revision,
+        overtimeRevision: 0,
+        anchantoRevision: 0,
+        maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
+        serverTimeMs: getNowMs(),
+      });
+    })
+  );
 
   app.get(
     '/api/warehouse/state',
@@ -3729,7 +3790,7 @@ export function createApp(options?: CreateAppOptions) {
     storageMode: StorageMode
   ): Promise<Record<string, unknown>> {
     if (baseRevision > 0 && baseRevision < latestState.revision) {
-      const deltas = await readWarehouseDeltas();
+      const deltas = await readWarehouseDeltas(baseRevision, latestState.revision);
       const sequence = collectContiguousDeltas(deltas, baseRevision, latestState.revision);
       if (sequence && sequence.length > 0) {
         let mergedDelta = mergeSnapshotDeltas(sequence);
@@ -4190,12 +4251,30 @@ export function createApp(options?: CreateAppOptions) {
               deltaEntry: prep.deltaEntry,
               maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
             };
-          }
+          },
+          undefined,
+          { clientMutationId: bodyData.clientMutationId }
         );
 
         if (prepError) {
           const errVal = prepError as { status: number; error: string };
           res.status(errVal.status).json({ error: errVal.error });
+          return;
+        }
+
+        if (casOutcome.idempotentReplay) {
+          const latest = sanitizeWarehouseState(casOutcome.latestState);
+          const meta = casOutcome.idempotentMeta;
+          res.json({
+            ok: true,
+            idempotentReplay: true,
+            revision: meta?.revision || latest.revision,
+            latestRevision: latest.revision,
+            updatedAt: meta?.updatedAt || latest.updatedAt,
+            updatedBy: meta?.updatedBy || latest.updatedBy,
+            serverTimeMs: nowMs,
+            storageMode,
+          });
           return;
         }
 
@@ -4242,6 +4321,25 @@ export function createApp(options?: CreateAppOptions) {
 
       const serializedResult = await runWarehouseMutationSerialized(async () => {
         const currentState = await readSharedWarehouseState();
+        const mutId = bodyData.clientMutationId ? bodyData.clientMutationId.trim() : '';
+        if (mutId) {
+          const cached = stateMutationIdemCache.get(mutId);
+          if (cached) {
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                idempotentReplay: true,
+                revision: cached.revision,
+                latestRevision: currentState.revision,
+                updatedAt: cached.updatedAt,
+                updatedBy: cached.updatedBy,
+                serverTimeMs: nowMs,
+                storageMode,
+              },
+            };
+          }
+        }
         if (bodyData.mode === 'delta') {
           const preAuth = authorizeWarehouseDelta(
             effectiveRole,
@@ -4277,6 +4375,17 @@ export function createApp(options?: CreateAppOptions) {
         }
         await writeSharedWarehouseState(prep.nextState);
         await appendWarehouseDeltaUnsafe(prep.deltaEntry);
+        if (mutId) {
+          if (stateMutationIdemCache.size >= 500) {
+            const oldest = stateMutationIdemCache.keys().next().value;
+            if (oldest) stateMutationIdemCache.delete(oldest);
+          }
+          stateMutationIdemCache.set(mutId, {
+            revision: prep.nextState.revision,
+            updatedAt: prep.nextState.updatedAt,
+            updatedBy: prep.nextState.updatedBy,
+          });
+        }
         return {
           status: 200,
           body: {

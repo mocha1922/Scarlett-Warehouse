@@ -391,6 +391,8 @@ function loadInitialSyncMeta(): SyncMeta {
     updatedAt: m && typeof m.updatedAt === 'number' ? m.updatedAt : 0,
     updatedBy: m && typeof m.updatedBy === 'string' ? m.updatedBy : '',
     pending: Boolean(m && m.pending),
+    lastSyncedAt: m && typeof m.lastSyncedAt === 'number' && Number.isFinite(m.lastSyncedAt) ? m.lastSyncedAt : 0,
+    pendingMutationId: m && typeof m.pendingMutationId === 'string' ? m.pendingMutationId : '',
   };
 }
 
@@ -549,6 +551,8 @@ export const appState: AppStateContainer = {
     lastSyncedSnapshot: safeGet(SYNC_BASE_KEY, null),
     pendingRender: false,
     lastEditNoticeAt: 0,
+    lastSyncedAt: initMeta.lastSyncedAt || 0,
+    pendingMutationId: initMeta.pendingMutationId || '',
     initialCloudLoaded: false,
     partialWarehouses: false,
     hydratedWarehouseIds: [],

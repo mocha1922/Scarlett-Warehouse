@@ -41,6 +41,8 @@ export interface SyncMeta {
   updatedAt: number;
   updatedBy: string;
   pending: boolean;
+  lastSyncedAt?: number;
+  pendingMutationId?: string;
 }
 
 export interface SharedSyncState {
@@ -66,6 +68,8 @@ export interface SharedSyncState {
   lastSyncedSnapshot: any;
   pendingRender: boolean;
   lastEditNoticeAt: number;
+  lastSyncedAt: number;
+  pendingMutationId: string;
   initialCloudLoaded?: boolean;
   partialWarehouses?: boolean;
   hydratedWarehouseIds?: string[];

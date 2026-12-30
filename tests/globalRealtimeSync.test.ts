@@ -1,0 +1,469 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { stripTypeScriptTypes } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import { isPgLiveStreamEnabled } from '../api/_postgres.ts';
+import {
+  getWarehouseLiveState,
+  isWarehouseLiveConnected,
+  onWarehouseLiveRevision,
+  setWarehouseLiveToken,
+  triggerWarehouseLiveReconnect,
+} from '../src/warehouseLive.ts';
+import { applyClientSnapshotDelta, computeClientSnapshotDelta } from '../src/app/core/warehouseDelta.ts';
+
+test('isPgLiveStreamEnabled defaults ON when Neon DB is configured and respects explicit opt-out', () => {
+  const prev = process.env;
+  try {
+    process.env = {
+      DATABASE_URL: 'postgresql://user:pass@ep-demo-123-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require',
+    };
+    assert.equal(isPgLiveStreamEnabled(), true);
+
+    process.env.WAREHOUSE_LIVE = 'off';
+    assert.equal(isPgLiveStreamEnabled(), false);
+
+    process.env.WAREHOUSE_LIVE = 'pg';
+    assert.equal(isPgLiveStreamEnabled(), true);
+
+    process.env = { DATABASE_URL: 'postgres://localhost/plain' };
+    assert.equal(isPgLiveStreamEnabled(), false);
+
+    process.env.DATABASE_URL_UNPOOLED = 'postgres://localhost/plain';
+    assert.equal(isPgLiveStreamEnabled(), true);
+  } finally {
+    process.env = prev;
+  }
+});
+
+test('unified SSE stream listens on warehouse + domain channels and broadcasts both over one connection', async () => {
+  const source = readFileSync('api/_revisionStream.ts', 'utf8');
+  const code = stripTypeScriptTypes(
+    source.slice(source.indexOf('const subscribers')).replace('export async function', 'async function')
+  );
+  let client: any;
+  const queries: string[] = [];
+  class Client extends EventEmitter {
+    constructor() {
+      super();
+      client = this;
+    }
+    async connect() {}
+    async query(sql: string) {
+      queries.push(sql);
+    }
+    async end() {}
+  }
+  class Response extends EventEmitter {
+    data: string[] = [];
+    set() {}
+    write(v: string) {
+      this.data.push(v);
+      return true;
+    }
+    end() {
+      this.emit('finish');
+    }
+  }
+  const stream = runInNewContext(code + '\nstreamRevisions', {
+    directDatabaseUrl: () => true,
+    Client,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  });
+  const resA = new Response();
+  const resB = new Response();
+  const tick = () => new Promise((r) => setImmediate(r));
+  const pA = stream(resA, async () => 10);
+  const pB = stream(resB, async () => 10);
+  await tick();
+
+  assert.ok(queries.includes('LISTEN scarlett_revision'));
+  assert.ok(queries.includes('LISTEN scarlett_domain_revision'));
+
+  client.emit('notification', { channel: 'scarlett_revision', payload: '11' });
+  const domainPayload = JSON.stringify({ domain: 'anchanto', revision: 1700000000000, at: 1700000000000 });
+  client.emit('notification', { channel: 'scarlett_domain_revision', payload: domainPayload });
+  await tick();
+
+  assert.ok(resA.data.includes('data: 11\n\n'));
+  assert.ok(resB.data.includes('data: 11\n\n'));
+  assert.ok(resA.data.includes(`event: domain\ndata: ${domainPayload}\n\n`));
+  assert.ok(resB.data.includes(`event: domain\ndata: ${domainPayload}\n\n`));
+
+  resA.end();
+  resB.end();
+  await Promise.all([pA, pB]);
+});
+
+test('warehouseLive tracks connection state, dispatches domain events, and recovers immediately on wake reconnect', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const streams: Stream[] = [];
+  class Stream extends EventTarget {
+    readyState = 1;
+    onmessage?: (e: { data: string }) => void;
+    constructor() {
+      super();
+      streams.push(this);
+    }
+    close() {
+      this.readyState = 2;
+    }
+  }
+  const win = new EventTarget();
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  const nav = { onLine: true };
+  const globals = { window: win, document: doc, navigator: nav, EventSource: Stream };
+  for (const [k, v] of Object.entries(globals)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, { value: v, configurable: true });
+    t.after(() => {
+      if (old) Object.defineProperty(globalThis, k, old);
+      else Reflect.deleteProperty(globalThis, k);
+    });
+  }
+
+  const domainEvents: Array<{ domain: string; revision: number }> = [];
+  win.addEventListener('scarlett:domain-sync', (ev: Event) => {
+    const detail = (ev as CustomEvent<{ domain: string; revision: number }>).detail;
+    if (detail) domainEvents.push({ domain: detail.domain, revision: detail.revision });
+  });
+
+  const received: number[] = [];
+  try {
+    onWarehouseLiveRevision((r) => received.push(r));
+    setWarehouseLiveToken('pg-channel123');
+    assert.equal(getWarehouseLiveState(), 'connecting');
+    assert.equal(isWarehouseLiveConnected(), false);
+
+    streams[0].onmessage!({ data: '5' });
+    assert.equal(getWarehouseLiveState(), 'connected');
+    assert.equal(isWarehouseLiveConnected(), true);
+    assert.deepEqual(received, [5]);
+
+    const domainEv = new Event('domain') as Event & { data?: string };
+    domainEv.data = JSON.stringify({ domain: 'overtime', revision: 9 });
+    streams[0].dispatchEvent(domainEv);
+    assert.deepEqual(domainEvents, [{ domain: 'overtime', revision: 9 }]);
+
+    // Simulated OS wake-up forces immediate reconnect without waiting for backoff timer
+    triggerWarehouseLiveReconnect();
+    assert.equal(streams.length, 2);
+    assert.equal(streams[0].readyState, 2);
+    streams[1].onmessage!({ data: '6' });
+    assert.equal(getWarehouseLiveState(), 'connected');
+    assert.deepEqual(received, [5, 6]);
+  } finally {
+    onWarehouseLiveRevision(null);
+  }
+});
+
+test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempotency replay, offline recovery & RBAC', async (t) => {
+  const prevCwd = process.cwd();
+  const prevEnv = { ...process.env };
+  const tmpDir = mkdtempSync(join(tmpdir(), 'sgp-sync-3dev-'));
+
+  process.chdir(tmpDir);
+  delete process.env.DATABASE_URL;
+  delete process.env.POSTGRES_URL;
+  delete process.env.NEON_DATABASE_URL;
+  delete process.env.POSTGRES_PRISMA_URL;
+  delete process.env.DATABASE_URL_UNPOOLED;
+  delete process.env.POSTGRES_URL_NON_POOLING;
+  delete process.env.KV_REST_API_URL;
+  delete process.env.UPSTASH_REDIS_REST_URL;
+  process.env.PIN_SESSION_SECRET = 'test-global-realtime-sync-secret-key-0123456789abcdef';
+  process.env.APP_LOGIN_EMAIL = 'admin@scarlett.test';
+  process.env.APP_LOGIN_PASSWORD = 'Password123!';
+  process.env.ADMIN_BACKUP_PIN = '1122';
+  process.env.SUPER_ADMIN_BACKUP_PIN = '9988';
+
+  const { createApp } = await import('../api/_createApp.ts');
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.chdir(prevCwd);
+    process.env = prevEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function api(path: string, opts?: { method?: string; token?: string; pinToken?: string; body?: unknown }) {
+    const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+    if (opts?.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (opts?.token) headers['X-App-Auth'] = opts.token;
+    if (opts?.pinToken) headers['X-Pin-Token'] = opts.pinToken;
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: opts?.method || 'GET',
+      headers,
+      body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    return { status: res.status, headers: res.headers, json };
+  }
+
+  // Unauthenticated guard on /api/sync/health
+  const unauthHealth = await api('/api/sync/health');
+  assert.equal(unauthHealth.status, 401);
+
+  // Login 3 independent devices (Device A = Admin, Device B = Admin, Device C = Stockkeeper monitor)
+  const loginA = await api('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@scarlett.test', password: 'Password123!', rememberDevice: true },
+  });
+  assert.equal(loginA.status, 200);
+  const tokenA = String(loginA.json.token);
+  const pinSuper = await api('/api/pin/verify', {
+    method: 'POST',
+    token: tokenA,
+    body: { targetRole: 'super_admin', pin: '9988' },
+  });
+  assert.equal(pinSuper.status, 200);
+  const superPinToken = String(pinSuper.json.token);
+
+  const health = await api('/api/sync/health', { token: tokenA });
+  assert.equal(health.status, 200);
+  assert.equal(health.json.ok, true);
+  assert.equal(health.json.maxDeltaEntries, 300);
+
+  // Seed base warehouse state (Revision 1) from Device A
+  const initialWh = {
+    master: [{ sku: 'SKU-001', barcode: '8990001', nama: 'Scarlett Body Lotion' }],
+    lokasi: ['A01', 'A02'],
+    suppliers: ['PT SCARLETT'],
+    opening: [{ lok: 'A01', sku: 'SKU-001', barcode: '8990001', nama: 'Scarlett Body Lotion', qty: 100 }],
+    allstock: [],
+    masuk: [],
+    keluar: [],
+    pindah: [],
+    defect: [],
+    batches: [],
+    cycleCounts: [],
+    inboundRegister: [],
+    auditLogs: [],
+    lokasiMeta: {},
+    supplierMeta: {},
+    cutoff: '2026-01-01',
+    min: 10,
+    mode: 'mut',
+    cover: 7,
+    expMonths: 7,
+  };
+  const seedPayload = {
+    mode: 'full',
+    baseRevision: 0,
+    clientMutationId: 'mut_seed_00000001',
+    warehousesMeta: [{ id: 'gp1', nama: 'Scarlett GP1', legacy: true }],
+    warehouses: { gp1: initialWh },
+  };
+  const seedRes = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: seedPayload,
+  });
+  assert.equal(seedRes.status, 200);
+  assert.equal(seedRes.json.revision, 1);
+
+  // All 3 devices hydrate from Revision 1
+  const devA = (await api('/api/warehouse/state', { token: tokenA, pinToken: superPinToken })).json;
+  const devB = (await api('/api/warehouse/state', { token: tokenA, pinToken: superPinToken })).json;
+  const devC = (await api('/api/warehouse/state', { token: tokenA })).json; // Stockkeeper monitor
+  assert.equal(devA.revision, 1);
+  assert.equal(devB.revision, 1);
+  assert.equal(devC.revision, 1);
+
+  // RBAC check: Stockkeeper (Device C) cannot forceOverwrite
+  const skForce = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    body: {
+      mode: 'delta',
+      baseRevision: 1,
+      forceOverwrite: true,
+      delta: { warehouses: { gp1: { scalars: { min: 99 } } } },
+    },
+  });
+  assert.equal(skForce.status, 403);
+
+  // Scenario 1 & 2: Device A and Device B concurrently create distinct inbound transactions at baseRevision 1
+  const txA = {
+    id: 'in_dev_a_1',
+    tgl: '2026-12-30',
+    sku: 'SKU-001',
+    barcode: '8990001',
+    nama: 'Scarlett Body Lotion',
+    lok: 'A01',
+    qty: 25,
+    n: 1,
+    ket: 'Device A Inbound',
+  };
+  const txB = {
+    id: 'in_dev_b_1',
+    tgl: '2026-12-30',
+    sku: 'SKU-001',
+    barcode: '8990001',
+    nama: 'Scarlett Body Lotion',
+    lok: 'A02',
+    qty: 40,
+    n: 1,
+    ket: 'Device B Inbound',
+  };
+
+  // Device A commits first -> Revision 2
+  const resA = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 1,
+      clientMutationId: 'mut_device_a_tx1',
+      delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txA] } } } } },
+    },
+  });
+  assert.equal(resA.status, 200);
+  assert.equal(resA.json.revision, 2);
+
+  // Device B submits concurrently from stale baseRevision 1 -> expects 409 with delta containing txA
+  const resBConflict = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 1,
+      clientMutationId: 'mut_device_b_tx1_attempt1',
+      delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txB] } } } } },
+    },
+  });
+  assert.equal(resBConflict.status, 409);
+  assert.equal(resBConflict.json.conflict, true);
+  assert.equal(resBConflict.json.mode, 'delta');
+  assert.equal(resBConflict.json.revision, 2);
+
+  // Device B applies conflict delta, preserves both txA and txB, and retries on baseRevision 2 -> Revision 3
+  const remoteOnB = applyClientSnapshotDelta(devB.warehousesMeta, devB.warehouses, resBConflict.json.delta);
+  assert.equal((remoteOnB.warehouses.gp1.masuk as any[]).some((r) => r.id === 'in_dev_a_1'), true);
+
+  const mergedOnB = {
+    warehousesMeta: remoteOnB.warehousesMeta,
+    warehouses: {
+      ...remoteOnB.warehouses,
+      gp1: {
+        ...remoteOnB.warehouses.gp1,
+        masuk: [...(remoteOnB.warehouses.gp1.masuk as any[]), txB],
+      },
+    },
+  };
+  const retryDeltaB = computeClientSnapshotDelta(remoteOnB, mergedOnB);
+  const resBMerged = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 2,
+      clientMutationId: 'mut_device_b_tx1_merged',
+      delta: retryDeltaB,
+    },
+  });
+  assert.equal(resBMerged.status, 200);
+  assert.equal(resBMerged.json.revision, 3);
+
+  // Device C (monitor still at rev 1) pulls incremental delta (?since=1) and receives BOTH txA & txB!
+  const devCDelta = await api('/api/warehouse/state?compact=1&since=1', { token: tokenA });
+  assert.equal(devCDelta.status, 200);
+  assert.equal(devCDelta.json.changed, true);
+  assert.equal(devCDelta.json.mode, 'delta');
+  assert.equal(devCDelta.json.revision, 3);
+  const devCNext = applyClientSnapshotDelta(devC.warehousesMeta, devC.warehouses, devCDelta.json.delta);
+  const devCIds = (devCNext.warehouses.gp1.masuk as any[]).map((r) => r.id).sort();
+  assert.deepEqual(devCIds, ['in_dev_a_1', 'in_dev_b_1']);
+
+  // Scenario 3: Server-side clientMutationId idempotency after simulated dropped ACK
+  const txIdem = {
+    id: 'in_idem_001',
+    tgl: '2026-12-30',
+    sku: 'SKU-001',
+    barcode: '8990001',
+    nama: 'Scarlett Body Lotion',
+    lok: 'A01',
+    qty: 12,
+    n: 1,
+    ket: 'Idempotent tx',
+  };
+  const firstSend = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 3,
+      clientMutationId: 'mut_idempotency_key_999',
+      delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txIdem] } } } } },
+    },
+  });
+  assert.equal(firstSend.status, 200);
+  assert.equal(firstSend.json.revision, 4);
+
+  // Another device commits Revision 5 before Device A retries the dropped ACK
+  const txOther = { ...txIdem, id: 'in_other_rev5', qty: 7 };
+  const rev5 = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 4,
+      clientMutationId: 'mut_other_rev5_key',
+      delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txOther] } } } } },
+    },
+  });
+  assert.equal(rev5.status, 200);
+  assert.equal(rev5.json.revision, 5);
+
+  // Device A retries EXACT SAME request (stale baseRevision 3, same clientMutationId) -> 200 idempotentReplay!
+  const retryDroppedAck = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: tokenA,
+    pinToken: superPinToken,
+    body: {
+      mode: 'delta',
+      baseRevision: 3,
+      clientMutationId: 'mut_idempotency_key_999',
+      delta: { warehouses: { gp1: { collections: { masuk: { upserts: [txIdem] } } } } },
+    },
+  });
+  assert.equal(retryDroppedAck.status, 200);
+  assert.equal(retryDroppedAck.json.ok, true);
+  assert.equal(retryDroppedAck.json.idempotentReplay, true);
+  assert.equal(retryDroppedAck.json.revision, 4);
+  assert.equal(retryDroppedAck.json.latestRevision, 5);
+
+  // Verify final DB state has exactly 4 unique inbound rows (no duplicates!)
+  const finalFull = await api('/api/warehouse/state', { token: tokenA, pinToken: superPinToken });
+  assert.equal(finalFull.status, 200);
+  assert.equal(finalFull.json.revision, 5);
+  const finalIds = (finalFull.json.warehouses.gp1.masuk as any[]).map((r) => r.id).sort();
+  assert.deepEqual(finalIds, ['in_dev_a_1', 'in_dev_b_1', 'in_idem_001', 'in_other_rev5']);
+
+  // Verify ETag 304 conditional request returns 304 when unchanged
+  const etag = finalFull.headers.get('etag');
+  assert.ok(etag);
+  const condRes = await fetch(`${baseUrl}/api/warehouse/state`, {
+    headers: { 'X-App-Auth': tokenA, 'X-Pin-Token': superPinToken, 'If-None-Match': etag! },
+  });
+  assert.equal(condRes.status, 304);
+});

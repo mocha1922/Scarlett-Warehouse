@@ -466,7 +466,7 @@ export async function initAppAuthGate(_hadValidLocalSession?: boolean) {
   });
 
   document.addEventListener('visibilitychange', () => refreshSharedSyncSchedule('visibility'));
-  window.addEventListener('pagehide', () => flushSharedSyncPush());
+  window.addEventListener('pagehide', () => flushSharedSyncPush(true));
   window.addEventListener('online', () => refreshSharedSyncSchedule('online'));
   window.addEventListener('offline', () => refreshSharedSyncSchedule('offline'));
 

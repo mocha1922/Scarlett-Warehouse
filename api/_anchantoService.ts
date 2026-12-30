@@ -21,7 +21,7 @@ import {
   type WarehouseMappingRule,
 } from '../src/app/core/anchantoComparison.js';
 import { ensureRelationalSchema } from './_dbSchema.js';
-import { getPool, hasPostgresConfig, redactPgErrorMessage } from './_postgres.js';
+import { getPool, hasPostgresConfig, notifyDomainRevision, redactPgErrorMessage } from './_postgres.js';
 import { getOrComputeWarehouseStockIndex } from './_stockEngine.js';
 import { AppHttpError, formatServerWibDateTime } from './_storageCore.js';
 
@@ -851,6 +851,7 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
         return { credsChanged };
       });
 
+      void notifyDomainRevision('anchanto', Date.now(), pool);
       res.json({
         ok: true,
         message: result.credsChanged
@@ -897,6 +898,7 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
         });
       });
 
+      void notifyDomainRevision('anchanto', Date.now(), pool);
       res.json({ ok: true, message: 'Koneksi Anchanto diputuskan dan kredensial/session telah dihapus dengan aman.' });
     })
   );
@@ -1009,6 +1011,7 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
       return { id: jobId, jobType: params.jobType, warehouseScope: params.warehouseScope, quantityType: qtyType };
     });
 
+    void notifyDomainRevision('anchanto', Date.now(), pool);
     return { job, workerOnline: workerInfo.anyOnline };
   }
 
@@ -1117,6 +1120,7 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
       if (!updated) {
         throw new AppHttpError(404, 'Job tidak ditemukan atau sudah selesai.');
       }
+      void notifyDomainRevision('anchanto', Date.now(), pool);
       res.json({ ok: true, message: 'Pekerjaan sinkronisasi dibatalkan.' });
     })
   );
@@ -1214,6 +1218,7 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
         });
       });
 
+      void notifyDomainRevision('anchanto', Date.now(), pool);
       res.json({ ok: true, nextSyncAt, message: 'Pengaturan integrasi Anchanto disimpan.' });
     })
   );
@@ -2213,6 +2218,7 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
         return { snapshotId: job.snapshot_id, totalRecords, totalSkus, totalWarehouses, durationMs };
       });
 
+      void notifyDomainRevision('anchanto', Date.now(), pool);
       res.json({ ok: true, ...finalResult });
     })
   );
@@ -2315,6 +2321,7 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
         return { nextStatus, retried: shouldRetry };
       });
 
+      void notifyDomainRevision('anchanto', Date.now(), pool);
       res.json({ ok: true, ...out });
     })
   );

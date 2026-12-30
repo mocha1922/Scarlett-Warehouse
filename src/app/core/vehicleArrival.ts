@@ -140,6 +140,7 @@ export interface VehicleArrivalSummary {
 }
 
 export interface ArrivalDraftItemInput {
+  productNote?: string;
   id?: string;
   barcode?: string;
   sku: string;
@@ -1088,6 +1089,11 @@ export function validateVehicleArrivalDraft(
           { barcode: prod.barcode, sku: prod.sku, nama: prod.nama },
           prevRow
         );
+        if (it.productNote !== undefined) {
+          const note = it.productNote.trim().slice(0, 500);
+          if (note) built.productNote = note;
+          else delete built.productNote;
+        }
         if (ket) built.ket = ket;
         else delete built.ket;
         if (!prevRow) built.created_by = adminName;

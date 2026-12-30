@@ -163,6 +163,7 @@ function buildStateFromArrival(arrival: VehicleArrivalSummary): BuilderState {
         poNumber: po.poNumber,
         items: po.lines.map((ln) => ({
           id: ln.lineId,
+          productNote: ln.line.productNote || '',
           sku: ln.line.sku,
           barcode: ln.line.barcode,
           nama: ln.line.nama,
@@ -453,7 +454,12 @@ function buildArrivalCardsHtml(
             html +=
               '<tr>' +
               '<td class="mono"><strong>' + esc(ln.line.sku) + '</strong>' + (ln.line.barcode ? '<div class="muted" style="font-size:11px">' + esc(ln.line.barcode) + '</div>' : '') + '</td>' +
-              '<td><strong>' + esc(ln.line.nama || ln.line.sku) + '</strong></td>' +
+              '<td><strong>' + esc(ln.line.nama || ln.line.sku) + '</strong>' +
+              (ln.line.productNote ? '<div style="white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px"><strong>Ket.</strong> ' + esc(ln.line.productNote) + '</div>' : '') +
+              (opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && ln.lineId ?
+                '<details style="margin-top:6px"><summary style="cursor:pointer">' + (ln.line.productNote ? 'Edit Keterangan' : '+ Keterangan') +
+                '</summary><textarea class="input" maxlength="500" rows="3" style="min-width:180px" aria-label="Keterangan produk ' + esc(ln.line.sku) + '" placeholder="Opsional, misalnya dus penyok">' + esc(ln.line.productNote || '') +
+                '</textarea><button type="button" class="btn btn-sm" data-note-line="' + esc(ln.lineId) + '">Simpan Keterangan</button></details>' : '') + '</td>' +
               '<td class="right num"><strong>' + fmtNum(ln.expectedQty) + '</strong></td>' +
               (appState.W.cur === 'gp1' ?
                 '<td class="right num">' + fmtNum(ln.receivedQty - (ln.line.gp1Packing?.qty || 0)) + '</td>' +
@@ -591,7 +597,7 @@ export function renderDocumentComparison(root, d, _legacy) {
         sj.supplier,
         ...sj.pos.flatMap((po) => [
           po.poNumber,
-          ...po.lines.flatMap((ln) => [ln.line.sku, ln.line.barcode, ln.line.nama]),
+          ...po.lines.flatMap((ln) => [ln.line.sku, ln.line.barcode, ln.line.nama, ln.line.productNote]),
         ]),
       ]),
     ]
@@ -950,7 +956,7 @@ export function renderDocumentComparison(root, d, _legacy) {
       rows
         .map(
           ([sku, v]) =>
-            '<tr data-sj-item><td class="mono">' + esc(sku) + '</td><td>' + esc(v.nama) + '</td><td class="right num">' + fmtNum(v.expected) + '</td><td class="right num">' + fmtNum(v.received) + '</td><td class="right num">' + (v.received > v.expected ? '+' : '') + fmtNum(v.received - v.expected) + '</td></tr>'
+            '<tr data-sj-item><td class="mono">' + esc(sku) + '</td><td>' + esc(v.nama) + documentLines.filter(r => normSku(r.sku || r.barcode) === sku && r.productNote).map(r => '<div style="white-space:pre-wrap;overflow-wrap:anywhere">' + esc((r.poNumber || r.po_delivery_number || 'Ket.') + ' · ' + r.productNote) + '</div>').join('') + '</td><td class="right num">' + fmtNum(v.expected) + '</td><td class="right num">' + fmtNum(v.received) + '</td><td class="right num">' + (v.received > v.expected ? '+' : '') + fmtNum(v.received - v.expected) + '</td></tr>'
         )
         .join('') +
       '</tbody></table></div></td></tr>';
@@ -958,6 +964,32 @@ export function renderDocumentComparison(root, d, _legacy) {
   html += '</tbody></table></div></div>';
 
   root.innerHTML = html;
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-note-line]').forEach(button => {
+    const id = button.dataset.noteLine;
+    const original = register.find(r => r.id === id);
+    const previous = String(original?.productNote || '');
+    button.onclick = () => {
+      if (!original || !id || warehouse !== appState.W.cur || !['admin','super_admin'].includes(getEffectiveRole())) return;
+      const input = button.closest('details')?.querySelector('textarea');
+      if (!input) return;
+      const note = input.value.trim().slice(0,500);
+      if (note === previous) return showToast('Keterangan belum berubah.', 'warn');
+      if (!note && !window.confirm('Hapus keterangan produk ' + original.sku + '?')) return;
+      const data = curData();
+      const row = filterActiveRecords(data.inboundRegister).find(r => r.id === id);
+      if (!row || row.forceCompleted || row.sku !== original.sku || String(row.productNote || '') !== previous)
+        return showToast('Data berubah. Buka ulang detail SJ.', 'warn');
+      const before = {...row};
+      if (note) row.productNote = note;
+      else delete row.productNote;
+      stampUpdateMetadata(row,before);
+      recordAuditEvent(data,{module:'SURAT_JALAN',action:'UPDATE_PRODUCT_NOTE',entityId:id,
+        entityLabel:row.noDoc + ' · ' + row.sku,summary:(note ? 'Simpan' : 'Hapus') + ' keterangan produk ' + row.sku,before,after:row});
+      writeWarehouseData(warehouse,data);
+      renderApp();
+      showToast(note ? 'Keterangan produk disimpan.' : 'Keterangan produk dihapus.', 'ok');
+    };
+  });
   if (warehouse === 'gp1') {
     (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-pack-line],[data-pack-remove]').forEach(button => {
       const id = button.dataset.packLine || button.dataset.packRemove;
@@ -1600,6 +1632,7 @@ export function renderDocumentComparison(root, d, _legacy) {
               const packing = ln.line.gp1Packing;
               rowArr.push(ln.receivedQty - (packing?.qty || 0),packing?.qty || 0,packing?.by || '',packing?.at || '');
             }
+            rowArr.push(ln.line.productNote || '');
             detailRows.push(rowArr);
             if (ln.variance !== 0) diffRows.push(rowArr);
           }
@@ -1630,6 +1663,10 @@ export function renderDocumentComparison(root, d, _legacy) {
     if (warehouse === 'gp1') {
       detailHeaders.push('Storage','Packingan','PIC Packingan','Waktu Packingan (WIB)');
       detailWidths.push(14,14,24,24);
+    }
+    detailHeaders.push('Keterangan Produk');
+    detailWidths.push(42);
+    if (warehouse === 'gp1') {
       addSheet('Packingan',detailHeaders,detailRows.filter(row=>Number(row[19])>0),detailWidths);
     }
     addSheet('Detail SJ PO SKU', detailHeaders, detailRows, detailWidths);
@@ -1801,12 +1838,12 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
     sheet(
       'Surat Jalan',
-      ['Receiving ID', 'Tanggal SJ', 'No. SJ', 'No. PO', 'SKU', 'Nama Barang', 'Qty SJ', 'Supplier', 'Plat', 'Pengemudi', 'Admin', 'Keterangan'],
+      ['Receiving ID', 'Tanggal SJ', 'No. SJ', 'No. PO', 'SKU', 'Nama Barang', 'Qty SJ', 'Supplier', 'Plat', 'Pengemudi', 'Admin', 'Keterangan', 'Keterangan Produk'],
       register
         .filter(included(scopedKeyForRegister))
         .sort(sortDate)
-        .map((r) => [r.receivingId || r.arrivalId || '', r.tgl, r.sjNumber || documentNumber(r), r.poNumber || r.po_delivery_number || '', r.sku, r.nama, Number(r.qty || 0), r.supplier, r.vehicle_plate_number || r.noPlat, r.driver_name || r.driver, r.created_by || '', r.ket || '']),
-      [22, 14, 20, 20, 15, 40, 12, 24, 16, 20, 20, 32]
+        .map((r) => [r.receivingId || r.arrivalId || '', r.tgl, r.sjNumber || documentNumber(r), r.poNumber || r.po_delivery_number || '', r.sku, r.nama, Number(r.qty || 0), r.supplier, r.vehicle_plate_number || r.noPlat, r.driver_name || r.driver, r.created_by || '', r.ket || '', r.productNote || '']),
+      [22, 14, 20, 20, 15, 40, 12, 24, 16, 20, 20, 32, 42]
     );
     sheet(
       'Barang Masuk',
@@ -2199,6 +2236,7 @@ function renderSimplifiedCreateFormHtml(
         '<div class="table-wrap"><table><thead><tr>' +
         '<th style="min-width:180px">SKU / Barcode *</th>' +
         '<th style="min-width:210px">Nama Barang (Otomatis)</th>' +
+        '<th style="min-width:180px">Keterangan Produk (opsional)</th>' +
         '<th style="width:120px">Qty *</th>' +
         '<th style="width:74px">Satuan</th>' +
         '<th style="width:60px" class="right">Aksi</th>' +
@@ -2218,6 +2256,7 @@ function renderSimplifiedCreateFormHtml(
           '<tr>' +
           '<td><input class="input mono" list="sj-products-bc" data-b-item-sku="' + si + ':' + pi + ':' + ii + '" placeholder="Ketik SKU / Barcode…" value="' + esc(it.sku || it.barcode || '') + '" /></td>' +
           '<td data-b-item-name="' + si + ':' + pi + ':' + ii + '">' + nameCell + '</td>' +
+          '<td><textarea class="input" rows="2" maxlength="500" aria-label="Keterangan produk" placeholder="Opsional" data-b-note="' + si + ':' + pi + ':' + ii + '">' + esc(it.productNote || '') + '</textarea></td>' +
           '<td><input class="input num" type="number" min="1" step="1" data-b-item-qty="' + si + ':' + pi + ':' + ii + '" placeholder="0" value="' + (qn > 0 ? esc(String(qn)) : '') + '" /></td>' +
           '<td><span class="badge badge-neutral">PCS</span></td>' +
           '<td class="right">' +
@@ -2319,6 +2358,8 @@ function bindCreateFormHandlers(
         if (poNoEl) po.poNumber = poNoEl.value.trim();
         po.items.forEach((it, ii) => {
           const skuEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-item-sku="' + si + ':' + pi + ':' + ii + '"]');
+          const noteEl = (root as HTMLElement).querySelector<HTMLTextAreaElement>('[data-b-note="' + si + ':' + pi + ':' + ii + '"]');
+          if (noteEl) it.productNote = noteEl.value.trim();
           const qtyEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-item-qty="' + si + ':' + pi + ':' + ii + '"]');
           if (skuEl) {
             const raw = skuEl.value.trim();

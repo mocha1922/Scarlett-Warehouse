@@ -27,6 +27,7 @@ function ensureRevBroadcast(): BroadcastChannel | null {
   if (revBroadcast || typeof BroadcastChannel === 'undefined') return revBroadcast;
   try {
     revBroadcast = new BroadcastChannel(REVISION_BC_NAME);
+    (revBroadcast as unknown as { unref?: () => void }).unref?.();
     revBroadcast.onmessage = (ev) => {
       const msg = ev.data as {
         channel?: string;

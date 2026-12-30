@@ -193,6 +193,7 @@ test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempote
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   t.after(async () => {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     process.chdir(prevCwd);
     process.env = prevEnv;
@@ -466,4 +467,15 @@ test('3-device HTTP integration: live delta sync, concurrent 409 merge, idempote
     headers: { 'X-App-Auth': tokenA, 'X-Pin-Token': superPinToken, 'If-None-Match': etag! },
   });
   assert.equal(condRes.status, 304);
+
+  // Scenario 4: Offline device with expired/unrecognized revision (since=0) cleanly falls back to full snapshot recovery
+  const fullRecovery = await api('/api/warehouse/state?compact=1&since=0', { token: tokenA, pinToken: superPinToken });
+  assert.equal(fullRecovery.status, 200);
+  assert.equal(fullRecovery.json.changed, true);
+  assert.equal(fullRecovery.json.mode, 'full');
+  assert.equal(fullRecovery.json.revision, 5);
+  assert.deepEqual(
+    (fullRecovery.json.warehouses.gp1.masuk as any[]).map((r) => r.id).sort(),
+    ['in_dev_a_1', 'in_dev_b_1', 'in_idem_001', 'in_other_rev5']
+  );
 });

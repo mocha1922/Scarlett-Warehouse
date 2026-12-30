@@ -50,6 +50,7 @@ function ensureDomainChannel() {
   if (domainChannel || typeof BroadcastChannel !== 'function') return;
   try {
     domainChannel = new BroadcastChannel(DOMAIN_BC_NAME);
+    (domainChannel as unknown as { unref?: () => void }).unref?.();
     domainChannel.onmessage = (ev) => {
       const msg = ev.data as DomainSyncEventDetail | null;
       if (!msg || typeof msg !== 'object') return;

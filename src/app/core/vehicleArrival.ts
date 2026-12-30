@@ -275,6 +275,17 @@ export function getArrivalStatusMeta(status: ArrivalStatus): { label: string; ba
   }
 }
 
+// Read-only projection for SJ reconciliation. Never append these rows to warehouse.masuk.
+export function packingReceipts(register: any[]): any[] {
+  return filterActiveRecords(register).filter(r => r.gp1Packing?.qty > 0).map(r => ({
+    id: 'packing:' + r.id, packingLine: r.id, inboundLineId: r.id,
+    arrivalId: r.arrivalId || r.receivingId || '', noDoc: r.noDoc || r.sjNumber,
+    sjNumber: r.sjNumber, poNumber: r.poNumber, tgl: r.tgl, sku: r.sku, barcode: r.barcode,
+    nama: r.nama, supplier: r.supplier, qty: r.gp1Packing.qty, lok: 'Packingan',
+    by: r.gp1Packing.by, ancanthoDone: r.gp1Packing.done === true
+  }));
+}
+
 export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[]): VehicleArrivalSummary[] {
   const activeRegister = filterActiveRecords(inboundRegisterRaw).map(normalizeSuratJalanRecord);
   const activeMasuk = filterActiveRecords(masukRaw);
@@ -483,6 +494,14 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     }
   }
 
+  // Add after allocating physical storage receipts so Packingan cannot shift their allocation.
+  for (const receipt of packingReceipts(activeRegister)) {
+    const entry = lineById.get(receipt.inboundLineId);
+    if (entry) {
+      entry.receipts.push(receipt);
+      entry.receivedQty += receipt.qty;
+    }
+  }
   const summaries: VehicleArrivalSummary[] = [];
 
   for (const [arrivalKey, entries] of linesByArrival.entries()) {

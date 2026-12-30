@@ -3900,10 +3900,33 @@ export function createApp(options?: CreateAppOptions) {
     for (const [warehouse, patch] of Object.entries(delta.warehouses || {})) {
       const receipts = (patch.collections?.masuk?.upserts || []).filter(isPlainObject)
         .filter(row => row.ancanthoDone === true && typeof row.sjApprovalDocument === 'string' && !row.deleted_at);
-      if (!receipts.length) continue;
+      const registerEdits = (patch.collections?.inboundRegister?.upserts || []).filter(isPlainObject);
+      if (!receipts.length && !registerEdits.length && !patch.collections?.inboundRegister?.removes?.length) continue;
       const before = previous[warehouse] || {};
       const after = next[warehouse] || {};
       const active = (value: unknown) => (Array.isArray(value) ? value : []).filter(isPlainObject).filter(row => !row.deleted_at);
+      const packingApprovals: Record<string,unknown>[] = [];
+      const priorLines = new Map(active(before.inboundRegister).map(row => [row.id,row]));
+      for (const id of patch.collections?.inboundRegister?.removes || []) {
+        if (priorLines.get(id)?.gp1Packing) return 'Hapus Packingan dahulu sebelum menghapus SJ.';
+      }
+      for (const row of registerEdits) {
+        const prior = priorLines.get(row.id);
+        const old = prior?.gp1Packing;
+        const pack = row.gp1Packing;
+        if (!pack && !old) continue;
+        if (warehouse !== 'gp1' || !prior || row.deleted_at || prior.forceCompleted ||
+            ['sku','barcode','tgl','noDoc','arrivalId','poNumber','qty'].some(k => prior[k] !== row[k]))
+          return 'Packingan hanya untuk baris SJ GP1 aktif yang sama.';
+        if (isPlainObject(old) && old.done === true && (!isPlainObject(pack) || pack.done !== true || pack.qty !== old.qty || pack.by !== old.by || pack.at !== old.at))
+          return 'Packingan sudah selesai.';
+        if (!pack) continue;
+        if (!isPlainObject(pack) || !Number.isSafeInteger(pack.qty) || Number(pack.qty) < 1 ||
+            typeof pack.by !== 'string' || !pack.by.trim() || typeof pack.at !== 'string' || typeof pack.done !== 'boolean')
+          return 'Data Packingan GP1 tidak valid.';
+        if (pack.done && !(isPlainObject(old) && old.done)) packingApprovals.push(row);
+      }
+      if (!receipts.length && !packingApprovals.length) continue;
       const oldById = new Map(active(before.masuk).map(row => [row.id, row]));
       const activeRegister = active(after.inboundRegister);
       const multiArrivalDocs = multiArrivalDocKeysFrom(activeRegister);
@@ -3921,7 +3944,7 @@ export function createApp(options?: CreateAppOptions) {
         }
         return baseKey;
       };
-      const targetDocs = new Set<string>();
+      const targetDocs = new Set<string>(packingApprovals.map(scopedForRegister));
       for (const row of receipts) {
         const prior = oldById.get(row.id);
         if (prior?.ancanthoDone === true) continue;
@@ -3941,6 +3964,10 @@ export function createApp(options?: CreateAppOptions) {
           if (!details) continue;
           const sku = normSku(row.sku || row.barcode);
           details[side].set(sku,(details[side].get(sku) || 0) + Number(row.qty || 0));
+          if (warehouse === 'gp1' && collection === 'inboundRegister' && isPlainObject(row.gp1Packing)) {
+            if (row.gp1Packing.done !== true) return 'Submit Packingan bersama SJ.';
+            details.actual.set(sku,(details.actual.get(sku) || 0) + Number(row.gp1Packing.qty));
+          }
           const previousReceipt = collection === 'masuk' ? oldById.get(row.id) : undefined;
           const supplier = String(previousReceipt?.supplier || row.supplier || '').trim().toUpperCase().replace(/\s+/g,' ');
           if (supplier) details.suppliers.add(supplier);

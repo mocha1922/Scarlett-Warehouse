@@ -27,6 +27,7 @@ import {
 import {
   buildUnregisteredPlateRecaps,
   buildVehicleArrivals,
+  packingReceipts,
   generateReceivingId,
   getArrivalGroupKey,
   inspectRepeatedSjMatches,
@@ -72,6 +73,7 @@ export function compareDocuments(data) {
       const items = docs.get(doc)!;
       const item = items.get(sku) || { nama: row.nama || sku, received: 0, expected: 0 };
       item[side] += Number(row.qty || 0);
+      if (side === 'expected') item.received += Number(row.gp1Packing?.qty || 0);
       items.set(sku, item);
     }
   }
@@ -150,7 +152,7 @@ function buildStateFromArrival(arrival: VehicleArrivalSummary): BuilderState {
   const lockedSjs: string[] = [];
   const editableSjs: ArrivalDraftSjInput[] = [];
   for (const sj of arrival.sjs) {
-    if (sj.hasAnyDone || sj.forceCompleted) {
+    if (sj.hasAnyDone || sj.forceCompleted || sj.pos.some(po => po.lines.some(l => l.line.gp1Packing))) {
       lockedSjs.push(sj.sjNumber);
       continue;
     }
@@ -426,7 +428,7 @@ function buildArrivalCardsHtml(
             '<span class="muted" style="font-size:12px">SJ: <strong>' + fmtNum(po.totalExpectedQty) + '</strong> · Aktual: <strong>' + fmtNum(po.totalReceivedQty) + '</strong> · Diproses: <strong>' + fmtNum(po.totalProcessedQty) + '</strong> · Sisa: <strong>' + fmtNum(po.totalRemainingQty) + '</strong> PCS</span>' +
             '</div>' +
             '<div class="table-wrap"><table><thead><tr>' +
-            '<th>SKU &amp; Barcode</th><th>Nama Barang</th><th class="right">Qty SJ/PO</th><th class="right">Aktual Diterima</th><th class="right">Diproses</th><th class="right">Sisa</th><th>Status</th><th>Penerimaan Stockkeeper</th>' +
+            '<th>SKU &amp; Barcode</th><th>Nama Barang</th><th class="right">Qty SJ/PO</th>' + (appState.W.cur === 'gp1' ? '<th>Storage</th><th>Packingan</th><th>Gap</th>' : '') + '<th class="right">Aktual Diterima</th><th class="right">Diproses</th><th class="right">Sisa</th><th>Status</th><th>Penerimaan Stockkeeper</th>' +
             '</tr></thead><tbody>';
 
           for (const ln of po.lines) {
@@ -453,6 +455,14 @@ function buildArrivalCardsHtml(
               '<td class="mono"><strong>' + esc(ln.line.sku) + '</strong>' + (ln.line.barcode ? '<div class="muted" style="font-size:11px">' + esc(ln.line.barcode) + '</div>' : '') + '</td>' +
               '<td><strong>' + esc(ln.line.nama || ln.line.sku) + '</strong></td>' +
               '<td class="right num"><strong>' + fmtNum(ln.expectedQty) + '</strong></td>' +
+              (appState.W.cur === 'gp1' ?
+                '<td class="right num">' + fmtNum(ln.receivedQty - (ln.line.gp1Packing?.qty || 0)) + '</td>' +
+                '<td>' + fmtNum(ln.line.gp1Packing?.qty || 0) +
+                (ln.line.gp1Packing ? '<div class="muted">' + esc(ln.line.gp1Packing.by + ' · ' + ln.line.gp1Packing.at) + '</div>' : '') +
+                (opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && !ln.line.gp1Packing?.done && ln.lineId
+                  ? '<div><button type="button" class="btn btn-sm" data-pack-line="' + esc(ln.lineId) + '">' + (ln.line.gp1Packing ? 'Edit Packingan' : '+ Input Packingan') + '</button>' +
+                    (ln.line.gp1Packing ? ' <button type="button" class="btn btn-sm btn-danger" data-pack-remove="' + esc(ln.lineId) + '">Hapus Packingan</button>' : '') + '</div>' : '') +
+                '</td><td class="right num ' + dCls + '">' + (ln.variance > 0 ? '+' : '') + fmtNum(ln.variance) + '</td>' : '') +
               '<td class="right num"><strong>' + fmtNum(ln.receivedQty) + '</strong></td>' +
               '<td class="right num">' + fmtNum(ln.processedQty) + '</td>' +
               '<td class="right num"><span class="' + dCls + '">' + fmtNum(ln.remainingQty) + (ln.variance > 0 ? ' (+' + fmtNum(ln.variance) + ')' : '') + '</span></td>' +
@@ -503,7 +513,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   const warehouseName = getWhMeta(warehouse).nama;
   const master = filterActiveRecords(d.master);
   const register = filterActiveRecords(d.inboundRegister);
-  const receipts = filterActiveRecords(d.masuk);
+  const receipts = [...filterActiveRecords(d.masuk), ...packingReceipts(register)];
   const suppliers = getAllSuppliers(d);
   const arrivals = buildVehicleArrivals(d.inboundRegister, d.masuk);
   const unregisteredPlates = buildUnregisteredPlateRecaps(d.inboundRegister, d.masuk);
@@ -948,6 +958,37 @@ export function renderDocumentComparison(root, d, _legacy) {
   html += '</tbody></table></div></div>';
 
   root.innerHTML = html;
+  if (warehouse === 'gp1') {
+    (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-pack-line],[data-pack-remove]').forEach(button => {
+      const id = button.dataset.packLine || button.dataset.packRemove;
+      const original = register.find(r => r.id === id);
+      const snapshot = JSON.stringify(original);
+      button.onclick = () => {
+        if (!original || appState.W.cur !== warehouse || !['admin','super_admin'].includes(getEffectiveRole())) return;
+        const remove = !!button.dataset.packRemove;
+        const label = original.noDoc + ' · ' + original.sku + ' · ' + original.nama;
+        const input = remove ? '0' : window.prompt(label + '\nTotal aktual Packingan (PCS), tanpa pemisah ribuan', String(original.gp1Packing?.qty ?? ''));
+        if (input === null) return;
+        const qty = Number(input.trim());
+        if (!remove && (!/^\d+$/.test(input.trim()) || !Number.isSafeInteger(qty) || qty < 1)) return showToast('Isi PCS bulat positif. Untuk menghapus gunakan Hapus Packingan.', 'warn');
+        if (qty === original.gp1Packing?.qty) return;
+        if (!window.confirm(label + '\n' + (remove ? 'Hapus catatan Packingan?' : 'Simpan total ' + fmtNum(qty) + ' PCS ke Packingan?') + '\nSaldo storage tidak berubah.')) return;
+        const data = curData();
+        const row = filterActiveRecords(data.inboundRegister).find(r => r.id === id);
+        if (!row || JSON.stringify(row) !== snapshot || row.forceCompleted || row.gp1Packing?.done) return showToast('SJ berubah atau selesai. Buka ulang detail.', 'warn');
+        const actor = String(window.__sgpCloud?.getUser?.()?.displayName || appState.W.user || 'Admin');
+        const before = {...row};
+        if (remove) delete row.gp1Packing;
+        else row.gp1Packing = {qty,by:actor,at:formatWibDateTime(),done:false};
+        stampUpdateMetadata(row,before,{actor});
+        recordAuditEvent(data,{module:'SURAT_JALAN',action:remove?'DELETE_PACKING':'SAVE_PACKING',entityId:row.id,entityLabel:label,
+          actor,summary:'Packingan GP1 ' + label + ' · ' + (before.gp1Packing?.qty || 0) + ' → ' + qty + ' PCS',before,after:row});
+        writeWarehouseData(warehouse,data);
+        renderApp();
+        showToast(remove ? 'Packingan dihapus.' : 'Packingan disimpan.', 'ok');
+      };
+    });
+  }
   (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-pick-receipt]').forEach(button => {
     button.onclick = () => openReceiptPicker(warehouse, button.dataset.pickReceipt!);
   });
@@ -1016,7 +1057,7 @@ export function renderDocumentComparison(root, d, _legacy) {
       lines.push(row);
       registerByDoc.set(doc, lines);
     }
-    for (const row of filterActiveRecords(data.masuk)) {
+    for (const row of [...filterActiveRecords(data.masuk), ...packingReceipts(activeReg)]) {
       const doc = resolve(row);
       if (!selectedSet.has(doc)) continue;
       if (cleanScope) {
@@ -1094,6 +1135,13 @@ export function renderDocumentComparison(root, d, _legacy) {
     for (const { doc, header, targets, plateMatchedIds, lineMetaByReceiptId } of approvals) {
       for (const row of targets) {
         const before = { ...row };
+        if (row.packingLine) {
+          const source = activeReg.find(r => r.id === row.packingLine)!;
+          const previous = {...source};
+          source.gp1Packing = {...source.gp1Packing,done:true};
+          stampUpdateMetadata(source,previous,{actor});
+          continue;
+        }
         const linkedMeta = plateMatchedIds.has(String(row.id)) ? lineMetaByReceiptId.get(String(row.id)) : undefined;
         Object.assign(row, {
           ...(linkedMeta
@@ -1548,6 +1596,10 @@ export function renderDocumentComparison(root, d, _legacy) {
               [...new Set(ln.receipts.map((r) => r.by).filter(Boolean))].join(', '),
               [...new Set(ln.receipts.map((r) => r.lok).filter(Boolean))].join(', '),
             ];
+            if (warehouse === 'gp1') {
+              const packing = ln.line.gp1Packing;
+              rowArr.push(ln.receivedQty - (packing?.qty || 0),packing?.qty || 0,packing?.by || '',packing?.at || '');
+            }
             detailRows.push(rowArr);
             if (ln.variance !== 0) diffRows.push(rowArr);
           }
@@ -1575,6 +1627,11 @@ export function renderDocumentComparison(root, d, _legacy) {
       'Lokasi',
     ];
     const detailWidths = [22, 14, 16, 20, 24, 20, 20, 15, 18, 40, 12, 12, 12, 11, 11, 16, 20, 18];
+    if (warehouse === 'gp1') {
+      detailHeaders.push('Storage','Packingan','PIC Packingan','Waktu Packingan (WIB)');
+      detailWidths.push(14,14,24,24);
+      addSheet('Packingan',detailHeaders,detailRows.filter(row=>Number(row[19])>0),detailWidths);
+    }
     addSheet('Detail SJ PO SKU', detailHeaders, detailRows, detailWidths);
     addSheet('Selisih Penerimaan', detailHeaders, diffRows, detailWidths);
     XLSX.writeFile(book, filenamePrefix + '-' + todayISO() + '.xlsx');
@@ -1754,12 +1811,16 @@ export function renderDocumentComparison(root, d, _legacy) {
     sheet(
       'Barang Masuk',
       ['Receiving ID', 'Tanggal Masuk', 'No. SJ', 'No. PO', 'SKU', 'Nama Barang', 'Qty Masuk', 'Lokasi', 'Keterangan'],
-      receipts
+      receipts.filter(r=>!r.packingLine)
         .filter(included(scopedKeyForReceipt))
         .sort(sortDate)
         .map((r) => [r.arrivalId || r.receivingId || '', r.tgl, r.sjNumber || documentNumber(r), r.poNumber || r.po_delivery_number || '', r.sku, r.nama, Number(r.qty || 0), r.lok, r.ket || '']),
       [22, 14, 20, 20, 15, 40, 12, 16, 32]
     );
+    if (warehouse === 'gp1') sheet('Packingan',
+      ['Tanggal SJ','No. SJ','PO','SKU','Nama Barang','Qty Packingan','PIC','Waktu (WIB)'],
+      register.filter(included(scopedKeyForRegister)).filter(r=>r.gp1Packing).map(r=>[r.tgl,r.noDoc,r.poNumber,r.sku,r.nama,r.gp1Packing.qty,r.gp1Packing.by,r.gp1Packing.at]),
+      [15,22,22,15,40,14,24,24]);
     const differences: unknown[][] = [];
     for (const [doc, skus] of selected) {
       for (const [sku, item] of docs.get(doc!) || []) {

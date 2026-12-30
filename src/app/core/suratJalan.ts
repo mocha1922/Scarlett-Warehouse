@@ -41,6 +41,7 @@ export interface SuratJalanRecord {
   updated_by?: string;
   deleted_at?: string;
   deleted_by?: string;
+  gp1Packing?: { qty: number; by: string; at: string; done: boolean };
   forceCompleted?: boolean;
   forceCompletedType?: 'ALREADY_RECEIVED' | 'WITHOUT_RECEIPT' | 'PARTIAL_RECEIPT';
   forceCompletedStatusLabel?: string;
@@ -280,6 +281,7 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
 
   return {
     id: String(src.id ?? ''),
+    ...(src.gp1Packing?.qty > 0 ? { gp1Packing: { ...src.gp1Packing } } : {}),
     ...(arrivalId ? { arrivalId } : {}),
     ...(receivingId ? { receivingId } : {}),
     ...(arrivalTime ? { arrivalTime } : {}),

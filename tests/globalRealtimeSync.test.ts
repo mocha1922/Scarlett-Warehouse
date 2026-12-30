@@ -638,6 +638,29 @@ test('hasWarehouseLiveToken tracks configured unified live token cleanly', (t) =
   }
 });
 
+test('saveState & buildAuthHeaders never drop active Admin/Super Admin X-Pin-Token when pinToken arg is null/undefined', () => {
+  const bridgeSrc = readFileSync('src/cloudBridge.ts', 'utf8');
+  const start = bridgeSrc.indexOf('function buildAuthHeaders(');
+  const end = bridgeSrc.indexOf('export function initCloudBridge(');
+  assert.ok(start >= 0 && end > start);
+  const fnCode = stripTypeScriptTypes(bridgeSrc.slice(start, end));
+  const buildAuthHeaders = runInNewContext(
+    `const pinTokenProvider = () => 'super-admin-pin-token.sig';\n${fnCode}\nbuildAuthHeaders`,
+    {}
+  );
+  // Undefined or null pinToken MUST fall back to active pinTokenProvider()
+  assert.equal(buildAuthHeaders('auth-tok', undefined)['X-Pin-Token'], 'super-admin-pin-token.sig');
+  assert.equal(buildAuthHeaders('auth-tok', null)['X-Pin-Token'], 'super-admin-pin-token.sig');
+  // Explicit token overrides provider
+  assert.equal(buildAuthHeaders('auth-tok', 'explicit-pin.sig')['X-Pin-Token'], 'explicit-pin.sig');
+  // Explicit empty string intentionally suppresses PIN header (e.g. /api/auth/status)
+  assert.equal(buildAuthHeaders('auth-tok', '')['X-Pin-Token'], undefined);
+
+  // Verify warehouseRegistry.ts never passes literal null as the 3rd arg to saveState
+  const regSrc = readFileSync('src/app/core/warehouseRegistry.ts', 'utf8');
+  assert.equal(/saveState\([\s\S]{0,120},\s*null\s*,/.test(regSrc), false);
+});
+
 test('reconcileBatches resolves concurrent g_mx9u03fg / batches conflicts without freezing sync', () => {
   const baseBatch = {
     id: 'bat_1',

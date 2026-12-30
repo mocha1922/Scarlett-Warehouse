@@ -560,7 +560,15 @@ function buildAuthHeaders(authToken?: string | null, pinToken?: string | null): 
   if (authToken) {
     headers['X-App-Auth'] = authToken;
   }
-  const resolvedPin = pinToken !== undefined ? pinToken : pinTokenProvider ? pinTokenProvider() : null;
+  // Treat null/undefined identically so optional positional arguments never suppress the active Admin/Super Admin PIN token.
+  const resolvedPin =
+    pinToken === ''
+      ? null
+      : pinToken !== undefined && pinToken !== null
+      ? pinToken
+      : pinTokenProvider
+      ? pinTokenProvider()
+      : null;
   if (resolvedPin) {
     headers['X-Pin-Token'] = resolvedPin;
   }
@@ -669,7 +677,7 @@ export function initCloudBridge(): void {
           '/api/auth/status',
           {
             method: 'GET',
-            headers: buildAuthHeaders(authToken, null),
+            headers: buildAuthHeaders(authToken, ''),
           },
           { dedupKey: 'auth_status' }
         );

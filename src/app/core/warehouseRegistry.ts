@@ -17,7 +17,7 @@ import {
 import { FIELDS, REG_KEY, SYNC_BASE_KEY, SYNC_META_KEY, appState, renderApp, safeDel, safeGet, safeGetRaw, safeSet } from '../state/store.ts';
 import { syncAppAuthStatus } from '../ui/authGate.ts';
 import { showToast } from '../ui/feedback.ts';
-import { getEffectiveRole, openRoleModal, waitForCloudBridge } from '../ui/rbac.ts';
+import { getEffectiveRole, openRoleModal, refreshPinStatus, waitForCloudBridge } from '../ui/rbac.ts';
 import { defaultCutoffISO, normBarcode, normLoc, normSku } from '../utils/format.ts';
 import { getCurrentActorName, parseWibDateTimeToMs, reconcileMutationsAndAuditLogs, trimAuditLogs } from './auditTimestamp.ts';
 import { migrateLegacySuratJalanList } from './suratJalan.ts';
@@ -209,7 +209,7 @@ function archiveAccess() {
     },
     async save(payload){
       guard();
-      const result=await window.__sgpCloud.warehouse.saveState(payload,appState.appAuthToken||null);
+      const result=await window.__sgpCloud.warehouse.saveState(payload,appState.appAuthToken||null,appState.pinSessionToken||undefined);
       if(result?.ok && auth===appState.authTransitionSeq && pin===appState.pinTransitionSeq)
         void pullSharedWarehouseState('revision');
       return result;
@@ -1014,7 +1014,7 @@ function uploadArchivedInbound(prefix:string,state:any):boolean {
     archiveBusy=true;
     let pull=false;
     void submitInbound(ready,state.revision,wid,payload=>
-      window.__sgpCloud.warehouse.saveState(payload,appState.appAuthToken||null)
+      window.__sgpCloud.warehouse.saveState(payload,appState.appAuthToken||null,appState.pinSessionToken||undefined)
     ).then(count=>{
       if(!active()) return;
       archiveFailures=archiveNextTry=0;
@@ -1261,8 +1261,7 @@ export function openSyncRecoveryModal(): void {
   }
 
   const needsPin =
-    getEffectiveRole() !== 'super_admin' &&
-    /akses|berwenang|berhak|Stockkeeper|Admin|PIN/i.test(state.lastError || '');
+    /PIN|Stockkeeper|Admin\/Super Admin|berwenang|berhak/i.test(state.lastError || '');
 
   const h = document.createElement('h3');
   h.textContent = 'Pemulihan Sinkronisasi Tertunda';
@@ -1469,7 +1468,7 @@ export async function pushSharedWarehouseState(
     var res = await window.__sgpCloud.warehouse.saveState(
       savePayload,
       appState.appAuthToken || null,
-      null,
+      appState.pinSessionToken || undefined,
       pushOpts?.keepalive ? { keepalive: true } : undefined
     );
 
@@ -1615,6 +1614,9 @@ export async function pushSharedWarehouseState(
     } else if (err && err.status === 403) {
       if (getEffectiveRole() !== 'super_admin') {
         pauseWarehouseConflict('Perubahan lokal memerlukan akses Admin/Super Admin. Buka menu Role & masukkan PIN untuk melanjutkan sinkronisasi. (' + msg + ')');
+      } else if (/Stockkeeper|Hanya Super Admin/i.test(msg)) {
+        void refreshPinStatus();
+        pauseWarehouseConflict('Sesi PIN Super Admin tidak terverifikasi di server atau sudah berakhir. Masukkan PIN Super Admin ulang lalu klik sinkronisasi. (' + msg + ')');
       } else if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
           !isolateRejectedBatch(msg, {...baseAtSend, revision: baseRev}, ownerAtSend, roleAtSend)) {
         pauseWarehouseConflict(msg);
@@ -1775,7 +1777,8 @@ export async function pushSharedWarehouseState(
             };
         var resolvedRes = await window.__sgpCloud.warehouse.saveState(
           conflictPayload,
-          appState.appAuthToken || null
+          appState.appAuthToken || null,
+          appState.pinSessionToken || undefined
         );
         if (resolvedRes && resolvedRes.ok) {
           appState.sharedSyncState.initialCloudLoaded = true;

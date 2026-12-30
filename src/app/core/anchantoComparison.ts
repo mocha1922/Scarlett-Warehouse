@@ -55,6 +55,14 @@ export interface AnchantoSnapshotItemInput {
   syncStatus?: string;
 }
 
+export const ALL_SCARLETT_WAREHOUSE_ID = 'ALL_SCARLETT';
+
+export interface ScarlettWarehouseBreakdownItem {
+  warehouseId: string;
+  warehouseName: string;
+  qty: number;
+}
+
 export interface ComparisonRowDTO {
   rowKey: string;
   sku: string;
@@ -65,6 +73,7 @@ export interface ComparisonRowDTO {
   scarlettWarehouseId: string;
   anchantoWarehouseName: string;
   scarlettStock: number | null;
+  scarlettBreakdown?: ScarlettWarehouseBreakdownItem[];
   anchantoStock: number | null;
   anchantoOnHand: number | null;
   anchantoAvailable: number | null;
@@ -298,32 +307,136 @@ export function computeStockComparison(
     (m) => m && m.enabled !== false && m.anchantoWarehouse && m.scarlettWarehouseId
   );
 
-  // Build bidirectional warehouse mapping lookups
-  const scarlettIdByAnchantoNorm = new Map<string, { id: string; name: string; anchantoName: string }>();
-  const anchantoByScarlettId = new Map<string, string>();
+  // Build warehouse mapping lookups supporting:
+  // (1) 1-to-1 explicit mapping (Anchanto WH -> 1 Scarlett WH)
+  // (2) Many-to-One explicit mapping (Multiple Scarlett WHs -> same Anchanto WH)
+  // (3) Consolidated ALL_SCARLETT mapping (1 Anchanto WH -> ALL Scarlett WHs combined)
+  // (4) Auto-consolidation when 0 explicit mappings exist & Anchanto has 1 consolidated WH not matching a single Scarlett WH name
   const scarlettNameById = new Map<string, string>();
-
   for (const wm of options.scarlettWarehousesMeta || []) {
     if (wm?.id) scarlettNameById.set(wm.id, wm.nama || wm.id);
   }
-  for (const m of enabledMappings) {
-    const aNorm = normalizeWarehouseKey(m.anchantoWarehouse);
-    const sId = String(m.scarlettWarehouseId).trim();
-    const sName = m.scarlettWarehouseName || scarlettNameById.get(sId) || sId;
-    if (aNorm && sId) {
-      scarlettIdByAnchantoNorm.set(aNorm, { id: sId, name: sName, anchantoName: m.anchantoWarehouse.trim() });
-      if (!anchantoByScarlettId.has(sId)) {
-        anchantoByScarlettId.set(sId, m.anchantoWarehouse.trim());
-      }
-      if (!scarlettNameById.has(sId)) scarlettNameById.set(sId, sName);
+  for (const sr of scarlettRows || []) {
+    const id = String(sr.warehouseId || '').trim();
+    if (id && !scarlettNameById.has(id)) {
+      scarlettNameById.set(id, String(sr.warehouseName || id).trim());
     }
   }
 
-  // Fallback name match when no explicit mapping exists: match Anchanto warehouse name to Scarlett warehouse name/id (case-insensitive)
   const scarlettIdByNameNorm = new Map<string, { id: string; name: string }>();
   for (const [id, name] of scarlettNameById.entries()) {
     scarlettIdByNameNorm.set(normalizeWarehouseKey(id), { id, name });
     scarlettIdByNameNorm.set(normalizeWarehouseKey(name), { id, name });
+  }
+
+  // Group enabled mappings by Anchanto warehouse normalized key
+  const mappingsByAnchantoNorm = new Map<
+    string,
+    { anchantoName: string; scarlettIds: string[]; hasAll: boolean }
+  >();
+  for (const m of enabledMappings) {
+    const aNorm = normalizeWarehouseKey(m.anchantoWarehouse);
+    const sId = String(m.scarlettWarehouseId).trim();
+    if (!aNorm || !sId) continue;
+    const sName = m.scarlettWarehouseName || scarlettNameById.get(sId) || sId;
+    if (sId !== ALL_SCARLETT_WAREHOUSE_ID && !scarlettNameById.has(sId)) {
+      scarlettNameById.set(sId, sName);
+    }
+    let grp = mappingsByAnchantoNorm.get(aNorm);
+    if (!grp) {
+      grp = { anchantoName: m.anchantoWarehouse.trim(), scarlettIds: [], hasAll: false };
+      mappingsByAnchantoNorm.set(aNorm, grp);
+    }
+    if (sId === ALL_SCARLETT_WAREHOUSE_ID) {
+      grp.hasAll = true;
+    } else if (!grp.scarlettIds.includes(sId)) {
+      grp.scarlettIds.push(sId);
+    }
+  }
+
+  // Smart auto-consolidation when no explicit mapping exists and Anchanto captured 1 consolidated warehouse
+  // (e.g. "Scarlett Warehouse") that doesn't match a single Scarlett warehouse name/ID.
+  let autoAllAnchantoNorm = '';
+  let autoAllAnchantoRaw = '';
+  if (enabledMappings.length === 0 && (anchantoRows || []).length > 0 && scarlettNameById.size > 0) {
+    const distinctAncWh = new Map<string, string>();
+    for (const ar of anchantoRows || []) {
+      const rawWh = String(ar.warehouseName || '').trim();
+      const normWh = normalizeWarehouseKey(ar.warehouseNorm || rawWh);
+      if (normWh && !distinctAncWh.has(normWh)) {
+        distinctAncWh.set(normWh, rawWh || normWh);
+      }
+    }
+    if (distinctAncWh.size === 1) {
+      const [[onlyNorm, onlyRaw]] = Array.from(distinctAncWh.entries());
+      if (!scarlettIdByNameNorm.has(onlyNorm)) {
+        autoAllAnchantoNorm = onlyNorm;
+        autoAllAnchantoRaw = onlyRaw;
+      }
+    }
+  }
+
+  // Resolve target comparison bucket metadata for each Scarlett warehouse ID and each Anchanto warehouse norm
+  interface ResolvedBucketTarget {
+    warehouseKey: string;
+    warehouseLabel: string;
+    scarlettWarehouseId: string;
+    anchantoWarehouseName: string;
+  }
+
+  const targetByScarlettId = new Map<string, ResolvedBucketTarget>();
+  const targetByAnchantoNorm = new Map<string, ResolvedBucketTarget>();
+  let fallbackAllTarget: ResolvedBucketTarget | null = null;
+
+  for (const [aNorm, grp] of mappingsByAnchantoNorm.entries()) {
+    if (grp.hasAll) {
+      const tgt: ResolvedBucketTarget = {
+        warehouseKey: `WH:${ALL_SCARLETT_WAREHOUSE_ID}`,
+        warehouseLabel: `Semua Gudang Scarlett ↔ ${grp.anchantoName}`,
+        scarlettWarehouseId: ALL_SCARLETT_WAREHOUSE_ID,
+        anchantoWarehouseName: grp.anchantoName,
+      };
+      targetByAnchantoNorm.set(aNorm, tgt);
+      if (!fallbackAllTarget) fallbackAllTarget = tgt;
+    } else if (grp.scarlettIds.length === 1) {
+      const sId = grp.scarlettIds[0];
+      const sName = scarlettNameById.get(sId) || sId;
+      const whLabel =
+        normalizeWarehouseKey(grp.anchantoName) !== normalizeWarehouseKey(sName)
+          ? `${sName} ↔ ${grp.anchantoName}`
+          : sName;
+      const tgt: ResolvedBucketTarget = {
+        warehouseKey: `WH:${sId}`,
+        warehouseLabel: whLabel,
+        scarlettWarehouseId: sId,
+        anchantoWarehouseName: grp.anchantoName,
+      };
+      targetByAnchantoNorm.set(aNorm, tgt);
+      if (!targetByScarlettId.has(sId)) targetByScarlettId.set(sId, tgt);
+    } else if (grp.scarlettIds.length > 1) {
+      const joinedNames = grp.scarlettIds.map((id) => scarlettNameById.get(id) || id).join(' + ');
+      const tgt: ResolvedBucketTarget = {
+        warehouseKey: `GRP:${aNorm}`,
+        warehouseLabel: `${joinedNames} ↔ ${grp.anchantoName}`,
+        scarlettWarehouseId: grp.scarlettIds.join(','),
+        anchantoWarehouseName: grp.anchantoName,
+      };
+      targetByAnchantoNorm.set(aNorm, tgt);
+      for (const sId of grp.scarlettIds) {
+        if (!targetByScarlettId.has(sId)) targetByScarlettId.set(sId, tgt);
+      }
+    }
+  }
+
+  if (autoAllAnchantoNorm && !fallbackAllTarget) {
+    const tgt: ResolvedBucketTarget = {
+      warehouseKey: `WH:${ALL_SCARLETT_WAREHOUSE_ID}`,
+      warehouseLabel: `Semua Gudang Scarlett ↔ ${autoAllAnchantoRaw}`,
+      scarlettWarehouseId: ALL_SCARLETT_WAREHOUSE_ID,
+      anchantoWarehouseName: autoAllAnchantoRaw,
+    };
+    targetByAnchantoNorm.set(autoAllAnchantoNorm, tgt);
+    fallbackAllTarget = tgt;
   }
 
   interface AggBucket {
@@ -336,6 +449,7 @@ export function computeStockComparison(
     productName: string;
     hasScarlett: boolean;
     scarlettQty: number;
+    scarlettByWh: Map<string, { warehouseId: string; warehouseName: string; qty: number }>;
     hasInvalidScarlettQty: boolean;
     hasAnchanto: boolean;
     anchantoSelectedQty: number | null;
@@ -374,6 +488,7 @@ export function computeStockComparison(
         productName: params.productName,
         hasScarlett: false,
         scarlettQty: 0,
+        scarlettByWh: new Map(),
         hasInvalidScarlettQty: false,
         hasAnchanto: false,
         anchantoSelectedQty: null,
@@ -395,16 +510,20 @@ export function computeStockComparison(
     return b;
   };
 
-  // 1. Ingest Scarlett Warehouse stock rows (aggregated per warehouseId + skuNorm, no double-count!)
+  // 1. Ingest Scarlett Warehouse stock rows (aggregated cleanly per target warehouse key, no double-count!)
   for (const sr of scarlettRows || []) {
     const sId = String(sr.warehouseId || '').trim();
     const sName = String(sr.warehouseName || scarlettNameById.get(sId) || sId).trim();
     const skuNorm = normalizeAnchantoSku(sr.sku);
-    const warehouseKey = sId ? `WH:${sId}` : `WH_NAME:${normalizeWarehouseKey(sName || 'UNKNOWN')}`;
-    const anchName = anchantoByScarlettId.get(sId) || '';
-    const whLabel = anchName && normalizeWarehouseKey(anchName) !== normalizeWarehouseKey(sName)
-      ? `${sName} ↔ ${anchName}`
-      : sName || sId || 'Unknown Warehouse';
+    const resolved = targetByScarlettId.get(sId) || fallbackAllTarget;
+    const warehouseKey = resolved
+      ? resolved.warehouseKey
+      : sId
+        ? `WH:${sId}`
+        : `WH_NAME:${normalizeWarehouseKey(sName || 'UNKNOWN')}`;
+    const whLabel = resolved ? resolved.warehouseLabel : sName || sId || 'Unknown Warehouse';
+    const targetScId = resolved ? resolved.scarlettWarehouseId : sId;
+    const targetAncName = resolved ? resolved.anchantoWarehouseName : '';
 
     if (!isValidComparisonSku(skuNorm)) {
       continue; // Empty / invalid placeholder SKUs in Scarlett are never matched
@@ -414,8 +533,8 @@ export function computeStockComparison(
     const b = getOrCreateBucket({
       warehouseKey,
       warehouseLabel: whLabel,
-      scarlettWarehouseId: sId,
-      anchantoWarehouseName: anchName,
+      scarlettWarehouseId: targetScId,
+      anchantoWarehouseName: targetAncName,
       skuNorm,
       skuDisplay: String(sr.sku || skuNorm).trim(),
       productName: String(sr.productName || '').trim(),
@@ -426,6 +545,17 @@ export function computeStockComparison(
       b.invalidReasons.push('Qty Scarlett tidak valid');
     } else {
       b.scarlettQty = round2(b.scarlettQty + parsedQty);
+      const whSubKey = sId || normalizeWarehouseKey(sName || 'UNKNOWN');
+      const existingSub = b.scarlettByWh.get(whSubKey);
+      if (existingSub) {
+        existingSub.qty = round2(existingSub.qty + parsedQty);
+      } else {
+        b.scarlettByWh.set(whSubKey, {
+          warehouseId: sId || whSubKey,
+          warehouseName: sName || sId || 'Unknown',
+          qty: parsedQty,
+        });
+      }
     }
   }
 
@@ -434,17 +564,23 @@ export function computeStockComparison(
   for (const ar of anchantoRows || []) {
     const rawWh = String(ar.warehouseName || '').trim() || 'UNSPECIFIED';
     const whNorm = normalizeWarehouseKey(ar.warehouseNorm || rawWh);
-    const mapped = scarlettIdByAnchantoNorm.get(whNorm);
-    const autoNameMatch = !mapped ? scarlettIdByNameNorm.get(whNorm) : undefined;
+    const explicitTarget = targetByAnchantoNorm.get(whNorm);
+    const autoNameMatch = !explicitTarget ? scarlettIdByNameNorm.get(whNorm) : undefined;
 
-    const sId = mapped?.id || autoNameMatch?.id || '';
-    const sName = mapped?.name || autoNameMatch?.name || '';
-    const warehouseKey = sId ? `WH:${sId}` : `ANC:${whNorm}`;
-    const whLabel = sId
-      ? normalizeWarehouseKey(rawWh) !== normalizeWarehouseKey(sName)
-        ? `${sName} ↔ ${rawWh}`
-        : sName
-      : `${rawWh} (Anchanto)`;
+    const sId = explicitTarget?.scarlettWarehouseId || autoNameMatch?.id || '';
+    const sName = autoNameMatch?.name || '';
+    const warehouseKey = explicitTarget
+      ? explicitTarget.warehouseKey
+      : autoNameMatch
+        ? `WH:${autoNameMatch.id}`
+        : `ANC:${whNorm}`;
+    const whLabel = explicitTarget
+      ? explicitTarget.warehouseLabel
+      : autoNameMatch
+        ? normalizeWarehouseKey(rawWh) !== normalizeWarehouseKey(sName)
+          ? `${sName} ↔ ${rawWh}`
+          : sName
+        : `${rawWh} (Anchanto)`;
 
     const skuNorm = normalizeAnchantoSku(ar.skuNorm || ar.skuRaw);
     if (!isValidComparisonSku(skuNorm)) {
@@ -552,6 +688,10 @@ export function computeStockComparison(
       invalidReason = invalidReason || 'Data stok kosong di kedua sistem';
     }
 
+    const scarlettBreakdown = Array.from(b.scarlettByWh.values()).sort(
+      (x, y) => y.qty - x.qty || x.warehouseName.localeCompare(y.warehouseName)
+    );
+
     rows.push({
       rowKey: `${b.warehouseKey}::${b.skuNorm}`,
       sku: b.skuNorm,
@@ -562,6 +702,7 @@ export function computeStockComparison(
       scarlettWarehouseId: b.scarlettWarehouseId,
       anchantoWarehouseName: b.anchantoWarehouseName,
       scarlettStock,
+      scarlettBreakdown: scarlettBreakdown.length > 0 ? scarlettBreakdown : undefined,
       anchantoStock,
       anchantoOnHand: b.anchantoOnHand,
       anchantoAvailable: b.anchantoAvailable,

@@ -707,7 +707,9 @@ async function loadAndPaintComparison(root: HTMLElement, seq: number): Promise<v
                 '<div class="anc-bar-meta"><span class="mono"><strong>' +
                 esc(r.sku) +
                 '</strong> · ' +
-                esc(r.productName.slice(0, 34)) +
+                esc(r.productName.slice(0, 32)) +
+                ' ' +
+                compStatusBadge(r.status) +
                 '</span><span>' +
                 diffCellHtml(r.difference) +
                 '</span></div>' +
@@ -752,8 +754,30 @@ async function loadAndPaintComparison(root: HTMLElement, seq: number): Promise<v
     html += '</div>';
   } else {
     // DETAIL COMPARISON TABLE
+    const quickFilters: Array<{ val: string; label: string }> = [
+      { val: 'ALL', label: 'Semua Status' },
+      { val: 'BOTH_SYSTEMS', label: 'Ada di Kedua Sistem (MATCH + SELISIH)' },
+      { val: 'SELISIH', label: 'SELISIH' },
+      { val: 'MATCH', label: 'MATCH' },
+      { val: 'ONLY_SCARLETT', label: 'ONLY SCARLETT' },
+      { val: 'ONLY_ANCHANTO', label: 'ONLY ANCHANTO' },
+    ];
     html +=
       '<div class="card">' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
+      quickFilters
+        .map(
+          (qf) =>
+            '<button type="button" class="btn btn-sm' +
+            (compStatusFilter === qf.val ? ' btn-primary' : '') +
+            '" data-anc-quick-status="' +
+            qf.val +
+            '">' +
+            qf.label +
+            '</button>'
+        )
+        .join('') +
+      '</div>' +
       '<div class="toolbar">' +
       '<div class="search-wrap" style="flex:1;min-width:200px"><input id="anc-comp-search" type="search" class="input" placeholder="Cari SKU atau nama produk…" value="' +
       esc(compSearch) +
@@ -775,8 +799,9 @@ async function loadAndPaintComparison(root: HTMLElement, seq: number): Promise<v
       '</select>' +
       '<select id="anc-comp-status" class="input filter-select" aria-label="Filter Status">' +
       '<option value="ALL"' + (compStatusFilter === 'ALL' ? ' selected' : '') + '>Semua Status</option>' +
-      '<option value="MATCH"' + (compStatusFilter === 'MATCH' ? ' selected' : '') + '>MATCH</option>' +
-      '<option value="SELISIH"' + (compStatusFilter === 'SELISIH' ? ' selected' : '') + '>SELISIH</option>' +
+      '<option value="BOTH_SYSTEMS"' + (compStatusFilter === 'BOTH_SYSTEMS' ? ' selected' : '') + '>Ada di Kedua Sistem (MATCH &amp; SELISIH)</option>' +
+      '<option value="SELISIH"' + (compStatusFilter === 'SELISIH' ? ' selected' : '') + '>SELISIH Saja</option>' +
+      '<option value="MATCH"' + (compStatusFilter === 'MATCH' ? ' selected' : '') + '>MATCH Saja</option>' +
       '<option value="ONLY_SCARLETT"' + (compStatusFilter === 'ONLY_SCARLETT' ? ' selected' : '') + '>ONLY SCARLETT</option>' +
       '<option value="ONLY_ANCHANTO"' + (compStatusFilter === 'ONLY_ANCHANTO' ? ' selected' : '') + '>ONLY ANCHANTO</option>' +
       '<option value="INVALID"' + (compStatusFilter === 'INVALID' ? ' selected' : '') + '>INVALID</option>' +
@@ -823,7 +848,22 @@ async function loadAndPaintComparison(root: HTMLElement, seq: number): Promise<v
                 esc(r.warehouseLabel) +
                 '</td>' +
                 '<td class="right num">' +
-                (r.scarlettStock !== null ? fmtNum(r.scarlettStock) : '<span class="muted">—</span>') +
+                (r.scarlettStock !== null
+                  ? '<strong>' +
+                    fmtNum(r.scarlettStock) +
+                    '</strong>' +
+                    (r.scarlettBreakdown && r.scarlettBreakdown.length > 1
+                      ? '<div class="muted" style="font-size:11px;font-weight:400">' +
+                        r.scarlettBreakdown
+                          .map((b) => esc(b.warehouseName) + ': ' + fmtNum(b.qty))
+                          .join(' · ') +
+                        '</div>'
+                      : r.scarlettBreakdown && r.scarlettBreakdown.length === 1 && r.scarlettWarehouseId === 'ALL_SCARLETT'
+                        ? '<div class="muted" style="font-size:11px;font-weight:400">' +
+                          esc(r.scarlettBreakdown[0].warehouseName) +
+                          '</div>'
+                        : '')
+                  : '<span class="muted">—</span>') +
                 '</td>' +
                 '<td class="right num">' +
                 (r.anchantoStock !== null ? fmtNum(r.anchantoStock) : '<span class="muted">—</span>') +
@@ -906,12 +946,13 @@ async function loadAndPaintComparison(root: HTMLElement, seq: number): Promise<v
       });
       const book = XLSX.utils.book_new();
       const ws = XLSX.utils.aoa_to_sheet([
-        ['SKU', 'Product Name', 'Warehouse', 'Scarlett Stock', 'Anchanto Stock', 'Difference', 'Status', 'Quantity Type', 'On Hand', 'Available', 'Reserved', 'Inbound'],
+        ['SKU', 'Product Name', 'Warehouse', 'Scarlett Stock', 'Rincian Gudang Scarlett', 'Anchanto Stock', 'Difference', 'Status', 'Quantity Type', 'On Hand', 'Available', 'Reserved', 'Inbound'],
         ...exp.rows.map((r) => [
           r.skuDisplay,
           r.productName,
           r.warehouseLabel,
           r.scarlettStock ?? '',
+          (r.scarlettBreakdown || []).map((b) => `${b.warehouseName}: ${b.qty}`).join(' | '),
           r.anchantoStock ?? '',
           r.difference ?? '',
           r.status,
@@ -922,7 +963,7 @@ async function loadAndPaintComparison(root: HTMLElement, seq: number): Promise<v
           r.anchantoInbound ?? '',
         ]),
       ]);
-      ws['!cols'] = [16, 40, 26, 15, 15, 13, 16, 14, 12, 12, 12, 12].map((wch) => ({ wch }));
+      ws['!cols'] = [16, 40, 28, 15, 32, 15, 13, 16, 14, 12, 12, 12, 12].map((wch) => ({ wch }));
       XLSX.utils.book_append_sheet(book, ws, 'Stock Comparison');
       XLSX.writeFile(book, 'Anchanto-Stock-Comparison-' + todayISO() + '.xlsx');
       showToast('Laporan Excel berhasil diunduh.', 'ok');
@@ -948,6 +989,13 @@ async function loadAndPaintComparison(root: HTMLElement, seq: number): Promise<v
     compWarehouseFilter = (ev.target as HTMLSelectElement).value;
     compPage = 1;
     renderAnchantoSection(root, 'comparison');
+  });
+  rEl.querySelectorAll<HTMLButtonElement>('[data-anc-quick-status]').forEach((btn) => {
+    btn.onclick = () => {
+      compStatusFilter = btn.dataset.ancQuickStatus || 'ALL';
+      compPage = 1;
+      renderAnchantoSection(root, 'comparison');
+    };
   });
   rEl.querySelector<HTMLSelectElement>('#anc-comp-status')?.addEventListener('change', (ev) => {
     compStatusFilter = (ev.target as HTMLSelectElement).value;
@@ -1038,6 +1086,11 @@ async function openSkuComparisonDetailModal(root: HTMLElement, sku: string, ware
               (r) =>
                 '<tr><td>' +
                 esc(r.warehouseLabel) +
+                (r.scarlettBreakdown && r.scarlettBreakdown.length
+                  ? '<div class="muted" style="font-size:11px">' +
+                    r.scarlettBreakdown.map((b) => esc(b.warehouseName) + ': ' + fmtNum(b.qty)).join(' · ') +
+                    '</div>'
+                  : '') +
                 '</td><td class="right num">' +
                 (r.scarlettStock !== null ? fmtNum(r.scarlettStock) : '—') +
                 '</td><td class="right num">' +
@@ -1437,7 +1490,7 @@ async function loadAndPaintSettings(root: HTMLElement, seq: number): Promise<voi
     html +=
       '<div class="card" style="margin-bottom:14px">' +
       '<div class="card-header"><div><h3 class="card-title">2. Pemetaan Warehouse (Anchanto ↔ Scarlett)</h3>' +
-      '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Pastikan nama warehouse di Anchanto dipetakan ke gudang Scarlett yang tepat agar perbandingan per SKU + Warehouse akurat.</p></div>' +
+      '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Anchanto WMS menyimpan stok dalam 1 gudang gabungan (<code>Scarlett Warehouse</code>). Pilih <strong>Semua Gudang Scarlett (Gabungan Total)</strong> untuk membandingkan total gabungan seluruh gudang Scarlett (GUDANG BARU + GP1 + lainnya), atau pilih 1 gudang tertentu (bisa juga tambah beberapa baris untuk menggabungkan gudang tertentu saja).</p></div>' +
       '<button type="button" class="btn btn-sm" id="anc-add-map-btn">+ Tambah Mapping</button></div>' +
       '<datalist id="anc-discovered-wh">' +
       Array.from(new Set(['Scarlett Warehouse', ...discoveredAnchantoWarehouses]))
@@ -1457,6 +1510,9 @@ async function loadAndPaintSettings(root: HTMLElement, seq: number): Promise<voi
                 '<td><select class="input" data-map-sc="' +
                 idx +
                 '">' +
+                '<option value="ALL_SCARLETT"' +
+                (m.scarlettWarehouseId === 'ALL_SCARLETT' ? ' selected' : '') +
+                '>Semua Gudang Scarlett (Gabungan Total)</option>' +
                 scarlettWarehouses
                   .map(
                     (sw) =>
@@ -1476,7 +1532,7 @@ async function loadAndPaintSettings(root: HTMLElement, seq: number): Promise<voi
                 '<td class="right"><button type="button" class="btn btn-sm btn-danger" data-map-del="' + idx + '">×</button></td></tr>'
             )
             .join('')
-        : '<tr><td colspan="4" class="muted" style="text-align:center;padding:16px">Belum ada mapping manual. Jika dikosongkan, sistem mencocokkan berdasarkan kesamaan nama warehouse.</td></tr>') +
+        : '<tr><td colspan="4" class="muted" style="text-align:center;padding:16px">Belum ada mapping manual. Saat Anchanto memiliki 1 gudang gabungan (<code>Scarlett Warehouse</code>), sistem otomatis membandingkannya dengan <strong>Semua Gudang Scarlett (Gabungan Total)</strong>. Tambahkan mapping manual di sini bila ingin membandingkan ke 1 gudang spesifik saja.</td></tr>') +
       '</tbody></table></div></div>';
 
     // Scheduled Sync Card
@@ -1531,8 +1587,12 @@ async function loadAndPaintSettings(root: HTMLElement, seq: number): Promise<voi
         if (aInp) m.anchantoWarehouse = aInp.value.trim();
         if (sSel) {
           m.scarlettWarehouseId = sSel.value;
-          const meta = scarlettWarehouses.find((w) => w.id === sSel.value);
-          m.scarlettWarehouseName = meta?.nama || sSel.value;
+          if (sSel.value === 'ALL_SCARLETT') {
+            m.scarlettWarehouseName = 'Semua Gudang Scarlett (Gabungan Total)';
+          } else {
+            const meta = scarlettWarehouses.find((w) => w.id === sSel.value);
+            m.scarlettWarehouseName = meta?.nama || sSel.value;
+          }
         }
         if (eChk) m.enabled = eChk.checked;
       });
@@ -1540,11 +1600,10 @@ async function loadAndPaintSettings(root: HTMLElement, seq: number): Promise<voi
 
     rEl.querySelector<HTMLButtonElement>('#anc-add-map-btn')!.onclick = () => {
       syncMappingsFromDom();
-      const firstWh = scarlettWarehouses[0] || { id: 'gp1', nama: 'Gudang 1' };
       workingMappings.push({
-        anchantoWarehouse: '',
-        scarlettWarehouseId: firstWh.id,
-        scarlettWarehouseName: firstWh.nama,
+        anchantoWarehouse: discoveredAnchantoWarehouses[0] || 'Scarlett Warehouse',
+        scarlettWarehouseId: 'ALL_SCARLETT',
+        scarlettWarehouseName: 'Semua Gudang Scarlett (Gabungan Total)',
         enabled: true,
       });
       paintSettingsForm();

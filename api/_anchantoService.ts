@@ -1446,7 +1446,9 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
       ]);
 
       let filtered = loaded.comparison.rows;
-      if (statusFilter && statusFilter !== 'ALL') {
+      if (statusFilter === 'BOTH_SYSTEMS') {
+        filtered = filtered.filter((r) => r.status === 'MATCH' || r.status === 'SELISIH');
+      } else if (statusFilter && statusFilter !== 'ALL') {
         filtered = filtered.filter((r) => r.status === statusFilter);
       }
       if (diffFilter === 'positive') {
@@ -1627,7 +1629,11 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
       });
 
       let rows = loaded.comparison.rows;
-      if (statusFilter && statusFilter !== 'ALL') rows = rows.filter((r) => r.status === statusFilter);
+      if (statusFilter === 'BOTH_SYSTEMS') {
+        rows = rows.filter((r) => r.status === 'MATCH' || r.status === 'SELISIH');
+      } else if (statusFilter && statusFilter !== 'ALL') {
+        rows = rows.filter((r) => r.status === statusFilter);
+      }
       if (diffFilter === 'positive') rows = rows.filter((r) => (r.difference ?? 0) > 0);
       else if (diffFilter === 'negative') rows = rows.filter((r) => (r.difference ?? 0) < 0);
       if (search) {

@@ -147,3 +147,39 @@ test('Reports identify recurring discrepancies, period changes, and schedule nex
   assert.equal(computeNextScheduledSyncAt(true, 'every_6h', 360, baseMs), '2026-12-30T06:00:00.000Z');
   assert.equal(computeNextScheduledSyncAt(true, 'custom', 45, baseMs), '2026-12-30T00:45:00.000Z');
 });
+
+test('Auto-consolidates single Anchanto WMS warehouse (Scarlett Warehouse) against all Scarlett physical warehouses with per-site breakdown', () => {
+  const comp = computeStockComparison(
+    [
+      { sku: '5000076', productName: 'VELVET ROUGE', warehouseId: 'gudang_baru', warehouseName: 'GUDANG BARU', qty: 105936 },
+      { sku: '5000076', productName: 'VELVET ROUGE', warehouseId: 'gp1', warehouseName: 'Scarlett GP1', qty: 16206 },
+      { sku: '500120', productName: 'LAZULI FROST', warehouseId: 'gudang_baru', warehouseName: 'GUDANG BARU', qty: 48600 },
+    ],
+    [
+      { skuRaw: '5000076', productName: 'VELVET ROUGE', warehouseName: 'Scarlett Warehouse', onHandQty: 122142, availableQty: 121000, reservedQty: 1142, inboundQty: 0 },
+      { skuRaw: '500120', productName: 'LAZULI FROST', warehouseName: 'Scarlett Warehouse', onHandQty: 57383, availableQty: 57000, reservedQty: 383, inboundQty: 0 },
+      { skuRaw: '200028', productName: 'PVC SHRINK', warehouseName: 'Scarlett Warehouse', onHandQty: 4948800, availableQty: 4948800, reservedQty: 0, inboundQty: 0 },
+    ],
+    {
+      quantityType: 'on_hand',
+      warehouseMappings: [],
+      scarlettWarehousesMeta: [
+        { id: 'gudang_baru', nama: 'GUDANG BARU' },
+        { id: 'gp1', nama: 'Scarlett GP1' },
+      ],
+    }
+  );
+
+  // Must produce 3 merged SKU rows (NOT split into separate ONLY_SCARLETT + ONLY_ANCHANTO rows!)
+  assert.equal(comp.rows.length, 3);
+  const bySku = new Map(comp.rows.map((r) => [r.sku, r]));
+  assert.equal(bySku.get('5000076')?.status, 'MATCH');
+  assert.equal(bySku.get('5000076')?.scarlettStock, 122142);
+  assert.equal(bySku.get('5000076')?.difference, 0);
+  assert.equal(bySku.get('5000076')?.scarlettBreakdown?.length, 2);
+
+  assert.equal(bySku.get('500120')?.status, 'SELISIH');
+  assert.equal(bySku.get('500120')?.difference, -8783);
+
+  assert.equal(bySku.get('200028')?.status, 'ONLY_ANCHANTO');
+});

@@ -825,10 +825,10 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
                portal_type = $2,
                username = $3,
                password_enc = $4,
-               session_state_enc = CASE WHEN $5 THEN '' ELSE session_state_enc END,
-               connection_status = CASE WHEN $5 THEN 'CONFIGURED' ELSE connection_status END,
-               auth_status = CASE WHEN $5 THEN 'PENDING_VERIFICATION' ELSE auth_status END,
-               last_error = CASE WHEN $5 THEN '' ELSE last_error END,
+               session_state_enc = CASE WHEN $5::boolean THEN '' ELSE session_state_enc END,
+               connection_status = CASE WHEN $5::boolean THEN 'CONFIGURED' ELSE connection_status END,
+               auth_status = CASE WHEN $5::boolean THEN 'PENDING_VERIFICATION' ELSE auth_status END,
+               last_error = CASE WHEN $5::boolean THEN '' ELSE last_error END,
                updated_by = $6,
                updated_at = NOW()
            WHERE id = 1`,
@@ -1232,8 +1232,10 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
       const statusFilter = String(req.query.status || '').trim().toUpperCase();
       const offset = (page - 1) * limit;
 
-      const where = statusFilter && statusFilter !== 'ALL' ? `WHERE j.status = $3` : '';
-      const params: unknown[] = statusFilter && statusFilter !== 'ALL' ? [limit, offset, statusFilter] : [limit, offset];
+      const hasStatusFilter = Boolean(statusFilter && statusFilter !== 'ALL');
+      const where = hasStatusFilter ? `WHERE j.status = $3` : '';
+      const countWhere = hasStatusFilter ? `WHERE j.status = $1` : '';
+      const params: unknown[] = hasStatusFilter ? [limit, offset, statusFilter] : [limit, offset];
 
       const [rowsRes, countRes] = await Promise.all([
         pool.query<{
@@ -1268,8 +1270,8 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
           params
         ),
         pool.query<{ total: string }>(
-          `SELECT COUNT(*)::text AS total FROM anchanto_sync_jobs j ${where}`,
-          statusFilter && statusFilter !== 'ALL' ? [statusFilter] : []
+          `SELECT COUNT(*)::text AS total FROM anchanto_sync_jobs j ${countWhere}`,
+          hasStatusFilter ? [statusFilter] : []
         ),
       ]);
 
@@ -2230,19 +2232,20 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
           : shouldRetry
             ? 'QUEUED'
             : 'FAILED';
+        const isTerminal = nextStatus === 'FAILED' || nextStatus === 'WAITING_INTERVENTION';
 
         await client.query(
           `UPDATE anchanto_sync_jobs
-           SET status = $2,
-               intervention_reason = $3,
-               attempt = CASE WHEN $4 THEN attempt + 1 ELSE attempt END,
-               error_code = $5,
-               error_message = $6,
-               duration_ms = COALESCE($7, duration_ms),
-               finished_at = CASE WHEN $2 IN ('FAILED', 'WAITING_INTERVENTION') THEN NOW() ELSE finished_at END,
+           SET status = $2::varchar,
+               intervention_reason = $3::varchar,
+               attempt = CASE WHEN $4::boolean THEN attempt + 1 ELSE attempt END,
+               error_code = $5::varchar,
+               error_message = $6::text,
+               duration_ms = COALESCE($7::integer, duration_ms),
+               finished_at = CASE WHEN $8::boolean THEN NOW() ELSE finished_at END,
                updated_at = NOW()
            WHERE id = $1`,
-          [jobId, nextStatus, d.interventionReason, shouldRetry, d.errorCode, d.errorMessage, d.durationMs ?? null]
+          [jobId, nextStatus, d.interventionReason, shouldRetry, d.errorCode, d.errorMessage, d.durationMs ?? null, isTerminal]
         );
 
         if (job.snapshot_id && nextStatus === 'FAILED') {

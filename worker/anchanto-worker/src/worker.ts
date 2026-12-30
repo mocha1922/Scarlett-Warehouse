@@ -103,14 +103,15 @@ async function executeClaimedJob(): Promise<boolean> {
 
     const durationMs = Date.now() - startedAt;
     if (outcome.ok) {
+      console.log(`[worker] Job ${claimed.job.id} SELESAI (${outcome.totalItemsUploaded} baris dalam ${durationMs}ms): ${outcome.message}`);
       await api.completeJob(claimed.job.id, {
         snapshotId: claimed.job.snapshotId,
         warehousesCaptured: outcome.warehousesCaptured,
         durationMs,
         message: outcome.message,
       });
-      console.log(`[worker] Job ${claimed.job.id} SELESAI (${outcome.totalItemsUploaded} baris dalam ${durationMs}ms)`);
     } else {
+      console.warn(`[worker] Job ${claimed.job.id} GAGAL/PAUSE [${outcome.errorCode}]: ${outcome.errorMessage}`);
       await api.failJob(claimed.job.id, {
         errorCode: outcome.errorCode,
         errorMessage: outcome.errorMessage,
@@ -118,7 +119,6 @@ async function executeClaimedJob(): Promise<boolean> {
         retryable: outcome.retryable,
         durationMs,
       });
-      console.warn(`[worker] Job ${claimed.job.id} GAGAL/PAUSE [${outcome.errorCode}]: ${outcome.errorMessage}`);
     }
   } catch (err) {
     const durationMs = Date.now() - startedAt;

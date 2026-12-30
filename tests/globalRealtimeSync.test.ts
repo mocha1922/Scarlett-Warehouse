@@ -16,7 +16,7 @@ import {
   triggerWarehouseLiveReconnect,
 } from '../src/warehouseLive.ts';
 import { applyClientSnapshotDelta, computeClientSnapshotDelta } from '../src/app/core/warehouseDelta.ts';
-import { reconcileBatches, partitionRejected } from '../src/app/core/directSync.ts';
+import { reconcileBatches, reconcileMetadataDrift, partitionRejected } from '../src/app/core/directSync.ts';
 
 test('isPgLiveStreamEnabled defaults ON when Neon DB is configured and respects explicit opt-out', () => {
   const prev = process.env;
@@ -563,5 +563,17 @@ test('reconcileBatches resolves concurrent g_mx9u03fg / batches conflicts withou
     assert.deepEqual(res.retry.warehouses.g_mx9u03fg.collections.masuk.upserts, [newMasuk]);
     assert.deepEqual(res.retry.warehouses.g_mx9u03fg.collections.batches.upserts, [newBatch]);
     assert.equal(res.rejected, null);
+  }
+
+  // Case F: reconcileMetadataDrift eliminates server timestamp skew on inboundRegister / defect / master
+  {
+    const sjBase = { id: 'sj_1', noDoc: 'SJ-001', sku: 'SKU-001', qty: 50, created_at: '30/12/2026 16:00:00', updated_at: '30/12/2026 16:00:00' };
+    const base = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { inboundRegister: [{ ...sjBase }] } } };
+    const local = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { inboundRegister: [{ ...sjBase, qty: 60, updated_at: '30/12/2026 16:05:00' }] } } };
+    const remote = { warehousesMeta: [{ id: 'g_mx9u03fg', nama: 'Gudang Baru' }], warehouses: { g_mx9u03fg: { inboundRegister: [{ ...sjBase, created_at: '30/12/2026 16:00:01', updated_at: '30/12/2026 16:00:01' }] } } };
+    reconcileMetadataDrift(base, local, remote);
+    assert.equal(local.warehouses.g_mx9u03fg.inboundRegister[0].qty, 60);
+    assert.equal(local.warehouses.g_mx9u03fg.inboundRegister[0].created_at, '30/12/2026 16:00:01');
+    assert.deepEqual(computeClientSnapshotDelta(base, remote), {});
   }
 });

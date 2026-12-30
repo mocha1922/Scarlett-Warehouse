@@ -298,10 +298,25 @@ export async function openWarehouseStorage(): Promise<void> {
       }
     }
     const meta = loadInitialSyncMeta();
+    const restoredBase = safeGet<any>(SYNC_BASE_KEY, null);
+    const restoredIds =
+      restoredBase && restoredBase.warehouses && typeof restoredBase.warehouses === 'object'
+        ? Object.keys(restoredBase.warehouses)
+        : [];
+    const knownMetaIds =
+      restoredBase && Array.isArray(restoredBase.warehousesMeta)
+        ? restoredBase.warehousesMeta.map((w: any) => String(w?.id || '')).filter(Boolean)
+        : [];
     Object.assign(appState.sharedSyncState, meta, {
       dirty: meta.pending,
-      snapshot: safeGet(SYNC_BASE_KEY, null),
-      lastSyncedSnapshot: safeGet(SYNC_BASE_KEY, null),
+      snapshot: restoredBase,
+      lastSyncedSnapshot: restoredBase,
+      ...(restoredIds.length
+        ? {
+            hydratedWarehouseIds: restoredIds,
+            partialWarehouses: knownMetaIds.some((id: string) => !restoredIds.includes(id)),
+          }
+        : {}),
     });
   } catch {
     database?.close();

@@ -1,5 +1,5 @@
 import {inboundBatch,submitInbound} from './archiveInbound.ts';
-import { partitionRejected, reconcileBatches, reconcileCounts, reconcileMovements, recoverableRows } from './directSync.ts';
+import { partitionRejected, reconcileBatches, reconcileCounts, reconcileMetadataDrift, reconcileMovements, recoverableRows } from './directSync.ts';
 import { reviewPrefix, saveReviewDraft, showDraftButton } from './syncReview.ts';
 import {
   getWarehouseLiveState,
@@ -17,7 +17,7 @@ import {
 import { FIELDS, REG_KEY, SYNC_BASE_KEY, SYNC_META_KEY, appState, renderApp, safeDel, safeGet, safeGetRaw, safeSet } from '../state/store.ts';
 import { syncAppAuthStatus } from '../ui/authGate.ts';
 import { showToast } from '../ui/feedback.ts';
-import { getEffectiveRole, waitForCloudBridge } from '../ui/rbac.ts';
+import { getEffectiveRole, openRoleModal, waitForCloudBridge } from '../ui/rbac.ts';
 import { defaultCutoffISO, normBarcode, normLoc, normSku } from '../utils/format.ts';
 import { getCurrentActorName, parseWibDateTimeToMs, reconcileMutationsAndAuditLogs, trimAuditLogs } from './auditTimestamp.ts';
 import { migrateLegacySuratJalanList } from './suratJalan.ts';
@@ -241,8 +241,8 @@ export function updateSyncStatusUI() {
       : 'Perangkat sedang offline. Data akan tersinkron otomatis saat kembali online.';
   } else if (conflictPaused) {
     kind = 'error';
-    label = 'Error · Konflik';
-    detail = state.lastError || 'Terdapat konflik perubahan bersamaan. Tinjau draf atau coba sinkronisasi ulang.';
+    label = /PIN|Admin\/Super Admin/i.test(state.lastError || '') ? 'Error · Perlu PIN' : 'Error · Konflik';
+    detail = state.lastError || 'Terdapat konflik perubahan bersamaan. Klik untuk meninjau & memulihkan sinkronisasi.';
   } else if (state.inFlight || !state.initialCloudLoaded) {
     kind = 'syncing';
     label = 'Syncing…';
@@ -773,7 +773,17 @@ function drainRealtimeUpdate() {
   const state = appState.sharedSyncState;
   if ((!realtimePending && liveRevision <= Number(reviewRevision || state.revision || 0)) ||
       document.hidden || navigator.onLine === false || !appState.appAuthStatusCache.authenticated ||
-      state.inFlight || (!conflictPaused && (state.dirty || state.pending || state.pushTimer))) return;
+      state.inFlight) return;
+  // If a pending write is sitting in retry backoff when a fresh SSE revision arrives, wake up & reconcile immediately!
+  if (!conflictPaused && (state.dirty || state.pending || state.pushTimer)) {
+    if (state.pending && state.retryTimer && !state.pushTimer) {
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+      realtimePending = false;
+      void pushSharedWarehouseState();
+    }
+    return;
+  }
   realtimePending = false;
   liveRevision = 0;
   if (conflictPaused) void readDuringReview();
@@ -986,11 +996,203 @@ function pauseWarehouseConflict(message: string) {
   conflictPaused = true;
   reviewRevision = 0;
   realtimePending = true;
+  if (appState.sharedSyncState.retryTimer) {
+    clearTimeout(appState.sharedSyncState.retryTimer);
+    appState.sharedSyncState.retryTimer = null;
+  }
   appState.sharedSyncState.lastError = message;
   appState.sharedSyncState.pending = true;
   appState.sharedSyncState.dirty = false;
   saveSyncPersistence(false);
   showToast(message, 'warn');
+}
+
+function handleRoleUnlockedEvent(): void {
+  if (!syncLoopActive || !appState.appAuthStatusCache.authenticated) return;
+  const state = appState.sharedSyncState;
+  const hadAuthBlock = conflictPaused || Boolean(state.lastError);
+  if (!state.pending && !hadAuthBlock) {
+    void pullSharedWarehouseState('realtime');
+    return;
+  }
+  conflictPaused = false;
+  reviewRevision = 0;
+  state.lastError = '';
+  state.retryDelayMs = 2000;
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer);
+    state.retryTimer = null;
+  }
+  updateSyncStatusUI();
+  if (state.pending && !state.inFlight) {
+    void pushSharedWarehouseState();
+  } else if (!state.inFlight) {
+    void pullSharedWarehouseState('realtime');
+  }
+}
+
+export async function archivePendingAndPullFromServer(): Promise<boolean> {
+  const state = appState.sharedSyncState;
+  if (!appState.appAuthStatusCache.authenticated || state.inFlight) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    showToast('Perangkat sedang offline. Sambungkan internet dahulu sebelum mengambil data server.', 'warn');
+    return false;
+  }
+  try {
+    const base = state.lastSyncedSnapshot || state.snapshot || null;
+    const local = buildHydratedSnapshotFromLocal();
+    const diff = base?.warehouses ? computeClientSnapshotDelta(base, local) : null;
+    const hasDiff = Boolean(diff && Object.keys(diff).length > 0);
+    if (hasDiff && appState.appAuthEmail) {
+      const saved = saveReviewDraft(
+        localStorage,
+        'rejected:' + reviewPrefix(appState.appAuthEmail, getEffectiveRole()),
+        {
+          at: Date.now(),
+          reason: state.lastError || 'Diarsipkan manual oleh pengguna saat pemulihan sinkronisasi',
+          revision: state.revision,
+          serverRevision: state.revision,
+          delta: diff,
+        }
+      );
+      if (!saved) {
+        showToast('Gagal menyimpan cadangan draf lokal (penyimpanan browser penuh). Unduh cadangan JSON dulu di Pengaturan.', 'err');
+        return false;
+      }
+    }
+    if (state.pushTimer) {
+      clearTimeout(state.pushTimer);
+      state.pushTimer = null;
+    }
+    if (state.retryTimer) {
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+    }
+    conflictPaused = false;
+    reviewRevision = 0;
+    state.pending = false;
+    state.dirty = false;
+    state.pendingMutationId = '';
+    state.lastError = '';
+    state.retryDelayMs = 2000;
+    // Force full fresh snapshot from PostgreSQL so local cache matches server 100%
+    state.revision = 0;
+    state.initialCloudLoaded = false;
+    state.lastSyncedSnapshot = null;
+    state.snapshot = null;
+    state.partialWarehouses = false;
+    state.hydratedWarehouseIds = [];
+    saveSyncPersistence(false);
+    await pullSharedWarehouseState('manual');
+    showToast(
+      hasDiff
+        ? 'Perubahan lokal diarsipkan ke Arsip Lokal & data terbaru dari server berhasil dimuat.'
+        : 'Sinkronisasi direset & data terbaru dari server berhasil dimuat.',
+      'ok'
+    );
+    return true;
+  } catch (err: any) {
+    showToast((err && err.message) || 'Gagal memulihkan data dari server.', 'err');
+    return false;
+  }
+}
+
+export function openSyncRecoveryModal(): void {
+  const state = appState.sharedSyncState;
+  const existing = document.getElementById('sync-recovery-dialog') as HTMLDialogElement | null;
+  if (existing) existing.remove();
+
+  const dialog = document.createElement('dialog');
+  dialog.id = 'sync-recovery-dialog';
+  dialog.style.cssText =
+    'color:CanvasText;background:Canvas;width:min(520px,92vw);max-height:82vh;overflow:auto;border:1px solid #8885;border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.28)';
+
+  const base = state.lastSyncedSnapshot || state.snapshot || null;
+  const local = buildHydratedSnapshotFromLocal();
+  const diff = base?.warehouses ? computeClientSnapshotDelta(base, local) : null;
+  const pendingSummaryLines: string[] = [];
+  if (diff?.warehouses) {
+    for (const [wid, patch] of Object.entries(diff.warehouses)) {
+      const cols = Object.entries(patch.collections || {})
+        .filter(([k]) => k !== 'auditLogs')
+        .map(([k, v]) => `${k}: ${(v.upserts?.length || 0) + (v.removes?.length || 0)}`);
+      if (cols.length) pendingSummaryLines.push(`${getWhMeta(wid).nama} (${wid}) → ${cols.join(', ')}`);
+    }
+  }
+
+  const needsPin =
+    getEffectiveRole() !== 'super_admin' &&
+    /akses|berwenang|berhak|Stockkeeper|Admin|PIN/i.test(state.lastError || '');
+
+  const h = document.createElement('h3');
+  h.textContent = 'Pemulihan Sinkronisasi Tertunda';
+  h.style.margin = '0 0 8px';
+  dialog.append(h);
+
+  const errP = document.createElement('p');
+  errP.style.cssText = 'margin:0 0 12px;font-size:13px;padding:10px 12px;border-radius:8px;background:rgba(220,38,38,.09);border:1px solid rgba(220,38,38,.25)';
+  errP.textContent = state.lastError || 'Terdapat perubahan lokal yang belum berhasil dikirim ke server PostgreSQL.';
+  dialog.append(errP);
+
+  const metaP = document.createElement('p');
+  metaP.style.cssText = 'margin:0 0 12px;font-size:12.5px;opacity:.82';
+  metaP.textContent =
+    `Role aktif: ${getEffectiveRole()} · Revisi lokal: #${state.revision}` +
+    (pendingSummaryLines.length ? ' · Pending: ' + pendingSummaryLines.join(' | ') : '');
+  dialog.append(metaP);
+
+  const actions = document.createElement('div');
+  actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px';
+
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'btn btn-primary';
+  retryBtn.textContent = 'Coba Sinkronkan Lagi';
+  retryBtn.onclick = async () => {
+    dialog.close();
+    await pullSharedWarehouseState('manual');
+  };
+  actions.append(retryBtn);
+
+  if (needsPin) {
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = 'btn';
+    pinBtn.textContent = 'Buka Role / Masukkan PIN';
+    pinBtn.onclick = () => {
+      dialog.close();
+      void openRoleModal('admin');
+    };
+    actions.append(pinBtn);
+  }
+
+  const resetBtn = document.createElement('button');
+  resetBtn.type = 'button';
+  resetBtn.className = 'btn btn-danger';
+  resetBtn.textContent = 'Arsipkan Lokal & Ambil Data Server';
+  resetBtn.onclick = async () => {
+    resetBtn.disabled = true;
+    resetBtn.textContent = 'Memulihkan…';
+    const ok = await archivePendingAndPullFromServer();
+    if (ok) dialog.close();
+    else {
+      resetBtn.disabled = false;
+      resetBtn.textContent = 'Arsipkan Lokal & Ambil Data Server';
+    }
+  };
+  actions.append(resetBtn);
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'btn';
+  closeBtn.textContent = 'Tutup';
+  closeBtn.onclick = () => dialog.close();
+  actions.append(closeBtn);
+
+  dialog.append(actions);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 export async function pushSharedWarehouseState(
@@ -1034,9 +1236,23 @@ export async function pushSharedWarehouseState(
   const baseAtSend = appState.sharedSyncState.lastSyncedSnapshot;
   var hadPendingBefore = appState.sharedSyncState.pending;
   try {
-    var localSnap = buildHydratedSnapshotFromLocal();
     var baseRev = Number(appState.sharedSyncState.revision || 0);
     var baseSnap = appState.sharedSyncState.lastSyncedSnapshot || appState.sharedSyncState.snapshot || null;
+    // Always restore partial warehouse scope from baseSnap BEFORE building localSnap so unhydrated warehouses never generate phantom full diffs.
+    if (
+      baseSnap &&
+      baseSnap.warehouses &&
+      (!Array.isArray(appState.sharedSyncState.hydratedWarehouseIds) ||
+        appState.sharedSyncState.hydratedWarehouseIds.length === 0)
+    ) {
+      const baseWhIds = Object.keys(baseSnap.warehouses);
+      const knownWhIds = (baseSnap.warehousesMeta || appState.W.list || []).map((w: any) => String(w?.id || '')).filter(Boolean);
+      if (baseWhIds.length > 0) {
+        appState.sharedSyncState.hydratedWarehouseIds = baseWhIds;
+        appState.sharedSyncState.partialWarehouses = knownWhIds.some((id: string) => !baseWhIds.includes(id));
+      }
+    }
+    var localSnap = buildHydratedSnapshotFromLocal();
     if (
       appState.sharedSyncState.partialWarehouses &&
       (forceInitialPush || baseRev <= 0 || !(baseSnap && baseSnap.warehouses)) &&
@@ -1063,11 +1279,23 @@ export async function pushSharedWarehouseState(
       baseRev > 0 &&
       Boolean(baseSnap && baseSnap.warehouses) &&
       appState.sharedSyncState.storageMode !== 'firestore';
+    // Never generate phantom diffs for existing warehouses that were never hydrated into baseSnap.
+    if (canDelta && baseSnap?.warehouses) {
+      const existingBaseMetaIds = new Set((baseSnap.warehousesMeta || []).map((w: any) => String(w?.id || '')));
+      const filteredOutboundWhs: Record<string, any> = {};
+      for (const [wid, wData] of Object.entries(outboundSnap.warehouses || {})) {
+        if (Object.prototype.hasOwnProperty.call(baseSnap.warehouses, wid) || !existingBaseMetaIds.has(wid)) {
+          filteredOutboundWhs[wid] = wData;
+        }
+      }
+      outboundSnap = { warehousesMeta: outboundSnap.warehousesMeta, warehouses: filteredOutboundWhs };
+    }
     // Exclude audit history from both sides so a Stockkeeper save does not request audit deletions.
     var deltaBase = canDelta && isServerStockkeeper ? stripAuditLogsFromSnapshot(baseSnap) : baseSnap;
     var deltaPayload = canDelta ? computeClientSnapshotDelta(deltaBase, outboundSnap) : null;
 
     if (canDelta && deltaPayload && Object.keys(deltaPayload).length === 0) {
+      appState.sharedSyncState.initialCloudLoaded = true;
       appState.sharedSyncState.pending = false;
       appState.sharedSyncState.dirty = false;
       appState.sharedSyncState.pendingMutationId = '';
@@ -1153,9 +1381,16 @@ export async function pushSharedWarehouseState(
     var isFullConflict = Boolean(
       err && (err.status === 409 || err.conflict) && err.latest && Array.isArray(err.latest.warehousesMeta)
     );
-    if (err?.status === 422 && (msg.startsWith('Saldo Cycle Count berubah') || msg.startsWith('Surat Jalan berubah') || /^(Stok tidak cukup|Qty atau lokasi|Transaksi tidak valid)/.test(msg))) {
+    if (err?.status === 422 || err?.status === 400) {
       if (appState.sharedSyncState.dirty) return;
       if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
+          !isolateRejectedBatch(msg, {...baseAtSend, revision: baseRev}, ownerAtSend, roleAtSend)) {
+        pauseWarehouseConflict(msg);
+      }
+    } else if (err && err.status === 403) {
+      if (getEffectiveRole() !== 'super_admin') {
+        pauseWarehouseConflict('Perubahan lokal memerlukan akses Admin/Super Admin. Buka menu Role & masukkan PIN untuk melanjutkan sinkronisasi. (' + msg + ')');
+      } else if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
           !isolateRejectedBatch(msg, {...baseAtSend, revision: baseRev}, ownerAtSend, roleAtSend)) {
         pauseWarehouseConflict(msg);
       }
@@ -1210,6 +1445,7 @@ export async function pushSharedWarehouseState(
         conflictBaseSnap = cloneJsonSafe(conflictBaseSnap);
         reconcileMovements(conflictBaseSnap, localSnapConflict, remoteLatest);
         reconcileBatches(conflictBaseSnap, localSnapConflict, remoteLatest);
+        reconcileMetadataDrift(conflictBaseSnap, localSnapConflict, remoteLatest);
         reconcileCounts(conflictBaseSnap, localSnapConflict, remoteLatest);
       }
       const conflict = conflictBaseSnap && findWarehouseSyncConflict(conflictBaseSnap, localSnapConflict, remoteLatest);
@@ -1257,6 +1493,7 @@ export async function pushSharedWarehouseState(
               )
             : null;
         if (conflictDelta && Object.keys(conflictDelta).length === 0) {
+          appState.sharedSyncState.initialCloudLoaded = true;
           appState.sharedSyncState.revision = conflictRev;
           appState.sharedSyncState.snapshot = cloneJsonSafe(outboundMergedSnap);
           appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
@@ -1294,6 +1531,7 @@ export async function pushSharedWarehouseState(
           appState.appAuthToken || null
         );
         if (resolvedRes && resolvedRes.ok) {
+          appState.sharedSyncState.initialCloudLoaded = true;
           appState.sharedSyncState.revision = Number(resolvedRes.revision || 0);
           appState.sharedSyncState.snapshot = cloneJsonSafe(outboundMergedSnap);
           appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
@@ -1314,7 +1552,29 @@ export async function pushSharedWarehouseState(
           return;
         }
       } catch (mergePushErr) {
-        appState.sharedSyncState.lastError = (mergePushErr && mergePushErr.message) || msg;
+        const mergeMsg = (mergePushErr && mergePushErr.message) || msg;
+        appState.sharedSyncState.lastError = mergeMsg;
+        if (mergePushErr?.status === 401) {
+          appState.sharedSyncState.pending = true;
+          appState.sharedSyncState.dirty = false;
+          saveSyncPersistence(false);
+          void syncAppAuthStatus(true);
+          return;
+        }
+        if (mergePushErr?.status === 403) {
+          pauseWarehouseConflict(
+            getEffectiveRole() !== 'super_admin'
+              ? 'Perubahan lokal memerlukan akses Admin/Super Admin. Buka menu Role & masukkan PIN untuk melanjutkan sinkronisasi. (' + mergeMsg + ')'
+              : mergeMsg
+          );
+          return;
+        }
+        if (mergePushErr?.status === 422 || mergePushErr?.status === 400) {
+          if (!isolateRejectedBatch(mergeMsg, remoteLatest, ownerAtSend, roleAtSend)) {
+            pauseWarehouseConflict(mergeMsg);
+          }
+          return;
+        }
         const mergeConflictAgain = Boolean(mergePushErr && (mergePushErr.status === 409 || mergePushErr.conflict));
         appState.sharedSyncState.pending = true;
         appState.sharedSyncState.dirty = true;
@@ -1365,12 +1625,13 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
   const canResumePending = state.initialCloudLoaded ||
     (Number(state.revision) > 0 && Boolean(state.lastSyncedSnapshot?.warehouses));
   if (state.pending && canResumePending) {
-    // Restoring a partial cache must precede the first queued write, too.
+    // Always restore partial warehouse scope from lastSyncedSnapshot before pushing so unhydrated warehouses are never sent as phantom diffs.
     if (!state.initialCloudLoaded && state.lastSyncedSnapshot?.warehouses && !state.hydratedWarehouseIds.length) {
       const ids = Object.keys(state.lastSyncedSnapshot.warehouses);
-      if (ids.includes(appState.W.cur)) {
+      const known = (state.lastSyncedSnapshot.warehousesMeta || appState.W.list || []).map((w: any) => String(w?.id || '')).filter(Boolean);
+      if (ids.length) {
         state.hydratedWarehouseIds = ids;
-        state.partialWarehouses = appState.W.list.some(w => !ids.includes(w.id));
+        state.partialWarehouses = known.some((id: string) => !ids.includes(id));
       }
     }
     if (isInitialOrManual === 'manual' || isInitialOrManual === true) {
@@ -1390,7 +1651,10 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
           : (appState.sharedSyncState.storageMode === 'postgres' ? 'Neon PostgreSQL' : 'server');
         if (isInitialOrManual === 'manual') showToast('Perubahan tertunda berhasil disimpan ke ' + manualLabel, 'ok');
       } else {
-        if (isInitialOrManual === 'manual') showToast(state.lastError || 'Perubahan lokal masih menunggu sinkronisasi.', 'warn');
+        if (isInitialOrManual === 'manual') {
+          showToast(state.lastError || 'Perubahan lokal masih menunggu sinkronisasi.', 'warn');
+          if (conflictPaused || state.lastError) openSyncRecoveryModal();
+        }
         return;
       }
     } else {
@@ -1400,7 +1664,10 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
       return;
     }
   }
-  if (appState.sharedSyncState.inFlight || appState.sharedSyncState.dirty || appState.sharedSyncState.pushTimer) return;
+  // Recover from boot deadlock where pending=true & dirty=true but SYNC_BASE_KEY/revision is missing:
+  // fetch server baseline, 3-way merge preserving local data, then push cleanly!
+  const recoveringOrphanPending = Boolean(state.pending && !canResumePending);
+  if (state.inFlight || state.pushTimer || (!recoveringOrphanPending && state.dirty)) return;
   appState.sharedSyncState.inFlight = true;
   updateSyncStatusUI();
   if (isInitialOrManual === false) {
@@ -1415,7 +1682,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     const hasCachedWarehouse = Boolean(cached?.warehouses &&
       Object.prototype.hasOwnProperty.call(cached.warehouses, activeWid));
     // A global cursor cannot certify a warehouse absent from the local snapshot.
-    var sinceParam = isInitialBootPull && isServer && !hasCachedWarehouse
+    var sinceParam = recoveringOrphanPending || (isInitialBootPull && isServer && !hasCachedWarehouse)
       ? null
       : (curRev > 0 ? curRev : null);
     if (isInitialBootPull && isServer && hasCachedWarehouse) {
@@ -1425,11 +1692,46 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
       state.partialWarehouses = knownWarehouses.some(id => !hydrated.includes(id));
     }
     var getStateOpts =
-      isInitialBootPull && appState.sharedSyncState.storageMode !== 'firestore'
+      !recoveringOrphanPending && isInitialBootPull && appState.sharedSyncState.storageMode !== 'firestore'
         ? { warehouseId: activeWid }
         : undefined;
     lastAuthenticatedReadAttemptAt = Date.now();
     var res = await window.__sgpCloud.warehouse.getState(sinceParam, appState.appAuthToken || null, getStateOpts);
+    // Recover orphan pending local data cleanly by 3-way merging against fresh server snapshot (zero data loss!)
+    if (recoveringOrphanPending && res && Array.isArray(res.warehousesMeta) && res.warehousesMeta.length > 0 && res.warehouses) {
+      if (res.storageMode) appState.sharedSyncState.storageMode = res.storageMode;
+      const localOrphan = buildSharedSnapshotFromLocal();
+      const remoteOrphan = { warehousesMeta: res.warehousesMeta, warehouses: res.warehouses };
+      const cleanRemote = cloneJsonSafe(remoteOrphan);
+      const mergedOrphan = isSharedSnapshotEmpty(localOrphan)
+        ? remoteOrphan
+        : mergeSnapshots3Way({ warehousesMeta: [], warehouses: {} }, localOrphan, remoteOrphan);
+      const hasOrphanDiff = stableStringify(mergedOrphan) !== stableStringify(remoteOrphan);
+      state.initialCloudLoaded = true;
+      state.lastError = '';
+      state.pending = hasOrphanDiff;
+      state.dirty = hasOrphanDiff;
+      applySharedStateLocally(
+        {
+          revision: Number(res.revision || 0),
+          partialWarehouses: false,
+          hydratedWarehouseIds: res.warehousesMeta.map((w: any) => w.id),
+          auditLogsMeta: res.auditLogsMeta,
+          warehousesMeta: mergedOrphan.warehousesMeta,
+          warehouses: mergedOrphan.warehouses,
+        },
+        cleanRemote
+      );
+      if (!hasOrphanDiff) {
+        state.lastSyncedSnapshot = state.snapshot;
+        state.lastSyncedAt = Date.now();
+        saveSyncPersistence(true);
+      }
+      triggerRenderOrDefer();
+      refreshRealtimeSubscription();
+      scheduleNextPoll();
+      return;
+    }
     // A user may save while a background read is in flight. Let the
     // pending write reconcile against the server before applying remote data.
     if (state.dirty || state.pending) {
@@ -1738,7 +2040,7 @@ function scheduleNextPoll(delay?: number) {
         await pushSharedWarehouseState();
       } else if (state.storageMode !== 'firestore') {
         const needsAuthRead = lastPollAt - lastAuthenticatedReadAttemptAt >= AUTHENTICATED_READ_INTERVAL_MS;
-        const changed = needsAuthRead || !hasRevisionChannel()
+        const changed = state.pending || needsAuthRead || !hasRevisionChannel()
           || await checkWarehouseRevision(Number(state.revision || 0));
         if (changed && syncLoopActive) {
           revisionPollDelayMs = REVISION_POLL_MIN_MS;
@@ -1821,6 +2123,7 @@ export function startSharedSyncLoop() {
     }
   }, 5000);
   window.addEventListener('beforeunload', handleUnsyncedBeforeUnload);
+  window.addEventListener('scarlett:role-unlocked', handleRoleUnlockedEvent);
   updateSyncStatusUI();
   scheduleNextPoll();
   if (appState.sharedSyncState.pending && appState.sharedSyncState.initialCloudLoaded) {
@@ -1832,6 +2135,7 @@ export function startSharedSyncLoop() {
 
 export function stopSharedSyncLoop(resetState?: boolean) {
   (document.getElementById('sync-review-dialog') as HTMLDialogElement | null)?.close();
+  (document.getElementById('sync-recovery-dialog') as HTMLDialogElement | null)?.close();
   syncLoopActive = false;
   realtimePending = false;
   liveRevision = 0;
@@ -1840,6 +2144,7 @@ export function stopSharedSyncLoop(resetState?: boolean) {
     sleepWatchTimer = null;
   }
   window.removeEventListener('beforeunload', handleUnsyncedBeforeUnload);
+  window.removeEventListener('scarlett:role-unlocked', handleRoleUnlockedEvent);
   onWarehouseLiveRevision(null);
   if (stopSharedRevSub) { stopSharedRevSub(); stopSharedRevSub = null; }
   setRevisionChannel(null);

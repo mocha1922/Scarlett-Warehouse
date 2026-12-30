@@ -230,6 +230,69 @@ export function reconcileBatches(base: any, local: any, remote: any) {
   }
 }
 
+const METADATA_DRIFT_COLLECTIONS = ['defect', 'inboundRegister', 'master'] as const;
+
+// Eliminate false conflicts on non-movement collections caused solely by server vs client timestamp stamping.
+export function reconcileMetadataDrift(base: any, local: any, remote: any) {
+  for (const [wid, localWh] of Object.entries<any>(local.warehouses || {})) {
+    const prevWh = base.warehouses?.[wid];
+    const remoteWh = remote.warehouses?.[wid];
+    if (!prevWh || !remoteWh) continue;
+
+    for (const col of METADATA_DRIFT_COLLECTIONS) {
+      const prevArr: any[] = Array.isArray(prevWh[col]) ? prevWh[col] : [];
+      const localArr: any[] = Array.isArray(localWh[col]) ? localWh[col] : [];
+      const remoteArr: any[] = Array.isArray(remoteWh[col]) ? remoteWh[col] : [];
+      if (!localArr.length && !remoteArr.length) continue;
+
+      const oldMap = new Map<string, any>();
+      for (const r of prevArr) { const k = clientDeltaRecordKey(col, r); if (k) oldMap.set(k, r); }
+      const localMap = new Map<string, any>();
+      for (const r of localArr) { const k = clientDeltaRecordKey(col, r); if (k) localMap.set(k, r); }
+      const remoteMap = new Map<string, any>();
+      for (const r of remoteArr) { const k = clientDeltaRecordKey(col, r); if (k) remoteMap.set(k, r); }
+
+      let prevMutated = false;
+      let localMutated = false;
+
+      for (const [k, mine] of localMap.entries()) {
+        const curr = remoteMap.get(k);
+        if (!curr) continue;
+        const was = oldMap.get(k);
+        const localChanged = stableStringify(mine) !== stableStringify(was);
+        const remoteChanged = stableStringify(curr) !== stableStringify(was);
+        if (!localChanged || !remoteChanged) continue;
+        if (stableStringify(mine) === stableStringify(curr)) continue;
+
+        if (stableStringify(batchBusiness(mine)) === stableStringify(batchBusiness(curr))) {
+          localMap.set(k, { ...curr });
+          oldMap.set(k, { ...curr });
+          localMutated = true;
+          prevMutated = true;
+        } else if (was && stableStringify(batchBusiness(was)) === stableStringify(batchBusiness(curr))) {
+          oldMap.set(k, { ...curr });
+          localMap.set(k, {
+            ...mine,
+            created_at: curr.created_at ?? mine.created_at,
+            created_by: curr.created_by ?? mine.created_by,
+            tx_at: curr.tx_at ?? mine.tx_at,
+          });
+          prevMutated = true;
+          localMutated = true;
+        } else if (was && stableStringify(batchBusiness(was)) === stableStringify(batchBusiness(mine))) {
+          localMap.set(k, { ...curr });
+          oldMap.set(k, { ...curr });
+          localMutated = true;
+          prevMutated = true;
+        }
+      }
+
+      if (prevMutated) prevWh[col] = Array.from(oldMap.values());
+      if (localMutated) localWh[col] = Array.from(localMap.values());
+    }
+  }
+}
+
 // Only a server timestamp difference or a disjoint descriptive edit is safe to merge.
 export function reconcileMovements(base, local, remote) {
   for (const [wid,wh] of Object.entries<any>(local.warehouses || {})) {

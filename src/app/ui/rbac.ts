@@ -559,6 +559,7 @@ export async function openRoleModal(preselectTarget?: string) {
           closeRoleModal();
           showToast('Beralih ke mode ' + ROLE_LABELS[target], 'ok');
           try { renderApp(); } catch (re) { console.error(re); showToast('Gagal merender tampilan role: ' + ((re && re.message) || 'coba muat ulang'), 'err'); }
+          window.dispatchEvent(new CustomEvent('scarlett:role-unlocked', { detail: { role: target } }));
         } else {
           pendingTarget = target;
           renderModalBody();
@@ -623,6 +624,7 @@ export async function openRoleModal(preselectTarget?: string) {
           closeRoleModal();
           showToast('PIN berhasil disimpan. Mode Super Admin aktif.', 'ok');
           try { renderApp(); } catch (re) { console.error(re); showToast('Gagal merender tampilan Super Admin: ' + ((re && re.message) || 'coba lagi'), 'err'); }
+          window.dispatchEvent(new CustomEvent('scarlett:role-unlocked', { detail: { role: res.role } }));
         } catch (err) {
           if (err && err.status === 401) {
             showToast('Sesi login tidak terverifikasi di server. Mencoba menyegarkan sesi…', 'warn');
@@ -651,6 +653,7 @@ export async function openRoleModal(preselectTarget?: string) {
           closeRoleModal();
           showToast('Role ' + ROLE_LABELS[res.role] + ' dibuka', 'ok');
           try { renderApp(); } catch (re) { console.error(re); showToast('Gagal merender tampilan ' + ROLE_LABELS[res.role] + ': ' + ((re && re.message) || 'coba lagi'), 'err'); }
+          window.dispatchEvent(new CustomEvent('scarlett:role-unlocked', { detail: { role: res.role } }));
         } catch (err) {
           if (err && err.needsSetup) {
             appState.pinStatusCache.configured = false;

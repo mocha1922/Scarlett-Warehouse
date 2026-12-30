@@ -78,7 +78,7 @@ const ANCHANTO_DDL_STATEMENTS: readonly string[] = [
     custom_cron VARCHAR(64) NOT NULL DEFAULT '',
     custom_interval_minutes INTEGER NOT NULL DEFAULT 360,
     max_retries INTEGER NOT NULL DEFAULT 2,
-    job_timeout_seconds INTEGER NOT NULL DEFAULT 300,
+    job_timeout_seconds INTEGER NOT NULL DEFAULT 600,
     next_sync_at TIMESTAMPTZ NULL,
     selector_overrides JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_by VARCHAR(120) NOT NULL DEFAULT 'system',
@@ -1802,14 +1802,15 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
 
         let snapshotId: string | null = null;
         if (job.job_type === 'SYNC_NOW' || job.job_type === 'SCHEDULED_SYNC') {
-          snapshotId = `anc_snap_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-          await client.query(
+          const candidateSnapId = `anc_snap_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+          const snapRes = await client.query<{ id: string }>(
             `INSERT INTO anchanto_snapshots (id, sync_id, source, quantity_type_default, sync_status, created_by)
              VALUES ($1, $2, 'anchanto_playwright', $3, 'IN_PROGRESS', $4)
              ON CONFLICT (sync_id) DO UPDATE SET sync_status = 'IN_PROGRESS'
              RETURNING id`,
-            [snapshotId, job.id, job.quantity_type, workerId]
+            [candidateSnapId, job.id, job.quantity_type, workerId]
           );
+          snapshotId = snapRes.rows[0]?.id || candidateSnapId;
         }
 
         await client.query(
@@ -1849,7 +1850,7 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
             snapshotId,
             attempt: job.attempt,
             maxAttempts: job.max_attempts,
-            timeoutSeconds: Number(setRow?.job_timeout_seconds || 300),
+            timeoutSeconds: Math.max(480, Number(setRow?.job_timeout_seconds || 600)),
           },
           credentials: {
             portalUrl: conn?.portal_url || 'https://oms.anchanto.com',
@@ -1924,7 +1925,11 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
 
       const out = await withAnchantoTx(pool, 'anchanto_worker', async (client) => {
         const jobRes = await client.query<{ snapshot_id: string | null; quantity_type: string; status: string }>(
-          `SELECT snapshot_id, quantity_type, status FROM anchanto_sync_jobs WHERE id = $1 LIMIT 1`,
+          `SELECT COALESCE(s.id, j.snapshot_id) AS snapshot_id, j.quantity_type, j.status
+           FROM anchanto_sync_jobs j
+           LEFT JOIN anchanto_snapshots s ON s.sync_id = j.id
+           WHERE j.id = $1
+           LIMIT 1`,
           [jobId]
         );
         const job = jobRes.rows[0];
@@ -2055,7 +2060,14 @@ export function mountAnchantoModule(app: Express, options: MountAnchantoOptions)
           snapshot_id: string | null;
           quantity_type: string;
           started_at: Date | string | null;
-        }>(`SELECT id, job_type, snapshot_id, quantity_type, started_at FROM anchanto_sync_jobs WHERE id = $1 FOR UPDATE`, [jobId]);
+        }>(
+          `SELECT j.id, j.job_type, COALESCE(s.id, j.snapshot_id) AS snapshot_id, j.quantity_type, j.started_at
+           FROM anchanto_sync_jobs j
+           LEFT JOIN anchanto_snapshots s ON s.sync_id = j.id
+           WHERE j.id = $1
+           FOR UPDATE OF j`,
+          [jobId]
+        );
         const job = jobRes.rows[0];
         if (!job) throw new AppHttpError(404, 'Job tidak ditemukan.');
 

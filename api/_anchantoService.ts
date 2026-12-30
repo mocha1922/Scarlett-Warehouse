@@ -54,8 +54,8 @@ declare global {
 const ANCHANTO_DDL_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS anchanto_connections (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
-    portal_url TEXT NOT NULL DEFAULT 'https://oms.anchanto.com',
-    portal_type VARCHAR(16) NOT NULL DEFAULT 'oms' CHECK (portal_type IN ('oms', 'wms', 'custom')),
+    portal_url TEXT NOT NULL DEFAULT 'https://scrwms.anchanto.com/login',
+    portal_type VARCHAR(16) NOT NULL DEFAULT 'wms' CHECK (portal_type IN ('oms', 'wms', 'custom')),
     username VARCHAR(254) NOT NULL DEFAULT '',
     password_enc TEXT NOT NULL DEFAULT '',
     session_state_enc TEXT NOT NULL DEFAULT '',

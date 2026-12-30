@@ -285,14 +285,17 @@ async function loadAndPaintConnection(root: HTMLElement, seq: number): Promise<v
     '<div class="card-header"><div><h2 class="card-title">Kredensial Akun Anchanto</h2>' +
     '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Password dienkripsi AES-256-GCM di server dan tidak pernah dikirim ulang ke browser atau dicatat di audit log.</p></div></div>' +
     '<form id="anc-conn-form" class="form-grid" autocomplete="off">' +
-    '<label class="field span-2">Portal URL Anchanto *' +
-    '<input id="anc-portal-url" type="url" class="input mono" required value="' +
-    esc(c.portalUrl || 'https://oms.anchanto.com') +
-    '" placeholder="https://oms.anchanto.com" /></label>' +
+    '<div class="field span-2"><label for="anc-portal-url">Portal URL Anchanto *</label>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+    '<input id="anc-portal-url" type="url" class="input mono" style="flex:1;min-width:240px" required value="' +
+    esc(!c.hasPassword && (!c.portalUrl || c.portalUrl === 'https://oms.anchanto.com') ? 'https://scrwms.anchanto.com/login' : c.portalUrl || 'https://scrwms.anchanto.com/login') +
+    '" placeholder="https://scrwms.anchanto.com/login" />' +
+    '<button type="button" class="btn btn-sm" id="anc-use-wms-preset-btn" title="Isi URL Anchanto WMS Scarlett secara otomatis">Preset WMS Scarlett</button>' +
+    '</div></div>' +
     '<label class="field">Tipe Portal' +
     '<select id="anc-portal-type" class="input">' +
-    '<option value="oms"' + (c.portalType === 'oms' ? ' selected' : '') + '>Anchanto OMS</option>' +
-    '<option value="wms"' + (c.portalType === 'wms' ? ' selected' : '') + '>Anchanto WMS</option>' +
+    '<option value="wms"' + ((!c.hasPassword && c.portalType === 'oms') || c.portalType === 'wms' ? ' selected' : '') + '>Anchanto WMS (scrwms.anchanto.com)</option>' +
+    '<option value="oms"' + (c.hasPassword && c.portalType === 'oms' ? ' selected' : '') + '>Anchanto OMS</option>' +
     '<option value="custom"' + (c.portalType === 'custom' ? ' selected' : '') + '>Custom Tenant Portal</option>' +
     '</select></label>' +
     '<label class="field">Username / Email Anchanto *' +
@@ -405,6 +408,14 @@ async function loadAndPaintConnection(root: HTMLElement, seq: number): Promise<v
       }
     };
   }
+
+  rEl.querySelector<HTMLButtonElement>('#anc-use-wms-preset-btn')?.addEventListener('click', () => {
+    const urlInp = rEl.querySelector<HTMLInputElement>('#anc-portal-url');
+    const typeSel = rEl.querySelector<HTMLSelectElement>('#anc-portal-type');
+    if (urlInp) urlInp.value = 'https://scrwms.anchanto.com/login';
+    if (typeSel) typeSel.value = 'wms';
+    showToast('Preset Portal URL Anchanto WMS Scarlett diterapkan.', 'ok');
+  });
 
   rEl.querySelector<HTMLFormElement>('#anc-conn-form')!.onsubmit = async (ev) => {
     ev.preventDefault();
@@ -1409,7 +1420,7 @@ async function loadAndPaintSettings(root: HTMLElement, seq: number): Promise<voi
       '<form id="anc-settings-form">' +
       '<div class="card" style="margin-bottom:14px">' +
       '<h3 class="card-title" style="margin:0 0 10px">1. Pemilihan Jenis Quantity Anchanto</h3>' +
-      '<p class="muted" style="margin:0 0 10px;font-size:12.5px"><strong>Penting:</strong> On Hand Stock (total fisik di gudang) berbeda dengan Available Stock (siap jual setelah dikurangi reserved/order aktif). Pilih jenis stok yang sesuai SOP perbandingan.</p>' +
+      '<p class="muted" style="margin:0 0 10px;font-size:12.5px"><strong>Penting (Mapping Anchanto WMS):</strong> <strong>On Hand Stock</strong> = <code>Usable</code> (stok fisik layak jual di gudang), <strong>Available Stock</strong> = <code>ATP</code> (siap jual setelah dikurangi Picking/Problem Order/Blocked), <strong>Reserved Stock</strong> = alokasi (<code>Usable − ATP</code>), dan <strong>Inbound Stock</strong> = <code>Incoming</code>. Pilih jenis stok yang sesuai SOP perbandingan.</p>' +
       '<div class="form-grid">' +
       '<label class="field span-2">Jenis Stok Anchanto untuk Perbandingan *' +
       '<select id="anc-set-qty" class="input">' +
@@ -1429,7 +1440,9 @@ async function loadAndPaintSettings(root: HTMLElement, seq: number): Promise<voi
       '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Pastikan nama warehouse di Anchanto dipetakan ke gudang Scarlett yang tepat agar perbandingan per SKU + Warehouse akurat.</p></div>' +
       '<button type="button" class="btn btn-sm" id="anc-add-map-btn">+ Tambah Mapping</button></div>' +
       '<datalist id="anc-discovered-wh">' +
-      discoveredAnchantoWarehouses.map((w) => '<option value="' + esc(w) + '">').join('') +
+      Array.from(new Set(['Scarlett Warehouse', ...discoveredAnchantoWarehouses]))
+        .map((w) => '<option value="' + esc(w) + '">')
+        .join('') +
       '</datalist>' +
       '<div class="table-wrap"><table><thead><tr><th>Nama Warehouse di Anchanto *</th><th>Gudang Scarlett Warehouse *</th><th style="width:90px">Aktif</th><th class="right" style="width:70px">Hapus</th></tr></thead><tbody>' +
       (workingMappings.length
@@ -1440,7 +1453,7 @@ async function loadAndPaintSettings(root: HTMLElement, seq: number): Promise<voi
                 idx +
                 '" value="' +
                 esc(m.anchantoWarehouse) +
-                '" placeholder="Mis. Scarlett GP1 Warehouse" required /></td>' +
+                '" placeholder="Mis. Scarlett Warehouse" required /></td>' +
                 '<td><select class="input" data-map-sc="' +
                 idx +
                 '">' +

@@ -586,6 +586,23 @@ async function navigateToInventory(
   return false;
 }
 
+async function readActiveWmsWarehouseName(page: Page): Promise<string> {
+  return page
+    .evaluate(() => {
+      const sel = document.querySelector('div.menu-list-item ng-select[bindlabel="attributes.name"][bindvalue="id"]');
+      if (!sel) return '';
+      const valLabel = (sel.querySelector('.ng-value-label, .ng-value')?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (valLabel) return valLabel;
+      const container = sel.closest('div.menu-list-item, li');
+      if (!container) return '';
+      return (container.textContent || '')
+        .replace(/Select\s+Warehouse/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    })
+    .catch(() => '');
+}
+
 /**
  * Anchanto WMS: Discover concrete warehouse options from the Inventory secondary sidebar ng-select
  * (`div.menu-list-item ng-select[bindlabel="attributes.name"][bindvalue="id"]`).
@@ -601,11 +618,7 @@ async function discoverAnchantoWmsWarehouses(
     return { activeName: '', targets: [], hasSwitcher: false };
   }
 
-  const activeName = (
-    (await switcher.locator('.ng-value-label').first().textContent().catch(() => '')) || ''
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
+  const activeName = await readActiveWmsWarehouseName(page);
 
   const container = switcher.locator('.ng-select-container').first();
   if (!(await container.isVisible().catch(() => false))) {
@@ -613,8 +626,8 @@ async function discoverAnchantoWmsWarehouses(
   }
 
   try {
-    await container.click({ timeout: 6_000 });
-    await page.locator('ng-dropdown-panel .ng-option').first().waitFor({ state: 'visible', timeout: 5_000 });
+    await container.click({ timeout: 4_000 });
+    await page.locator('ng-dropdown-panel .ng-option').first().waitFor({ state: 'visible', timeout: 4_000 });
     const allOptions = await page
       .locator('ng-dropdown-panel .ng-option')
       .allTextContents()
@@ -625,7 +638,7 @@ async function discoverAnchantoWmsWarehouses(
       );
     // Close dropdown cleanly without mutating current selection
     await page.keyboard.press('Escape').catch(() => undefined);
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(200);
 
     const concrete = allOptions.filter((o) => o.toLowerCase() !== 'all warehouses');
     if (concrete.length === 0) {
@@ -653,31 +666,27 @@ async function selectAnchantoWmsWarehouse(page: Page, targetWarehouse: string): 
     .first();
   if ((await switcher.count().catch(() => 0)) === 0) return targetWarehouse;
 
-  const current = (
-    (await switcher.locator('.ng-value-label').first().textContent().catch(() => '')) || ''
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
+  const current = await readActiveWmsWarehouseName(page);
 
   if (current && current.toLowerCase() === targetWarehouse.toLowerCase()) {
     return current;
   }
 
   try {
-    await switcher.locator('.ng-select-container').first().click({ timeout: 6_000 });
-    await page.locator('ng-dropdown-panel .ng-option').first().waitFor({ state: 'visible', timeout: 5_000 });
+    await switcher.locator('.ng-select-container').first().click({ timeout: 4_000 });
+    await page.locator('ng-dropdown-panel .ng-option').first().waitFor({ state: 'visible', timeout: 4_000 });
     const options = page.locator('ng-dropdown-panel .ng-option');
     const count = await options.count();
     for (let i = 0; i < count; i++) {
       const opt = options.nth(i);
-      const txt = ((await opt.textContent().catch(() => '')) || '').replace(/\s+/g, ' ').trim();
+      const txt = ((await opt.textContent({ timeout: 2_000 }).catch(() => '')) || '').replace(/\s+/g, ' ').trim();
       if (txt.toLowerCase() === targetWarehouse.toLowerCase()) {
         const respWait = page
           .waitForResponse((r) => r.url().includes('/api/v1/products') && r.status() === 200, { timeout: 25_000 })
           .catch(() => null);
         await opt.click();
         await respWait;
-        await page.waitForTimeout(1000);
+        await page.waitForTimeout(600);
         return txt;
       }
     }
@@ -696,21 +705,26 @@ async function setAnchantoWmsPageSize(page: Page, preferredSizes: number[] = [20
   const pageSizeSelect = page.locator('div.box.foot div.pagination-left-side ng-select').first();
   if ((await pageSizeSelect.count().catch(() => 0)) === 0) return null;
 
-  const currentVal = Number(
-    ((await pageSizeSelect.locator('.ng-value-label').first().textContent().catch(() => '')) || '').trim()
-  );
+  const currentVal = await page
+    .evaluate(() => {
+      const sel = document.querySelector('div.box.foot div.pagination-left-side ng-select');
+      const txt = (sel?.querySelector('.ng-value-label, .ng-value')?.textContent || sel?.textContent || '').trim();
+      const m = txt.match(/\d+/);
+      return m ? Number(m[0]) : 0;
+    })
+    .catch(() => 0);
   if (currentVal >= preferredSizes[0]) return currentVal;
 
   try {
     await pageSizeSelect.scrollIntoViewIfNeeded().catch(() => undefined);
-    await pageSizeSelect.locator('.ng-select-container').first().click({ timeout: 6_000 });
-    await page.locator('ng-dropdown-panel .ng-option').first().waitFor({ state: 'visible', timeout: 5_000 });
+    await pageSizeSelect.locator('.ng-select-container').first().click({ timeout: 4_000 });
+    await page.locator('ng-dropdown-panel .ng-option').first().waitFor({ state: 'visible', timeout: 4_000 });
 
     const options = page.locator('ng-dropdown-panel .ng-option');
     const count = await options.count();
     const available: Array<{ idx: number; size: number }> = [];
     for (let i = 0; i < count; i++) {
-      const txt = ((await options.nth(i).textContent().catch(() => '')) || '').trim();
+      const txt = ((await options.nth(i).textContent({ timeout: 2_000 }).catch(() => '')) || '').trim();
       const num = Number(txt);
       if (Number.isFinite(num) && num > 0) available.push({ idx: i, size: num });
     }
@@ -738,11 +752,11 @@ async function setAnchantoWmsPageSize(page: Page, preferredSizes: number[] = [20
     // Wait for DOM rows to update past 10 rows (unless total products <= 10)
     const waitStart = Date.now();
     while (Date.now() - waitStart < 10_000) {
-      const rowCount = await page.locator('table.main-table tbody tr').count().catch(() => 0);
+      const rowCount = await page.evaluate(() => document.querySelectorAll('table.main-table tbody tr').length).catch(() => 0);
       if (rowCount > 10) break;
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(250);
     }
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(250);
     console.log(`[worker] Anchanto WMS Item Per Page diatur ke ${chosen.size}`);
     return chosen.size;
   } catch (err) {
@@ -987,15 +1001,16 @@ async function readCurrentTableRows(
 }
 
 async function getActivePaginationPageNumber(page: Page): Promise<string> {
-  return (
-    (await page
-      .locator('div.pagination-right-side ul.pagination li.page-item.active a.page-link')
-      .first()
-      .textContent()
-      .catch(() => '')) || ''
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
+  return page
+    .evaluate(() =>
+      (
+        document.querySelector('div.pagination-right-side ul.pagination li.page-item.active a.page-link')?.textContent ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim()
+    )
+    .catch(() => '');
 }
 
 async function canClickNextPage(
@@ -1231,31 +1246,35 @@ export async function runAnchantoPlaywrightJob(
 
         if (isWmsGrid) {
           await nextApiResp;
-          // Wait until new page DOM rows actually render (first SKU changes, not just active page badge)
+          // Fast single-evaluate check until new page DOM rows render (first SKU changes)
           const changeDeadline = Date.now() + 12_000;
           while (Date.now() < changeDeadline) {
-            const curPageLabel = await getActivePaginationPageNumber(page);
-            const curFirstSku = (
-              (await page
-                .locator('table.main-table tbody tr')
-                .first()
-                .locator('td')
-                .nth(1)
-                .textContent()
-                .catch(() => '')) || ''
-            )
-              .replace(/\s+/g, ' ')
-              .trim();
+            const snap = await page
+              .evaluate(() => {
+                const activePage = (
+                  document.querySelector('div.pagination-right-side ul.pagination li.page-item.active a.page-link')
+                    ?.textContent || ''
+                )
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                const firstRow = document.querySelector('table.main-table tbody tr');
+                const td1 = firstRow?.querySelectorAll('td')?.[1];
+                const firstSku = (td1?.querySelector('button.button-as-div span')?.textContent || td1?.textContent || '')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                return { activePage, firstSku };
+              })
+              .catch(() => ({ activePage: '', firstSku: '' }));
             if (
               prevFirstSku
-                ? Boolean(curFirstSku && curFirstSku !== prevFirstSku)
-                : Boolean(prevPageLabel && curPageLabel && curPageLabel !== prevPageLabel)
+                ? Boolean(snap.firstSku && snap.firstSku !== prevFirstSku)
+                : Boolean(prevPageLabel && snap.activePage && snap.activePage !== prevPageLabel)
             ) {
               break;
             }
-            await page.waitForTimeout(250);
+            await page.waitForTimeout(200);
           }
-          await page.waitForTimeout(450);
+          await page.waitForTimeout(200);
         } else {
           await page.waitForLoadState('networkidle', { timeout: 20_000 }).catch(() => undefined);
           await page.waitForTimeout(1000);

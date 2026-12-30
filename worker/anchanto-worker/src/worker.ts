@@ -3,7 +3,7 @@ import os from 'node:os';
 import { ScarlettWorkerApiClient } from './apiClient.js';
 import { runAnchantoPlaywrightJob, runInteractiveSuperAdminLogin } from './anchantoBot.js';
 
-const WORKER_VERSION = '1.1.2-wms';
+const WORKER_VERSION = '1.1.3-wms';
 const PLAYWRIGHT_VERSION = '1.52.0';
 
 const baseUrl = String(process.env.SCARLETT_API_BASE_URL || '').trim();

@@ -17,6 +17,7 @@ import { createWarehouseLiveToken, publishWarehouseRevision } from './_warehouse
 import { mountCombinedCycleCount } from './_combinedCycleCount.js';
 import { mountOvertimeModule } from './_overtimeService.js';
 import { mountWorkforceModule } from './_workforceService.js';
+import { mountAnchantoModule } from './_anchantoService.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -5017,6 +5018,27 @@ export function createApp(options?: CreateAppOptions) {
       };
     },
     getSessionSecret: getSessionSecretAsync,
+  });
+
+  mountAnchantoModule(app, {
+    authorize: async (req) => {
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
+      if (!authState.satisfied) {
+        return { authenticated: false, appSub: '', pinRole: 'stockkeeper' };
+      }
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      return {
+        authenticated: true,
+        appSub: authState.session?.sub || '',
+        pinRole: effectiveRole,
+      };
+    },
+    getSessionSecret: getSessionSecretAsync,
+    readWarehouseState: () => readSharedWarehouseState(false),
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

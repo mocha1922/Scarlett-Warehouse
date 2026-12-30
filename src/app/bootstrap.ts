@@ -109,6 +109,26 @@ const LAZY_VIEW_LOADERS: Record<string, () => Promise<ViewRenderer>> = {
     const m = await import('./views/workforceView.ts');
     return (root) => m.renderWorkforceSection(root, 'laporan');
   },
+  anc_connection: async () => {
+    const m = await import('./views/anchantoView.ts');
+    return (root) => m.renderAnchantoSection(root, 'connection');
+  },
+  anc_comparison: async () => {
+    const m = await import('./views/anchantoView.ts');
+    return (root) => m.renderAnchantoSection(root, 'comparison');
+  },
+  anc_history: async () => {
+    const m = await import('./views/anchantoView.ts');
+    return (root) => m.renderAnchantoSection(root, 'history');
+  },
+  anc_reports: async () => {
+    const m = await import('./views/anchantoView.ts');
+    return (root) => m.renderAnchantoSection(root, 'reports');
+  },
+  anc_settings: async () => {
+    const m = await import('./views/anchantoView.ts');
+    return (root) => m.renderAnchantoSection(root, 'settings');
+  },
   gudang: async () => {
     const m = await import('./views/adminViews.ts');
     return (root) => m.renderKelolaGudang(root);

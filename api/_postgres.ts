@@ -212,6 +212,48 @@ export async function ensureStoreTable(pool: Pool): Promise<void> {
         `CREATE INDEX IF NOT EXISTS idx_warehouse_sync_idem_created
          ON warehouse_sync_idempotency (created_at)`
       );
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS warehouse_sync_archives (
+          id TEXT PRIMARY KEY,
+          warehouse_id TEXT NOT NULL DEFAULT '',
+          owner_email TEXT NOT NULL,
+          owner_role TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'rejected',
+          status TEXT NOT NULL DEFAULT 'pending_review',
+          reason TEXT NOT NULL DEFAULT '',
+          base_revision INTEGER NOT NULL DEFAULT 0,
+          server_revision INTEGER NOT NULL DEFAULT 0,
+          row_count INTEGER NOT NULL DEFAULT 0,
+          summary_text TEXT NOT NULL DEFAULT '',
+          delta_json JSONB NOT NULL,
+          new_rows_json JSONB,
+          source_device TEXT NOT NULL DEFAULT '',
+          created_at_ms BIGINT NOT NULL,
+          updated_at_ms BIGINT NOT NULL,
+          checked_by TEXT NOT NULL DEFAULT '',
+          checked_at_ms BIGINT,
+          archive_revision BIGINT NOT NULL DEFAULT 1
+        )
+      `);
+      await pool.query(`
+        CREATE SEQUENCE IF NOT EXISTS warehouse_sync_archives_rev_seq START WITH 1 INCREMENT BY 1
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_sync_archives_rev
+        ON warehouse_sync_archives (archive_revision DESC)
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_sync_archives_created
+        ON warehouse_sync_archives (created_at_ms DESC)
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_sync_archives_owner_status
+        ON warehouse_sync_archives (LOWER(owner_email), status, created_at_ms DESC)
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_sync_archives_wh_created
+        ON warehouse_sync_archives (warehouse_id, created_at_ms DESC)
+      `);
     })().catch((err) => {
       globalThis._sgpPgSchemaPromise = undefined;
       throw err;
@@ -353,6 +395,33 @@ export async function pgGetCombinedRevisions(warehouseKey: string): Promise<{
       archivesRevision: Number(row?.arch_revision || 0),
     };
   } catch (err) {
+    // Graceful fallback if optional domain tables (overtime_settings / anchanto_*) do not exist on a fresh DB.
+    const pgCode =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+    if (pgCode === '42P01') {
+      try {
+        const fallbackRes = await pool.query<{
+          revision: number;
+          arch_revision: string | number;
+        }>(
+          `SELECT
+            COALESCE((SELECT (value->>'revision')::integer FROM sgp_store WHERE key = $1 LIMIT 1), 0) AS revision,
+            COALESCE((SELECT MAX(archive_revision)::bigint FROM warehouse_sync_archives), 0) AS arch_revision`,
+          [warehouseKey]
+        );
+        const row = fallbackRes.rows[0];
+        return {
+          hit: true,
+          revision: Number(row?.revision || 0),
+          overtimeRevision: 0,
+          anchantoRevision: 0,
+          archivesRevision: Number(row?.arch_revision || 0),
+        };
+      } catch (fallbackErr) {
+        console.error('PostgreSQL combined revision fallback error:', redactPgErrorMessage(fallbackErr));
+        return { hit: false, revision: 0, overtimeRevision: 0, anchantoRevision: 0, archivesRevision: 0 };
+      }
+    }
     console.error('PostgreSQL combined revision read error:', redactPgErrorMessage(err));
     return { hit: false, revision: 0, overtimeRevision: 0, anchantoRevision: 0, archivesRevision: 0 };
   }

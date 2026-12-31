@@ -1,12 +1,18 @@
 import {shareRevisionStream} from './liveTabs.ts';
-import {broadcastLocalAnchantoRevision, broadcastLocalOvertimeRevision} from './warehouseRevision.ts';
+import {
+  broadcastLocalAnchantoRevision,
+  broadcastLocalArchivesRevision,
+  broadcastLocalOvertimeRevision,
+} from './warehouseRevision.ts';
 
 export type WarehouseLiveConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 export interface DomainSyncEventDetail {
-  domain: 'overtime' | 'workforce' | 'anchanto';
+  domain: 'overtime' | 'workforce' | 'anchanto' | 'sync_archives' | 'cycle_count';
   revision: number;
   at?: number;
 }
+
+const VALID_DOMAINS = new Set<string>(['overtime', 'workforce', 'anchanto', 'sync_archives', 'cycle_count']);
 
 const DOMAIN_BC_NAME = 'scarlett:domain-live:v1';
 let shared:ReturnType<typeof shareRevisionStream>=null;
@@ -55,6 +61,8 @@ function dispatchDomainSyncEvent(detail: DomainSyncEventDetail) {
     broadcastLocalOvertimeRevision(rev);
   } else if (detail.domain === 'anchanto') {
     broadcastLocalAnchantoRevision(rev);
+  } else if (detail.domain === 'sync_archives') {
+    broadcastLocalArchivesRevision(rev);
   }
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
     try {
@@ -71,7 +79,7 @@ function ensureDomainChannel() {
     domainChannel.onmessage = (ev) => {
       const msg = ev.data as DomainSyncEventDetail | null;
       if (!msg || typeof msg !== 'object') return;
-      if (msg.domain !== 'overtime' && msg.domain !== 'workforce' && msg.domain !== 'anchanto') return;
+      if (!VALID_DOMAINS.has(String(msg.domain))) return;
       dispatchDomainSyncEvent(msg);
     };
   } catch {
@@ -160,7 +168,7 @@ function connect() {
     try {
       const raw = (ev as MessageEvent).data;
       const parsed = typeof raw === 'string' ? (JSON.parse(raw) as DomainSyncEventDetail) : null;
-      if (!parsed || (parsed.domain !== 'overtime' && parsed.domain !== 'workforce' && parsed.domain !== 'anchanto')) return;
+      if (!parsed || !VALID_DOMAINS.has(String(parsed.domain))) return;
       dispatchDomainSyncEvent(parsed);
       try { domainChannel?.postMessage(parsed); } catch { /* ignore */ }
     } catch { /* ignore malformed domain notification */ }

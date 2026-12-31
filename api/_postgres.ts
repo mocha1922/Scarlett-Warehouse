@@ -45,7 +45,7 @@ export function directDatabaseUrl() {
   } catch { return undefined; }
 }
 
-export type SyncDomain = 'overtime' | 'workforce' | 'anchanto';
+export type SyncDomain = 'overtime' | 'workforce' | 'anchanto' | 'sync_archives' | 'cycle_count';
 
 export function isPgLiveStreamEnabled(): boolean {
   const raw = String(process.env.WAREHOUSE_LIVE || '').trim().toLowerCase();
@@ -307,12 +307,18 @@ export async function pgGetCombinedRevisions(warehouseKey: string): Promise<{
   revision: number;
   overtimeRevision: number;
   anchantoRevision: number;
+  archivesRevision: number;
 }> {
   const pool = getPool();
-  if (!pool) return { hit: false, revision: 0, overtimeRevision: 0, anchantoRevision: 0 };
+  if (!pool) return { hit: false, revision: 0, overtimeRevision: 0, anchantoRevision: 0, archivesRevision: 0 };
   try {
     await ensureStoreTable(pool);
-    const result = await pool.query<{ revision: number; ot_revision: number; anc_revision: string | number }>(
+    const result = await pool.query<{
+      revision: number;
+      ot_revision: number;
+      anc_revision: string | number;
+      arch_revision: string | number;
+    }>(
       `SELECT
         COALESCE((SELECT (value->>'revision')::integer FROM sgp_store WHERE key = $1 LIMIT 1), 0) AS revision,
         CASE
@@ -330,7 +336,12 @@ export async function pgGetCombinedRevisions(warehouseKey: string): Promise<{
             COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint FROM anchanto_settings WHERE id = 1 LIMIT 1), 0)
           )
           ELSE 0
-        END AS anc_revision`,
+        END AS anc_revision,
+        CASE
+          WHEN to_regclass('public.warehouse_sync_archives') IS NOT NULL
+          THEN COALESCE((SELECT MAX(archive_revision)::bigint FROM warehouse_sync_archives), 0)
+          ELSE 0
+        END AS arch_revision`,
       [warehouseKey]
     );
     const row = result.rows[0];
@@ -339,10 +350,11 @@ export async function pgGetCombinedRevisions(warehouseKey: string): Promise<{
       revision: Number(row?.revision || 0),
       overtimeRevision: Number(row?.ot_revision || 0),
       anchantoRevision: Number(row?.anc_revision || 0),
+      archivesRevision: Number(row?.arch_revision || 0),
     };
   } catch (err) {
     console.error('PostgreSQL combined revision read error:', redactPgErrorMessage(err));
-    return { hit: false, revision: 0, overtimeRevision: 0, anchantoRevision: 0 };
+    return { hit: false, revision: 0, overtimeRevision: 0, anchantoRevision: 0, archivesRevision: 0 };
   }
 }
 

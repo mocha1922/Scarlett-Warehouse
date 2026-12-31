@@ -201,6 +201,12 @@ textarea:focus-visible {
   background: rgba(217, 119, 6, 0.1);
 }
 
+.sync-pill.is-conflict {
+  color: #c2410c;
+  border-color: rgba(234, 88, 12, 0.35);
+  background: rgba(234, 88, 12, 0.12);
+}
+
 .sync-pill.is-error {
   color: #b91c1c;
   border-color: rgba(220, 38, 38, 0.32);
@@ -230,6 +236,12 @@ textarea:focus-visible {
   color: #fbbf24;
   border-color: rgba(251, 191, 36, 0.32);
   background: rgba(217, 119, 6, 0.18);
+}
+
+[data-theme="dark"] .sync-pill.is-conflict {
+  color: #fb923c;
+  border-color: rgba(251, 146, 60, 0.36);
+  background: rgba(234, 88, 12, 0.2);
 }
 
 [data-theme="dark"] .sync-pill.is-error {

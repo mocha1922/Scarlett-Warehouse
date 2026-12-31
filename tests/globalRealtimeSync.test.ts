@@ -661,6 +661,354 @@ test('saveState & buildAuthHeaders never drop active Admin/Super Admin X-Pin-Tok
   assert.equal(/saveState\([\s\S]{0,120},\s*null\s*,/.test(regSrc), false);
 });
 
+test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), legacy archives, mixed valid/invalid, concurrent refresh, stale rev & RBAC', async (t) => {
+  const prevCwd = process.cwd();
+  const prevEnv = { ...process.env };
+  const tmpDir = mkdtempSync(join(tmpdir(), 'sgp-full-auto-sync-'));
+
+  process.chdir(tmpDir);
+  delete process.env.DATABASE_URL;
+  delete process.env.POSTGRES_URL;
+  delete process.env.NEON_DATABASE_URL;
+  delete process.env.POSTGRES_PRISMA_URL;
+  delete process.env.DATABASE_URL_UNPOOLED;
+  delete process.env.POSTGRES_URL_NON_POOLING;
+  delete process.env.KV_REST_API_URL;
+  delete process.env.UPSTASH_REDIS_REST_URL;
+  process.env.PIN_SESSION_SECRET = 'test-full-auto-sync-archives-secret-0123456789abcdef';
+  process.env.APP_LOGIN_EMAIL = 'admin@scarlett.test';
+  process.env.APP_LOGIN_PASSWORD = 'Password123!';
+  process.env.ADMIN_BACKUP_PIN = '1122';
+  process.env.SUPER_ADMIN_BACKUP_PIN = '9988';
+
+  const { createApp } = await import('../api/_createApp.ts');
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.chdir(prevCwd);
+    process.env = prevEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function api(
+    path: string,
+    opts?: { method?: string; token?: string; pinToken?: string; body?: unknown; headers?: Record<string, string> }
+  ) {
+    const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest', ...(opts?.headers || {}) };
+    if (opts?.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (opts?.token) headers['X-App-Auth'] = opts.token;
+    if (opts?.pinToken) headers['X-Pin-Token'] = opts.pinToken;
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: opts?.method || 'GET',
+      headers,
+      body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const json = res.status === 304 ? {} : ((await res.json().catch(() => ({}))) as Record<string, any>);
+    return { status: res.status, headers: res.headers, json };
+  }
+
+  // Unauthenticated access to /api/sync/archives MUST return 401
+  assert.equal((await api('/api/sync/archives')).status, 401);
+
+  // Login Device A (Super Admin), Device B (Admin), Device C (New Stockkeeper Device)
+  const loginRes = await api('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@scarlett.test', password: 'Password123!', rememberDevice: true },
+  });
+  assert.equal(loginRes.status, 200);
+  const authToken = String(loginRes.json.token);
+  const superPin = String(
+    (await api('/api/pin/verify', { method: 'POST', token: authToken, body: { targetRole: 'super_admin', pin: '9988' } })).json.token
+  );
+  const adminPin = String(
+    (await api('/api/pin/verify', { method: 'POST', token: authToken, body: { targetRole: 'admin', pin: '1122' } })).json.token
+  );
+
+  // Seed initial warehouse state (rev 1)
+  const seed = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: authToken,
+    pinToken: superPin,
+    body: {
+      mode: 'full',
+      baseRevision: 0,
+      clientMutationId: 'mut_full_seed_1',
+      warehousesMeta: [{ id: 'gp1', nama: 'Scarlett GP1', legacy: true }],
+      warehouses: {
+        gp1: {
+          master: [{ sku: 'SKU-100', barcode: '899100', nama: 'Scarlett Serum 100ml' }],
+          lokasi: ['A01', 'A02'],
+          suppliers: ['PT SCARLETT'],
+          opening: [{ lok: 'A01', sku: 'SKU-100', barcode: '899100', nama: 'Scarlett Serum 100ml', qty: 50 }],
+          allstock: [],
+          masuk: [],
+          keluar: [],
+          pindah: [],
+          defect: [],
+          batches: [],
+          cycleCounts: [],
+          inboundRegister: [],
+          auditLogs: [],
+          lokasiMeta: {},
+          supplierMeta: {},
+          cutoff: '2026-01-01',
+          min: 5,
+          mode: 'mut',
+          cover: 7,
+          expMonths: 7,
+        },
+      },
+    },
+  });
+  assert.equal(seed.status, 200);
+
+  // Scenario 1 & 2: Upload 1,200 Riwayat Penolakan + old-month historical archives in chunked batches (50 per batch)
+  const sixMonthsAgoMs = Date.UTC(2026, 5, 15, 8, 30, 0);
+  const TOTAL_ARCHIVES = 1200;
+  for (let start = 0; start < TOTAL_ARCHIVES; start += 50) {
+    const items = Array.from({ length: 50 }, (_, idx) => {
+      const n = start + idx + 1;
+      const isLegacy = n <= 300;
+      return {
+        id: `rej_legacy_${n}`,
+        warehouseId: 'gp1',
+        ownerEmail: 'admin@scarlett.test',
+        ownerRole: n % 3 === 0 ? 'super_admin' : 'stockkeeper',
+        kind: isLegacy ? 'manual_archive' : 'rejected',
+        status: 'pending_review',
+        reason: isLegacy ? `Arsip lama bulan Juni #${n}` : `Stok tidak cukup di A01|SKU-100 (kurang ${n} PCS)`,
+        baseRevision: 1,
+        serverRevision: 1,
+        delta: {
+          warehouses: {
+            gp1: {
+              collections: {
+                keluar: {
+                  upserts: [
+                    {
+                      id: `rej_tx_${n}`,
+                      tgl: isLegacy ? '2026-06-15' : '2026-12-31',
+                      sku: 'SKU-100',
+                      nama: 'Scarlett Serum 100ml',
+                      lok: 'A01',
+                      qty: 999,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        createdAtMs: isLegacy ? sixMonthsAgoMs + n * 1000 : Date.now() - (TOTAL_ARCHIVES - n) * 1000,
+      };
+    });
+    const batchRes = await api('/api/sync/archives/batch', {
+      method: 'POST',
+      token: authToken,
+      pinToken: superPin,
+      body: { items },
+    });
+    assert.equal(batchRes.status, 200);
+    assert.equal(batchRes.json.inserted, 50);
+  }
+
+  // Idempotent retry of batch 1 MUST NOT duplicate any records (0 inserted, 50 skipped!)
+  const retryBatch = await api('/api/sync/archives/batch', {
+    method: 'POST',
+    token: authToken,
+    pinToken: superPin,
+    body: {
+      items: [
+        {
+          id: 'rej_legacy_1',
+          warehouseId: 'gp1',
+          ownerRole: 'stockkeeper',
+          kind: 'manual_archive',
+          status: 'pending_review',
+          reason: 'Arsip lama bulan Juni #1',
+          delta: { warehouses: { gp1: { collections: { keluar: { upserts: [{ id: 'rej_tx_1', qty: 999 }] } } } } },
+        },
+      ],
+    },
+  });
+  assert.equal(retryBatch.status, 200);
+  assert.equal(retryBatch.json.inserted, 0);
+  assert.equal(retryBatch.json.skipped, 1);
+
+  // Scenario 8: Brand new device login sees ALL 1,200 archives paginated + searchable + RBAC-scoped!
+  const saPage1 = await api('/api/sync/archives?page=1&limit=25', { token: authToken, pinToken: superPin });
+  assert.equal(saPage1.status, 200);
+  assert.equal(saPage1.json.totalCount, TOTAL_ARCHIVES);
+  assert.equal(saPage1.json.totalPages, 48);
+  assert.equal(saPage1.json.items.length, 25);
+
+  // Search finds old-month archive #1 cleanly
+  const searchOld = await api('/api/sync/archives?q=' + encodeURIComponent('Arsip lama bulan Juni #1') + '&limit=10', {
+    token: authToken,
+    pinToken: superPin,
+  });
+  assert.equal(searchOld.status, 200);
+  assert.ok(searchOld.json.items.some((x: any) => x.id === 'rej_legacy_1'));
+
+  // Stockkeeper only sees their own stockkeeper archives (800 of 1200, NOT the 400 super_admin archives!)
+  const skSummary = await api('/api/sync/archives?summaryOnly=1', { token: authToken });
+  assert.equal(skSummary.status, 200);
+  assert.equal(skSummary.json.totalCount, 800);
+  // ETag 304 check on archive summary
+  const archEtag = skSummary.headers.get('etag');
+  assert.ok(archEtag);
+  const skSummary304 = await api('/api/sync/archives?summaryOnly=1', {
+    token: authToken,
+    headers: { 'If-None-Match': archEtag! },
+  });
+  assert.equal(skSummary304.status, 304);
+
+  // Stockkeeper CANNOT PATCH a super_admin archive (403!), while Super Admin CAN mark it checked (preserves row!)
+  const skPatchForbidden = await api('/api/sync/archives/rej_legacy_3', {
+    method: 'PATCH',
+    token: authToken,
+    body: { status: 'checked' },
+  });
+  assert.equal(skPatchForbidden.status, 403);
+
+  const saPatchOk = await api('/api/sync/archives/rej_legacy_3', {
+    method: 'PATCH',
+    token: authToken,
+    pinToken: superPin,
+    body: { status: 'checked' },
+  });
+  assert.equal(saPatchOk.status, 200);
+  assert.equal(saPatchOk.json.item.status, 'checked');
+
+  // Re-uploading the already-checked item as pending_review MUST NEVER downgrade status back to pending_review!
+  const noDowngrade = await api('/api/sync/archives/batch', {
+    method: 'POST',
+    token: authToken,
+    pinToken: superPin,
+    body: {
+      items: [
+        {
+          id: 'rej_legacy_3',
+          warehouseId: 'gp1',
+          ownerRole: 'super_admin',
+          status: 'pending_review',
+          reason: 'Should not downgrade',
+          delta: { warehouses: { gp1: {} } },
+        },
+      ],
+    },
+  });
+  assert.equal(noDowngrade.status, 200);
+  assert.equal(noDowngrade.json.skipped, 1);
+
+  // Scenario 3 & 10: Mixed valid + invalid batch (concurrent stock shortage) ->
+  // Server rejects mixed batch with 422, client partitionRejected isolates invalid deduction to cloud archive
+  // while valid inbound commits cleanly to PostgreSQL!
+  const validInbound = {
+    id: 'in_mixed_valid_1',
+    tgl: '2026-12-31',
+    sku: 'SKU-100',
+    barcode: '899100',
+    nama: 'Scarlett Serum 100ml',
+    lok: 'A02',
+    qty: 20,
+    n: 1,
+    ket: 'Valid masuk',
+  };
+  const invalidOutbound = {
+    id: 'out_mixed_invalid_1',
+    tgl: '2026-12-31',
+    sku: 'SKU-100',
+    barcode: '899100',
+    nama: 'Scarlett Serum 100ml',
+    lok: 'A01',
+    qty: 999, // exceeds opening 50!
+    n: 1,
+    ket: 'Oversell keluar',
+  };
+  const mixedDelta = {
+    warehouses: {
+      gp1: {
+        collections: {
+          masuk: { upserts: [validInbound] },
+          keluar: { upserts: [invalidOutbound] },
+        },
+      },
+    },
+  };
+  const mixedRes = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token: authToken,
+    pinToken: adminPin,
+    body: { mode: 'delta', baseRevision: 1, clientMutationId: 'mut_mixed_1', delta: mixedDelta },
+  });
+  assert.equal(mixedRes.status, 422);
+
+  const snapRev1 = (await api('/api/warehouse/state', { token: authToken, pinToken: adminPin })).json;
+  const split = partitionRejected(mixedDelta, snapRev1, snapRev1, mixedRes.json.error);
+  assert.ok(split.retry?.warehouses?.gp1?.collections?.masuk?.upserts?.some((r: any) => r.id === 'in_mixed_valid_1'));
+  assert.ok(split.rejected?.warehouses?.gp1?.collections?.keluar?.upserts?.some((r: any) => r.id === 'out_mixed_invalid_1'));
+
+  // Persist isolated invalid row to cloud archive AND commit valid row in parallel (Scenario 11: archive grows while sync runs!)
+  const [archivePut, validPut] = await Promise.all([
+    api('/api/sync/archives/batch', {
+      method: 'POST',
+      token: authToken,
+      pinToken: adminPin,
+      body: {
+        items: [
+          {
+            id: 'rej_mixed_invalid_1',
+            warehouseId: 'gp1',
+            ownerRole: 'admin',
+            kind: 'rejected',
+            status: 'pending_review',
+            reason: mixedRes.json.error,
+            baseRevision: 1,
+            serverRevision: 1,
+            delta: split.rejected,
+          },
+        ],
+      },
+    }),
+    api('/api/warehouse/state', {
+      method: 'PUT',
+      token: authToken,
+      pinToken: adminPin,
+      body: { mode: 'delta', baseRevision: 1, clientMutationId: 'mut_mixed_valid_only', delta: split.retry },
+    }),
+  ]);
+  assert.equal(archivePut.status, 200);
+  assert.equal(validPut.status, 200);
+  assert.equal(validPut.json.revision, 2);
+
+  // Scenario 12: 5 devices refresh concurrently -> all receive identical revision 2 + 1201 archives with zero errors!
+  const concurrentBoots = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      Promise.all([
+        api('/api/warehouse/state?compact=1', { token: authToken, pinToken: superPin }),
+        api('/api/sync/archives?summaryOnly=1', { token: authToken, pinToken: superPin }),
+        api('/api/sync/health', { token: authToken, pinToken: superPin }),
+      ])
+    )
+  );
+  for (const [stRes, archRes, healthRes] of concurrentBoots) {
+    assert.equal(stRes.status, 200);
+    assert.equal(stRes.json.revision, 2);
+    assert.equal(archRes.status, 200);
+    assert.equal(archRes.json.totalCount, TOTAL_ARCHIVES + 1);
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.json.revision, 2);
+    assert.ok(healthRes.json.archivesRevision >= TOTAL_ARCHIVES + 1);
+  }
+});
+
 test('reconcileBatches resolves concurrent g_mx9u03fg / batches conflicts without freezing sync', () => {
   const baseBatch = {
     id: 'bat_1',

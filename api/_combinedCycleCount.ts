@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Express, Request, Response } from 'express';
-import { getPool } from './_postgres.js';
+import { getPool, notifyDomainRevision } from './_postgres.js';
 import { getOrComputeWarehouseStockIndex } from './_stockEngine.js';
 import { catalog, defaultCounts, physicalReport, compareLocked, resolveProduct, integerCell, type Count, type Mapping, type Mode, type Snapshot, type WmsLine, type LockedReport } from '../src/app/core/combinedCycleReconciliation.ts';
 import { normLoc } from '../src/app/utils/format.ts';
@@ -171,6 +171,7 @@ export function mountCombinedCycleCount(app:Express,opts:Options){
     event(s,actor,'CREATE');
     await pool.query('INSERT INTO sgp_combined_cycle_count(id,session_date,gb_id,gp_id,data) VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(session_date,gb_id,gp_id) DO NOTHING',[s.id,date,gbId,gpId,JSON.stringify(s)]);
     const row=await pool.query('SELECT version,data FROM sgp_combined_cycle_count WHERE session_date=$1 AND gb_id=$2 AND gp_id=$3',[date,gbId,gpId]);
+    void notifyDomainRevision('cycle_count', Date.now(), pool);
     res.json(output(row.rows[0].data,row.rows[0].version));
   }));
   app.post(prefix+'/:id',route(async(req,res,actor)=>{
@@ -249,6 +250,7 @@ export function mountCombinedCycleCount(app:Express,opts:Options){
     event(s,actor,str(b.action));
     const updated=await pool.query('UPDATE sgp_combined_cycle_count SET data=$1::jsonb,version=version+1 WHERE id=$2 AND version=$3 RETURNING version',[JSON.stringify(s),s.id,version]);
     assert(updated.rowCount,'Sesi berubah di perangkat lain. Buka ulang sesi.',409);
+    void notifyDomainRevision('cycle_count', Date.now(), pool);
     res.json(output(s,updated.rows[0].version));
   }));
 }

@@ -2,6 +2,14 @@ import {inboundBatch,submitInbound} from './archiveInbound.ts';
 import { partitionRejected, reconcileBatches, reconcileCounts, reconcileMetadataDrift, reconcileMovements, recoverableRows } from './directSync.ts';
 import { reviewPrefix, saveReviewDraft, showDraftButton } from './syncReview.ts';
 import {
+  enqueueCloudArchive,
+  flushArchiveQueueToServer,
+  getArchiveSyncStats,
+  startSyncArchiveSync,
+  stopSyncArchiveSync,
+  subscribeArchiveSyncState,
+} from './syncArchiveClient.ts';
+import {
   getWarehouseLiveState,
   isWarehouseLiveConnected,
   onWarehouseLiveRevision,
@@ -216,6 +224,34 @@ function archiveAccess() {
     }};
 }
 
+function countPendingLocalChanges(): number {
+  const state = appState.sharedSyncState;
+  if (!state.pending && !state.dirty) return 0;
+  try {
+    const base = state.lastSyncedSnapshot || state.snapshot || null;
+    if (!base?.warehouses) return state.pending ? 1 : 0;
+    const local = buildHydratedSnapshotFromLocal();
+    const diff = computeClientSnapshotDelta(normalizeSnapshotForSyncBase(base), local);
+    if (!diff) return state.pending ? 1 : 0;
+    let total = 0;
+    if (diff.warehousesMeta) total += 1;
+    if (Array.isArray(diff.removedWarehouses)) total += diff.removedWarehouses.length;
+    for (const patch of Object.values<any>(diff.warehouses || {})) {
+      for (const [col, colPatch] of Object.entries<any>(patch.collections || {})) {
+        if (col === 'auditLogs') continue;
+        total += (colPatch?.upserts?.length || 0) + (colPatch?.removes?.length || 0);
+      }
+      for (const mapDiff of Object.values<any>(patch.metaMaps || {})) {
+        total += Object.keys(mapDiff || {}).length;
+      }
+      total += Object.keys(patch.scalars || {}).length;
+    }
+    return total > 0 ? total : (state.pending ? 1 : 0);
+  } catch {
+    return state.pending ? 1 : 0;
+  }
+}
+
 export function updateSyncStatusUI() {
   const status = document.getElementById('cloud-sync-status');
   const retry = document.getElementById('cloud-sync-retry');
@@ -228,35 +264,61 @@ export function updateSyncStatusUI() {
   const liveConnected = isWarehouseLiveConnected();
   const liveConnState = getWarehouseLiveState();
   const syncedTime = state.lastSyncedAt > 0 ? formatSyncTimeWib(state.lastSyncedAt) : '';
+  const archiveStats = getArchiveSyncStats();
+  const pendingLocal = countPendingLocalChanges();
+  const totalPending = pendingLocal + archiveStats.localUnsyncedCount;
+  const activeRetry = state.retryTimer !== null || archiveStats.retrying;
+  const totalRetryAttempts = Math.max(Number(state.retryCount || 0), Number(archiveStats.retryCount || 0));
 
-  let kind: 'synced' | 'syncing' | 'reconnecting' | 'pending' | 'error' | 'offline' = 'syncing';
+  let kind: 'synced' | 'syncing' | 'reconnecting' | 'pending' | 'conflict' | 'error' | 'offline' = 'syncing';
   let label = 'Syncing…';
   let detail = '';
 
   if (offline) {
     kind = 'offline';
-    label = state.pending ? 'Offline · Pending' : 'Offline';
-    detail = state.pending
-      ? 'Koneksi terputus. Perubahan lokal menunggu dikirim otomatis saat online.'
-      : 'Perangkat sedang offline. Data akan tersinkron otomatis saat kembali online.';
+    label = totalPending > 0 ? `Offline · Pending (${totalPending})` : 'Offline';
+    detail =
+      totalPending > 0
+        ? `Koneksi terputus. ${totalPending} perubahan/arsip lokal menunggu dikirim otomatis saat online.`
+        : 'Perangkat sedang offline. Data akan tersinkron otomatis saat kembali online.';
   } else if (conflictPaused) {
-    kind = 'error';
-    label = /PIN|Admin\/Super Admin/i.test(state.lastError || '') ? 'Error · Perlu PIN' : 'Error · Konflik';
-    detail = state.lastError || 'Terdapat konflik perubahan bersamaan. Klik untuk meninjau & memulihkan sinkronisasi.';
-  } else if (state.inFlight || !state.initialCloudLoaded) {
+    kind = 'conflict';
+    const needsPinErr = /PIN|Admin\/Super Admin|Stockkeeper/i.test(state.lastError || '');
+    label = needsPinErr
+      ? 'Conflict · Perlu PIN'
+      : totalPending > 0
+      ? `Conflict (${totalPending})`
+      : 'Conflict';
+    detail =
+      state.lastError ||
+      'Terdapat konflik perubahan bersamaan. Klik untuk meninjau & memulihkan sinkronisasi.';
+  } else if (state.inFlight || archiveStats.uploading || !state.initialCloudLoaded) {
     kind = 'syncing';
-    label = 'Syncing…';
+    label = totalPending > 0 ? `Syncing (${totalPending})…` : 'Syncing…';
     detail = state.initialCloudLoaded
-      ? 'Sedang menyinkronkan data dengan server PostgreSQL…'
+      ? archiveStats.uploading && !state.inFlight
+        ? `Menyinkronkan ${archiveStats.localUnsyncedCount} Riwayat Penolakan & Arsip ke PostgreSQL…`
+        : 'Sedang menyinkronkan data dengan server PostgreSQL…'
       : 'Menghubungkan ke server PostgreSQL…';
-  } else if (state.lastError) {
+  } else if (activeRetry) {
+    kind = 'reconnecting';
+    label = totalRetryAttempts > 0 ? `Retrying (${totalRetryAttempts}x)…` : 'Retrying…';
+    detail =
+      `Mencoba ulang sinkronisasi otomatis` +
+      (totalPending > 0 ? ` (${totalPending} item menunggu)` : '') +
+      (state.lastError || archiveStats.lastError ? ' · ' + (state.lastError || archiveStats.lastError) : '');
+  } else if (state.lastError || archiveStats.lastError) {
     kind = 'error';
-    label = state.pending ? 'Error · Pending' : 'Error';
-    detail = state.lastError;
-  } else if (state.pending || state.dirty) {
+    const errText = state.lastError || archiveStats.lastError;
+    label = totalPending > 0 ? `Failed (${totalPending})` : 'Failed';
+    detail = errText;
+  } else if (state.pending || state.dirty || totalPending > 0) {
     kind = 'pending';
-    label = 'Pending';
-    detail = 'Perubahan lokal menunggu konfirmasi server PostgreSQL…';
+    label = totalPending > 0 ? `Pending (${totalPending})` : 'Pending';
+    detail =
+      `${totalPending || 1} perubahan` +
+      (archiveStats.localUnsyncedCount > 0 ? ` (termasuk ${archiveStats.localUnsyncedCount} arsip)` : '') +
+      ' menunggu konfirmasi server PostgreSQL…';
   } else if (liveConnState === 'reconnecting') {
     kind = 'reconnecting';
     label = 'Reconnecting…';
@@ -271,8 +333,9 @@ export function updateSyncStatusUI() {
       (liveConnected ? 'Synced (Real-time Live)' : 'Synced (Auto Sync)') +
       ' · Revisi #' +
       state.revision +
+      (archiveStats.cloudTotalCount > 0 ? ` · ${archiveStats.cloudTotalCount} arsip cloud` : '') +
       (syncedTime ? ' · Terakhir ' + syncedTime + ' WIB' : '') +
-      (state.pendingRender ? ' · Selesaikan input untuk memperbarui tampilan.' : ' · Klik untuk sinkronisasi manual.');
+      (state.pendingRender ? ' · Selesaikan input untuk memperbarui tampilan.' : ' · Klik untuk monitor & sinkronisasi.');
   } else {
     kind = 'syncing';
     label = 'Syncing…';
@@ -285,7 +348,7 @@ export function updateSyncStatusUI() {
   status.title = detail;
   status.setAttribute('aria-label', detail);
   status.style.display = authenticated ? '' : 'none';
-  retry.style.display = authenticated && !offline && Boolean(state.lastError) ? '' : 'none';
+  retry.style.display = authenticated && !offline && Boolean(state.lastError || archiveStats.lastError) ? '' : 'none';
 }
 
 export function saveSyncPersistence(saveBase?: boolean) {
@@ -890,6 +953,7 @@ async function readDuringReview() {
 export function scheduleSharedSyncRetry(fastConflict?: boolean) {
   if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending || navigator.onLine === false) return;
   if (appState.sharedSyncState.retryTimer) clearTimeout(appState.sharedSyncState.retryTimer);
+  appState.sharedSyncState.retryCount = Number(appState.sharedSyncState.retryCount || 0) + 1;
   let waitMs: number;
   if (fastConflict) {
     waitMs = 350 + Math.round(Math.random() * 600);
@@ -905,6 +969,7 @@ export function scheduleSharedSyncRetry(fastConflict?: boolean) {
       void pushSharedWarehouseState();
     }
   }, waitMs);
+  updateSyncStatusUI();
 }
 
 let realtimePending = false;
@@ -958,6 +1023,7 @@ const REVISION_POLL_STEP_MS = 4000;
 const REVISION_POLL_MAX_MS = 25000;
 let revisionPollDelayMs = REVISION_POLL_MIN_MS;
 let stopSharedRevSub: (() => void) | null = null;
+let stopArchiveUiSub: (() => void) | null = null;
 let sleepWatchTimer: ReturnType<typeof setInterval> | null = null;
 let sleepWatchLastTick = 0;
 let pollRunning = false;
@@ -1147,6 +1213,80 @@ function pauseWarehouseConflict(message: string) {
   showToast(message, 'warn');
 }
 
+// Resilient fallback when localStorage is full or remote warehousesMeta changed:
+// persists rejected rows straight to PostgreSQL warehouse_sync_archives and keeps valid independent rows flowing!
+function isolateRejectedViaCloudFallback(reason: string, remote: any, owner: string, role: string): boolean {
+  const state = appState.sharedSyncState;
+  const base = state.lastSyncedSnapshot;
+  if (
+    !syncLoopActive ||
+    !appState.appAuthStatusCache.authenticated ||
+    !owner ||
+    appState.appAuthEmail !== owner ||
+    getEffectiveRole() !== role ||
+    !base?.warehouses ||
+    !state.revision ||
+    !remote?.warehouses ||
+    !Array.isArray(remote.warehousesMeta) ||
+    !Number.isSafeInteger(remote.revision) ||
+    remote.revision < state.revision
+  ) {
+    return false;
+  }
+  const local = buildHydratedSnapshotFromLocal();
+  const delta = computeClientSnapshotDelta(normalizeSnapshotForSyncBase(base), local);
+  if (!delta?.warehouses || Object.keys(delta.warehouses).length === 0) return false;
+  const { retry, queued, rejected } = partitionRejected(delta, base, remote, reason);
+  if (rejected && Object.keys(rejected.warehouses || {}).length > 0) {
+    const whIds = Object.keys(rejected.warehouses);
+    enqueueCloudArchive({
+      warehouseId: whIds[0] || '',
+      ownerEmail: owner,
+      ownerRole: (role === 'super_admin' || role === 'admin' ? role : 'stockkeeper'),
+      kind: 'rejected',
+      status: 'pending_review',
+      reason,
+      baseRevision: state.revision,
+      serverRevision: remote.revision,
+      delta: rejected,
+      createdAtMs: Date.now(),
+    });
+  }
+  const next = retry ? applyClientSnapshotDelta(remote.warehousesMeta, remote.warehouses, retry) : remote;
+  const serverBase = retry ? cloneJsonSafe({ warehousesMeta: remote.warehousesMeta, warehouses: remote.warehouses }) : undefined;
+  state.pending = state.dirty = Boolean(retry);
+  applySharedStateLocally(
+    {
+      warehousesMeta: next.warehousesMeta,
+      warehouses: next.warehouses,
+      revision: remote.revision,
+      partialWarehouses: Boolean(state.partialWarehouses),
+      hydratedWarehouseIds: Array.from(new Set([...Object.keys(local.warehouses), ...Object.keys(remote.warehouses || {})])),
+      auditLogsMeta: remote.auditLogsMeta,
+    },
+    serverBase
+  );
+  state.lastSyncedSnapshot = serverBase ? normalizeSnapshotForSyncBase(serverBase) : state.snapshot;
+  state.initialCloudLoaded = true;
+  state.lastError = '';
+  state.retryCount = 0;
+  state.retryDelayMs = 2000;
+  conflictPaused = false;
+  reviewRevision = 0;
+  realtimePending = true;
+  saveSyncPersistence(!retry);
+  triggerRenderOrDefer();
+  if (rejected) {
+    showToast(
+      'Sebagian data ditolak & diarsipkan ke cloud. ' +
+        reason +
+        (queued ? ' · ' + queued + ' transaksi valid lainnya langsung dikirim.' : ''),
+      'warn'
+    );
+  }
+  return true;
+}
+
 function handleRoleUnlockedEvent(): void {
   if (!syncLoopActive || !appState.appAuthStatusCache.authenticated) return;
   const state = appState.sharedSyncState;
@@ -1196,8 +1336,21 @@ export async function archivePendingAndPullFromServer(): Promise<boolean> {
         }
       );
       if (!saved) {
-        showToast('Gagal menyimpan cadangan draf lokal (penyimpanan browser penuh). Unduh cadangan JSON dulu di Pengaturan.', 'err');
-        return false;
+        // Even if browser localStorage is full, persist straight to PostgreSQL cloud archive so zero data is ever lost!
+        const whIds = diff?.warehouses ? Object.keys(diff.warehouses) : [];
+        enqueueCloudArchive({
+          warehouseId: whIds[0] || '',
+          ownerEmail: appState.appAuthEmail,
+          ownerRole: getEffectiveRole(),
+          kind: 'manual_archive',
+          status: 'pending_review',
+          reason: state.lastError || 'Diarsipkan ke cloud saat pemulihan sinkronisasi (storage browser penuh)',
+          baseRevision: state.revision,
+          serverRevision: state.revision,
+          delta: diff as Record<string, unknown>,
+          createdAtMs: Date.now(),
+        });
+        await flushArchiveQueueToServer();
       }
     }
     if (state.pushTimer) {
@@ -1273,10 +1426,18 @@ export function openSyncRecoveryModal(): void {
   errP.textContent = state.lastError || 'Terdapat perubahan lokal yang belum berhasil dikirim ke server PostgreSQL.';
   dialog.append(errP);
 
+  const archiveStats = getArchiveSyncStats();
+  const syncedTime = state.lastSyncedAt > 0 ? formatSyncTimeWib(state.lastSyncedAt) : 'Belum tercatat';
+
   const metaP = document.createElement('p');
-  metaP.style.cssText = 'margin:0 0 12px;font-size:12.5px;opacity:.82';
+  metaP.style.cssText = 'margin:0 0 12px;font-size:12.5px;opacity:.85;line-height:1.5';
   metaP.textContent =
-    `Role aktif: ${getEffectiveRole()} · Revisi lokal: #${state.revision}` +
+    `Role aktif: ${getEffectiveRole()} · Revisi lokal: #${state.revision} · ` +
+    `Koneksi: ${isWarehouseLiveConnected() ? 'Real-time Live SSE' : 'Auto Sync'} · ` +
+    `Terakhir sinkron: ${syncedTime}` +
+    ` · Arsip Cloud: ${archiveStats.cloudTotalCount} (${archiveStats.cloudPendingCount} perlu ditinjau` +
+    (archiveStats.localUnsyncedCount > 0 ? `, ${archiveStats.localUnsyncedCount} mengantre upload` : '') +
+    ')' +
     (pendingSummaryLines.length ? ' · Pending: ' + pendingSummaryLines.join(' | ') : '');
   dialog.append(metaP);
 
@@ -1442,6 +1603,7 @@ export async function pushSharedWarehouseState(
       appState.sharedSyncState.pending = false;
       appState.sharedSyncState.dirty = false;
       appState.sharedSyncState.pendingMutationId = '';
+      appState.sharedSyncState.retryCount = 0;
       appState.sharedSyncState.retryDelayMs = 2000;
       appState.sharedSyncState.lastError = '';
       appState.sharedSyncState.lastSyncedAt = Date.now();
@@ -1563,6 +1725,7 @@ export async function pushSharedWarehouseState(
       if (!appState.sharedSyncState.dirty && appState.sharedSyncState.pendingMutationId === sentMutationId) {
         appState.sharedSyncState.pendingMutationId = '';
       }
+      appState.sharedSyncState.retryCount = 0;
       appState.sharedSyncState.retryDelayMs = 2000;
       appState.sharedSyncState.lastError = '';
       appState.sharedSyncState.lastSyncedAt = Date.now();
@@ -1607,8 +1770,12 @@ export async function pushSharedWarehouseState(
     );
     if (err?.status === 422 || err?.status === 400) {
       if (appState.sharedSyncState.dirty) return;
-      if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
-          !isolateRejectedBatch(msg, {...baseAtSend, revision: baseRev}, ownerAtSend, roleAtSend)) {
+      const remoteForReject = { ...baseAtSend, revision: baseRev };
+      if (
+        baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
+        (!isolateRejectedBatch(msg, remoteForReject, ownerAtSend, roleAtSend) &&
+          !isolateRejectedViaCloudFallback(msg, remoteForReject, ownerAtSend, roleAtSend))
+      ) {
         pauseWarehouseConflict(msg);
       }
     } else if (err && err.status === 403) {
@@ -1617,8 +1784,11 @@ export async function pushSharedWarehouseState(
       } else if (/Stockkeeper|Hanya Super Admin/i.test(msg)) {
         void refreshPinStatus();
         pauseWarehouseConflict('Sesi PIN Super Admin tidak terverifikasi di server atau sudah berakhir. Masukkan PIN Super Admin ulang lalu klik sinkronisasi. (' + msg + ')');
-      } else if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
-          !isolateRejectedBatch(msg, {...baseAtSend, revision: baseRev}, ownerAtSend, roleAtSend)) {
+      } else if (
+        baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
+        (!isolateRejectedBatch(msg, { ...baseAtSend, revision: baseRev }, ownerAtSend, roleAtSend) &&
+          !isolateRejectedViaCloudFallback(msg, { ...baseAtSend, revision: baseRev }, ownerAtSend, roleAtSend))
+      ) {
         pauseWarehouseConflict(msg);
       }
     } else if (err && err.status === 401) {
@@ -1701,8 +1871,11 @@ export async function pushSharedWarehouseState(
       if (conflict) {
         if (appState.sharedSyncState.dirty) return;
         const reason = 'Perubahan bersamaan di ' + conflict;
-        if (baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
-            !isolateRejectedBatch(reason, remoteLatest, ownerAtSend, roleAtSend)) {
+        if (
+          baseAtSend !== appState.sharedSyncState.lastSyncedSnapshot ||
+          (!isolateRejectedBatch(reason, remoteLatest, ownerAtSend, roleAtSend) &&
+            !isolateRejectedViaCloudFallback(reason, remoteLatest, ownerAtSend, roleAtSend))
+        ) {
           pauseWarehouseConflict(reason + '. Perubahan lokal masih tersimpan.');
         }
         return;
@@ -2309,6 +2482,7 @@ export function triggerManualSyncNow() {
   if (!isWarehouseLiveConnected()) {
     triggerWarehouseLiveReconnect();
   }
+  void flushArchiveQueueToServer();
   void pullSharedWarehouseState('manual');
 }
 
@@ -2443,6 +2617,8 @@ export function startSharedSyncLoop() {
   }, 5000);
   window.addEventListener('beforeunload', handleUnsyncedBeforeUnload);
   window.addEventListener('scarlett:role-unlocked', handleRoleUnlockedEvent);
+  stopArchiveUiSub = subscribeArchiveSyncState(updateSyncStatusUI);
+  startSyncArchiveSync();
   updateSyncStatusUI();
   scheduleNextPoll();
   if (appState.sharedSyncState.pending && appState.sharedSyncState.initialCloudLoaded) {
@@ -2464,6 +2640,8 @@ export function stopSharedSyncLoop(resetState?: boolean) {
   }
   window.removeEventListener('beforeunload', handleUnsyncedBeforeUnload);
   window.removeEventListener('scarlett:role-unlocked', handleRoleUnlockedEvent);
+  if (stopArchiveUiSub) { stopArchiveUiSub(); stopArchiveUiSub = null; }
+  stopSyncArchiveSync(Boolean(resetState));
   onWarehouseLiveRevision(null);
   if (stopSharedRevSub) { stopSharedRevSub(); stopSharedRevSub = null; }
   setRevisionChannel(null);

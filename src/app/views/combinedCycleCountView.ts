@@ -184,5 +184,26 @@ export function renderCombinedCycleCount(root:HTMLElement){
     bind('cc-adjust-save',async()=>{const r=live.rows[Number(el('cc-adjust-row').value)],target=integerCell(el('cc-adjust-target').value),destination=el('cc-adjust-dest').value.trim(),reason=el('cc-adjust-reason').value.trim();if(!r||target===null||!reason)throw new Error('Lokasi, target stok, dan alasan wajib diisi.');if(!window.confirm('Koreksi '+r.lok+': '+r.qty+' → '+target+' PCS'+(destination?' · tujuan '+destination:'')+'?'))return;await action('adjust',{adjustment:{warehouseId:r.warehouseId,key:r.key,expected:r.qty,target,destination,reason,revision:live.revision}});live=null;draw();showToast('Adjustment tersimpan dan Stok Aktif diperbarui.','ok');});
   }
   root.innerHTML='<div class="card">Memuat Cycle Count…</div>';
+  let liveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  const onDomainSync = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ domain?: string }>).detail;
+    if (!detail || detail.domain !== 'cycle_count') return;
+    if (appState.currentTab !== 'combinedcyclecount' || !document.body.contains(root)) {
+      window.removeEventListener('scarlett:domain-sync', onDomainSync);
+      return;
+    }
+    if (dirty) return; // Never overwrite unsaved LT1 draft edits
+    if (liveRefreshTimer) clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = setTimeout(() => {
+      liveRefreshTimer = null;
+      if (appState.currentTab !== 'combinedcyclecount' || dirty) return;
+      void run(async () => {
+        await list();
+        if (data?.session?.id) await open(data.session.id);
+        draw();
+      });
+    }, 350);
+  };
+  window.addEventListener('scarlett:domain-sync', onDomainSync);
   void run(async()=>{const w=await api('/warehouses');warehouses=w.warehouses;await list();if(lastId)await open(lastId);else if(history[0]?.date===todayISO())await open(history[0].id);draw();});
 }

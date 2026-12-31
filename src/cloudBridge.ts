@@ -237,6 +237,7 @@ export interface SyncHealthResponse {
   revision: number;
   overtimeRevision: number;
   anchantoRevision: number;
+  archivesRevision?: number;
   maxDeltaEntries: number;
   serverTimeMs: number;
 }

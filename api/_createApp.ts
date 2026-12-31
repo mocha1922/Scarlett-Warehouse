@@ -18,6 +18,7 @@ import { mountCombinedCycleCount } from './_combinedCycleCount.js';
 import { mountOvertimeModule } from './_overtimeService.js';
 import { mountWorkforceModule } from './_workforceService.js';
 import { mountAnchantoModule } from './_anchantoService.js';
+import { getCurrentSyncArchivesRevision, mountSyncArchivesRoutes } from './_syncArchives.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -3173,6 +3174,7 @@ export function createApp(options?: CreateAppOptions) {
       revision: combined.revision,
       overtimeRevision: combined.overtimeRevision,
       anchantoRevision: combined.anchantoRevision,
+      archivesRevision: combined.archivesRevision,
     });
   }));
 
@@ -3218,12 +3220,16 @@ export function createApp(options?: CreateAppOptions) {
           revision: combined.revision,
           overtimeRevision: combined.overtimeRevision,
           anchantoRevision: combined.anchantoRevision,
+          archivesRevision: combined.archivesRevision,
           maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
           serverTimeMs: getNowMs(),
         });
         return;
       }
-      const state = await readSharedWarehouseState(false);
+      const [state, archivesRevision] = await Promise.all([
+        readSharedWarehouseState(false),
+        getCurrentSyncArchivesRevision(),
+      ]);
       res.json({
         ok: true,
         storageMode,
@@ -3232,6 +3238,7 @@ export function createApp(options?: CreateAppOptions) {
         revision: state.revision,
         overtimeRevision: 0,
         anchantoRevision: 0,
+        archivesRevision,
         maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
         serverTimeMs: getNowMs(),
       });
@@ -5100,6 +5107,22 @@ export function createApp(options?: CreateAppOptions) {
       res.send(body);
     })
   );
+
+  mountSyncArchivesRoutes(app, {
+    authorize: async (req) => {
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
+      if (!authState.satisfied || !authState.session) return null;
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session.sub);
+      return {
+        email: authState.session.sub,
+        role: resolveRequestRole(authState.session, pinSession),
+      };
+    },
+    storageMode: getStorageMode,
+  });
 
   mountCombinedCycleCount(app, {
     authorize: async (req) => {

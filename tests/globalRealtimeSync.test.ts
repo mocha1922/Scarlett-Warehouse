@@ -730,7 +730,7 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
     (await api('/api/pin/verify', { method: 'POST', token: authToken, body: { targetRole: 'admin', pin: '1122' } })).json.token
   );
 
-  // Seed initial warehouse state (rev 1)
+  // Seed initial warehouse state (using forceOverwrite so module-level memory cache from prior test starts clean)
   const seed = await api('/api/warehouse/state', {
     method: 'PUT',
     token: authToken,
@@ -738,6 +738,7 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
     body: {
       mode: 'full',
       baseRevision: 0,
+      forceOverwrite: true,
       clientMutationId: 'mut_full_seed_1',
       warehousesMeta: [{ id: 'gp1', nama: 'Scarlett GP1', legacy: true }],
       warehouses: {
@@ -767,6 +768,8 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
     },
   });
   assert.equal(seed.status, 200);
+  const baseRev = Number(seed.json.revision);
+  assert.ok(baseRev >= 1);
 
   // Scenario 1 & 2: Upload 1,200 Riwayat Penolakan + old-month historical archives in chunked batches (50 per batch)
   const sixMonthsAgoMs = Date.UTC(2026, 5, 15, 8, 30, 0);
@@ -946,7 +949,7 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
     method: 'PUT',
     token: authToken,
     pinToken: adminPin,
-    body: { mode: 'delta', baseRevision: 1, clientMutationId: 'mut_mixed_1', delta: mixedDelta },
+    body: { mode: 'delta', baseRevision: baseRev, clientMutationId: 'mut_mixed_1', delta: mixedDelta },
   });
   assert.equal(mixedRes.status, 422);
 
@@ -970,8 +973,8 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
             kind: 'rejected',
             status: 'pending_review',
             reason: mixedRes.json.error,
-            baseRevision: 1,
-            serverRevision: 1,
+            baseRevision: baseRev,
+            serverRevision: baseRev,
             delta: split.rejected,
           },
         ],
@@ -981,14 +984,14 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
       method: 'PUT',
       token: authToken,
       pinToken: adminPin,
-      body: { mode: 'delta', baseRevision: 1, clientMutationId: 'mut_mixed_valid_only', delta: split.retry },
+      body: { mode: 'delta', baseRevision: baseRev, clientMutationId: 'mut_mixed_valid_only', delta: split.retry },
     }),
   ]);
   assert.equal(archivePut.status, 200);
   assert.equal(validPut.status, 200);
-  assert.equal(validPut.json.revision, 2);
+  assert.equal(validPut.json.revision, baseRev + 1);
 
-  // Scenario 12: 5 devices refresh concurrently -> all receive identical revision 2 + 1201 archives with zero errors!
+  // Scenario 12: 5 devices refresh concurrently -> all receive identical revision + 1201 archives with zero errors!
   const concurrentBoots = await Promise.all(
     Array.from({ length: 5 }, () =>
       Promise.all([
@@ -1000,11 +1003,11 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
   );
   for (const [stRes, archRes, healthRes] of concurrentBoots) {
     assert.equal(stRes.status, 200);
-    assert.equal(stRes.json.revision, 2);
+    assert.equal(stRes.json.revision, baseRev + 1);
     assert.equal(archRes.status, 200);
     assert.equal(archRes.json.totalCount, TOTAL_ARCHIVES + 1);
     assert.equal(healthRes.status, 200);
-    assert.equal(healthRes.json.revision, 2);
+    assert.equal(healthRes.json.revision, baseRev + 1);
     assert.ok(healthRes.json.archivesRevision >= TOTAL_ARCHIVES + 1);
   }
 });

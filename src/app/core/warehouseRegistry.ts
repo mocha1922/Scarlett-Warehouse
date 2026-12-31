@@ -1338,10 +1338,11 @@ export async function archivePendingAndPullFromServer(): Promise<boolean> {
       if (!saved) {
         // Even if browser localStorage is full, persist straight to PostgreSQL cloud archive so zero data is ever lost!
         const whIds = diff?.warehouses ? Object.keys(diff.warehouses) : [];
+        const effRole = getEffectiveRole();
         enqueueCloudArchive({
           warehouseId: whIds[0] || '',
           ownerEmail: appState.appAuthEmail,
-          ownerRole: getEffectiveRole(),
+          ownerRole: effRole === 'super_admin' || effRole === 'admin' ? effRole : 'stockkeeper',
           kind: 'manual_archive',
           status: 'pending_review',
           reason: state.lastError || 'Diarsipkan ke cloud saat pemulihan sinkronisasi (storage browser penuh)',

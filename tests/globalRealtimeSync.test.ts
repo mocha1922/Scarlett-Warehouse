@@ -785,7 +785,7 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
         ownerRole: n % 3 === 0 ? 'super_admin' : 'stockkeeper',
         kind: isLegacy ? 'manual_archive' : 'rejected',
         status: 'pending_review',
-        reason: isLegacy ? `Arsip lama bulan Juni #${n}` : `Stok tidak cukup di A01|SKU-100 (kurang ${n} PCS)`,
+        reason: isLegacy ? `Arsip lama bulan Juni #${String(n).padStart(4, '0')}` : `Stok tidak cukup di A01|SKU-100 (kurang ${n} PCS)`,
         baseRevision: 1,
         serverRevision: 1,
         delta: {
@@ -851,12 +851,13 @@ test('Full Auto Sync 12-scenario suite: cloud Riwayat Penolakan (1200+ items), l
   assert.equal(saPage1.json.totalPages, 48);
   assert.equal(saPage1.json.items.length, 25);
 
-  // Search finds old-month archive #1 cleanly
-  const searchOld = await api('/api/sync/archives?q=' + encodeURIComponent('Arsip lama bulan Juni #1') + '&limit=10', {
+  // Search finds old-month archive #0001 cleanly
+  const searchOld = await api('/api/sync/archives?q=' + encodeURIComponent('Arsip lama bulan Juni #0001') + '&limit=10', {
     token: authToken,
     pinToken: superPin,
   });
   assert.equal(searchOld.status, 200);
+  assert.equal(searchOld.json.totalItems, 1);
   assert.ok(searchOld.json.items.some((x: any) => x.id === 'rej_legacy_1'));
 
   // Stockkeeper only sees their own stockkeeper archives (800 of 1200, NOT the 400 super_admin archives!)

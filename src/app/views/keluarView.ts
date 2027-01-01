@@ -15,7 +15,7 @@ import { buildKeluarWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from '
 import { exportFilteredOutboundExcel } from '../services/xlsxService.ts';
 import { SOUND_KEY, appState, renderApp, safeSet } from '../state/store.ts';
 import { openBulkTxModal } from '../ui/bulkTxModal.ts';
-import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { confirmActionModal, iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { classifyExpiry, esc, fmtNum, getPeriodFileSlug, getPeriodLabel, matchesDatePeriod, normBarcode, normLoc, normSku, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
@@ -1468,17 +1468,25 @@ export function renderKeluar(root, d, an) {
     bulkDone.onclick = () => {
       if (getEffectiveRole() === 'stockkeeper' || appState.W.cur !== bulkWarehouse) return;
       const selected = selectedRows();
-      if (!selected.length || !window.confirm('Tandai ' + selected.length + ' transaksi Barang Keluar sebagai Done Transfer?')) return;
-      const dataNow = curData();
-      let changed = 0;
-      for (const check of selected) {
-        if (saveKeluarAdminRow(check.dataset.kadminChk, true, false, dataNow)) changed++;
-      }
-      if (!changed) return;
-      writeWarehouseData(bulkWarehouse, dataNow);
-      playBeep(true);
-      showToast(changed + ' transaksi ditandai Done Transfer.', 'ok');
-      renderApp();
+      if (!selected.length) return;
+      void confirmActionModal({
+        title: 'Konfirmasi Bulk Done Transfer',
+        message: 'Tandai ' + selected.length + ' transaksi Barang Keluar terpilih sebagai Done Transfer?',
+        impact: 'Saldo stok gudang tidak berubah; status antrean Ancantho diperbarui menjadi Done Transfer dan dicatat di Audit Log.',
+        confirmLabel: 'Konfirmasi Done Transfer',
+        onConfirm: () => {
+          const dataNow = curData();
+          let changed = 0;
+          for (const check of selected) {
+            if (saveKeluarAdminRow(check.dataset.kadminChk, true, false, dataNow)) changed++;
+          }
+          if (!changed) return;
+          writeWarehouseData(bulkWarehouse, dataNow);
+          playBeep(true);
+          showToast(changed + ' transaksi ditandai Done Transfer.', 'ok');
+          renderApp();
+        },
+      });
     };
     updateBulkDone();
 

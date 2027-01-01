@@ -3,7 +3,7 @@ import { esc, todayISO } from '../utils/format.ts';
 import { integerCell, displaySku, normalizedName, resolveProduct } from '../core/combinedCycleReconciliation.ts';
 import { countPieces } from '../core/combinedCycleCount.ts';
 import { makeNeatWorksheet } from '../services/xlsxService.ts';
-import { pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { confirmActionModal, openInlineFormPanel, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 
 const endpoint='/api/warehouse/combined-cycle-count';
 const H=esc, N=(v:any)=>v==null?'—':H(Number(v).toLocaleString('id-ID'));
@@ -63,12 +63,42 @@ function parseRows(rows:any[][],kind:'count'|'wms'){
   }
   throw new Error('Header tidak dikenali. LT1 memerlukan SKU/Nama, Lokasi, PCS. WMS memerlukan SKU/Nama dan Qty.');
 }
-async function importRows(file:File|undefined,paste:string,kind:'count'|'wms'){
+function pickSheetInline(root: HTMLElement, sheetNames: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    let resolved = false;
+    const finish = (v: string | null) => {
+      if (resolved) return;
+      resolved = true;
+      resolve(v);
+    };
+    const mounted = openInlineFormPanel({
+      anchor: root.querySelector('#cc-import')?.closest<HTMLElement>('.card') || root.querySelector('#cc-wms-preview')?.closest<HTMLElement>('.card') || root,
+      fallbackContainer: root,
+      groupScope: root,
+      panelKey: 'cc-sheet-picker',
+      mode: 'block',
+      title: 'Pilih Sheet File Excel',
+      subtitle: 'File Excel berisi lebih dari satu sheet. Pilih sheet yang akan diimpor.',
+      fieldLabel: 'Nama Sheet',
+      fieldType: 'select',
+      initialValue: sheetNames[0] || '',
+      options: sheetNames.map((n) => ({ value: n, label: n })),
+      required: true,
+      confirmLabel: 'Gunakan Sheet Ini',
+      onSubmit: (val) => finish(val),
+      onCancel: () => finish(null),
+    });
+    if (!mounted) finish(null);
+  });
+}
+
+async function importRows(root:HTMLElement,file:File|undefined,paste:string,kind:'count'|'wms'){
   if(paste.trim())return parseRows(paste.trim().split(/\r?\n/).map(r=>r.split('\t')),kind);
   if(!file)throw new Error('Pilih file Excel/CSV atau paste dari Excel.');
   const x=xlsx(),wb=x.read(await file.arrayBuffer(),{type:'array'});
-  const sheet=wb.SheetNames.length===1?wb.SheetNames[0]:window.prompt('Pilih nama sheet: '+wb.SheetNames.join(', '),wb.SheetNames[0]);
-  if(!sheet||!wb.Sheets[sheet])throw new Error('Sheet tidak ditemukan.');
+  const sheet=wb.SheetNames.length===1?wb.SheetNames[0]:await pickSheetInline(root,wb.SheetNames);
+  if(!sheet)return null;
+  if(!wb.Sheets[sheet])throw new Error('Sheet tidak ditemukan.');
   return parseRows(x.utils.sheet_to_json(wb.Sheets[sheet],{header:1,raw:true,defval:''}),kind);
 }
 let lastId='',generation=0;
@@ -88,7 +118,17 @@ export function renderCombinedCycleCount(root:HTMLElement){
   async function action(action:string,extra:any={}){const d=await api('/'+encodeURIComponent(data.session.id),{version:data.version,action,...extra});adopt(d);await list();draw();}
   async function run(fn:()=>any){if(busy)return;busy=true;root.setAttribute('aria-busy','true');try{await fn();}catch(e){error(e);}finally{busy=false;root.removeAttribute('aria-busy');}}
   function bind(id:string,fn:()=>any){const b=el(id);if(b)b.onclick=()=>void run(fn);}
-  function guardDraft(){return !dirty||window.confirm('Hitungan belum disimpan. Tinggalkan perubahan?');}
+  async function guardDraft(){
+    if(!dirty)return true;
+    return confirmActionModal({
+      title:'Perubahan Hitungan Belum Disimpan',
+      message:'Hitungan LT1 belum disimpan. Tinggalkan perubahan yang belum tersimpan?',
+      impact:'Perubahan sementara pada sesi ini tidak akan tersimpan ke server jika Anda melanjutkan.',
+      impactTone:'warn',
+      confirmLabel:'Tinggalkan Perubahan',
+      danger:true,
+    });
+  }
   function qty(r:any){return countPieces({...r,mode:data.session.mode,cartonsCoveredElsewhere:data.session.covered});}
   function options(re:RegExp){return warehouses.filter(w=>re.test(w.nama)||re.test(w.id)).map(w=>'<option value="'+H(w.id)+'">'+H(w.nama)+'</option>').join('');}
   function searchRows(rows:any[],predicate=(r:any)=>true){return rows.filter(r=>predicate(r)&&normalizedName([r.sku,r.nama,r.lok].join(' ')).includes(normalizedName(query)));}
@@ -151,8 +191,8 @@ export function renderCombinedCycleCount(root:HTMLElement){
       }
     }
     root.innerHTML=html;
-    bind('cc-create',async()=>{if(!guardDraft())return;const date=el('cc-date').value,mode=el('cc-mode').value,covered=el('cc-covered').checked;const confirmCurrentSnapshot=date!==todayISO()&&window.confirm('Tanggal berbeda dari hari ini. Gunakan snapshot stok saat ini untuk tanggal laporan tersebut?');adopt(await api('',{date,gbId:el('cc-gb').value,gpId:el('cc-gp').value,mode,covered,confirmCurrentSnapshot}));tab=data.session.wms?'compare':data.session.locked?'physical':'count';page=0;query='';preview=null;live=null;await list();draw();});
-    bind('cc-open',async()=>{if(el('cc-history').value&&guardDraft()){await open(el('cc-history').value);draw();}});
+    bind('cc-create',async()=>{if(!(await guardDraft()))return;const date=el('cc-date').value,mode=el('cc-mode').value,covered=el('cc-covered').checked;const confirmCurrentSnapshot=date!==todayISO()&&(await confirmActionModal({title:'Konfirmasi Snapshot Tanggal Berbeda',message:'Tanggal laporan ('+date+') berbeda dari hari ini. Gunakan snapshot stok saat ini untuk tanggal laporan tersebut?',impact:'Snapshot stok saat ini akan dijadikan acuan pembanding sesi Cycle Count ini.',impactTone:'warn',confirmLabel:'Gunakan Snapshot Saat Ini'}));if(date!==todayISO()&&!confirmCurrentSnapshot)return;adopt(await api('',{date,gbId:el('cc-gb').value,gpId:el('cc-gp').value,mode,covered,confirmCurrentSnapshot}));tab=data.session.wms?'compare':data.session.locked?'physical':'count';page=0;query='';preview=null;live=null;await list();draw();});
+    bind('cc-open',async()=>{if(el('cc-history').value&&(await guardDraft())){await open(el('cc-history').value);draw();}});
     bind('cc-hprev',async()=>{offset=Math.max(0,offset-50);await list();draw();});
     bind('cc-hnext',async()=>{if(more){offset+=50;await list();draw();}});
     if(!data)return;
@@ -163,25 +203,25 @@ export function renderCombinedCycleCount(root:HTMLElement){
     const diff=el('cc-diff');if(diff)diff.onchange=()=>{onlyDiff=diff.checked;page=0;draw();};
     bind('cc-save',()=>action('counts',{counts:draft}));
     bind('cc-preview',()=>action('counts',{counts:draft}));
-    bind('cc-refresh',async()=>{if(dirty)await action('counts',{counts:draft});const confirmed=data.session.date===todayISO()||window.confirm('Gunakan stok aktif saat ini?');if(confirmed)await action('refresh',{confirmCurrentSnapshot:true});});
+    bind('cc-refresh',async()=>{if(dirty)await action('counts',{counts:draft});const confirmed=data.session.date===todayISO()||(await confirmActionModal({title:'Refresh All Stock',message:'Tanggal sesi berbeda dari hari ini. Gunakan posisi stok aktif saat ini?',impact:'Snapshot All Stock sesi akan diperbarui mengikuti posisi stok aktif saat ini.',impactTone:'warn',confirmLabel:'Refresh Stok'}));if(confirmed)await action('refresh',{confirmCurrentSnapshot:true});});
     bind('cc-lock',async()=>{if(dirty)await action('counts',{counts:draft});await action('lock');reportExport(data);});
     bind('cc-mapping-save',async()=>{if(dirty)throw new Error('Simpan hitungan LT1 terlebih dahulu.');await action('mapping',{mappings:el('cc-mapping').value.split(/\r?\n/).filter(v=>v.trim()).map(v=>{const [warehouse,lok,area]=v.split('\t');return {warehouse,lok,area};})});});
     bind('cc-export',()=>reportExport(data));
     bind('cc-export-final',()=>reportExport(data,true));
     bind('cc-sent',()=>action('sent'));
-    bind('cc-revise',async()=>{if(window.confirm('Buat revisi laporan? Versi awal dan WMS sebelumnya tetap disimpan.'))await action('revise');});
-    bind('cc-final',async()=>{if(window.confirm('Finalisasi sesi ini? Selisih yang belum selesai tetap tercatat.'))await action('final',{allowIncomplete:true});});
+    bind('cc-revise',async()=>{if(await confirmActionModal({title:'Buat Revisi Laporan',message:'Buat revisi baru untuk laporan Cycle Count ini?',impact:'Versi laporan awal dan snapshot WMS sebelumnya tetap tersimpan dalam histori.',confirmLabel:'Buat Revisi'}))await action('revise');});
+    bind('cc-final',async()=>{if(await confirmActionModal({title:'Finalisasi Sesi Cycle Count',message:'Finalisasi sesi Cycle Count ini sekarang?',impact:'Sesi akan dikunci menjadi FINAL. Selisih yang belum selesai tetap tercatat dalam laporan.',impactTone:'warn',confirmLabel:'Finalisasi'}))await action('final',{allowIncomplete:true});});
     root.querySelectorAll<HTMLInputElement>('[data-ci]').forEach(input=>input.oninput=()=>{const i=Number(input.dataset.ci);draft[i][input.dataset.field!]=input.value===''?null:Number(input.value);remember();const total=root.querySelector('[data-total="'+i+'"]');if(total)total.textContent=qty(draft[i])===null?'—':String(qty(draft[i]));});
     root.querySelectorAll<HTMLButtonElement>('[data-zero]').forEach(b=>b.onclick=()=>{const r=draft[Number(b.dataset.zero)];r.dus=0;r.pcs=0;remember();draw();});
     root.querySelectorAll<HTMLButtonElement>('[data-remove]').forEach(b=>b.onclick=()=>{draft.splice(Number(b.dataset.remove),1);remember();draw();});
     bind('cc-add',()=>{const v=el('cc-add-sku').value,lok=el('cc-add-lok').value.trim();const p=resolveProduct(data.session.snapshot.master,{sku:v,nama:v});if(!p||!lok)throw new Error('Produk atau lokasi belum valid.');const r={...p,lok,dus:null,pcs:null,stdCtn:p.stdCtn||0};if(draft.some(x=>countKey(x)===countKey(r)))throw new Error('SKU/lokasi sudah ada.');draft.push(r);remember();draw();});
     bind('cc-template',()=>{const x=xlsx(),wb=x.utils.book_new();x.utils.book_append_sheet(wb,makeNeatWorksheet(['SKU','Produk Name','Location','DUS','PCS','TOTAL STOCK','STD CTN'],draft.map(r=>[displaySku(r.sku),r.nama,r.lok,null,null,null,r.stdCtn])),'LT1');x.writeFile(wb,'Template Hitungan LT1.xlsx');});
-    bind('cc-import',async()=>{const incoming=await importRows(el('cc-file').files?.[0],el('cc-paste').value,'count');const merged=new Map(draft.map(r=>[countKey(r),r]));const seen=new Set();for(const r of incoming){const p=resolveProduct(data.session.snapshot.master,r);if(!p)throw new Error('Produk tidak terpetakan: '+(r.sku||r.nama));const line={...r,...p,stdCtn:r.stdCtn||p.stdCtn||0};const key=countKey(line);if(seen.has(key))throw new Error('Duplikat SKU/lokasi dalam file: '+p.sku+' '+r.lok);seen.add(key);merged.set(key,line);}draft=[...merged.values()];remember();await action('counts',{counts:draft});});
-    bind('cc-wms-preview',async()=>{preview=await importRows(el('cc-file').files?.[0],el('cc-paste').value,'wms');draw();});
+    bind('cc-import',async()=>{const incoming=await importRows(root,el('cc-file').files?.[0],el('cc-paste').value,'count');if(!incoming)return;const merged=new Map(draft.map(r=>[countKey(r),r]));const seen=new Set();for(const r of incoming){const p=resolveProduct(data.session.snapshot.master,r);if(!p)throw new Error('Produk tidak terpetakan: '+(r.sku||r.nama));const line={...r,...p,stdCtn:r.stdCtn||p.stdCtn||0};const key=countKey(line);if(seen.has(key))throw new Error('Duplikat SKU/lokasi dalam file: '+p.sku+' '+r.lok);seen.add(key);merged.set(key,line);}draft=[...merged.values()];remember();await action('counts',{counts:draft});});
+    bind('cc-wms-preview',async()=>{const rows=await importRows(root,el('cc-file').files?.[0],el('cc-paste').value,'wms');if(!rows)return;preview=rows;draw();});
     bind('cc-wms-save',async()=>{await action('wms',{rows:preview,cutoff:el('cc-cutoff').value,acknowledged:el('cc-ack').checked});preview=null;tab='compare';draw();});
     root.querySelectorAll<HTMLButtonElement>('[data-adjust-sku]').forEach(b=>b.onclick=()=>void run(async()=>{selectedSku=b.dataset.adjustSku!;live=await api('/'+encodeURIComponent(data.session.id)+'/live?sku='+encodeURIComponent(selectedSku));draw();}));
     const adj=el('cc-adjust-row');if(adj)adj.onchange=()=>{el('cc-adjust-target').value=String(live.rows[Number(adj.value)].qty);};
-    bind('cc-adjust-save',async()=>{const r=live.rows[Number(el('cc-adjust-row').value)],target=integerCell(el('cc-adjust-target').value),destination=el('cc-adjust-dest').value.trim(),reason=el('cc-adjust-reason').value.trim();if(!r||target===null||!reason)throw new Error('Lokasi, target stok, dan alasan wajib diisi.');if(!window.confirm('Koreksi '+r.lok+': '+r.qty+' → '+target+' PCS'+(destination?' · tujuan '+destination:'')+'?'))return;await action('adjust',{adjustment:{warehouseId:r.warehouseId,key:r.key,expected:r.qty,target,destination,reason,revision:live.revision}});live=null;draw();showToast('Adjustment tersimpan dan Stok Aktif diperbarui.','ok');});
+    bind('cc-adjust-save',async()=>{const r=live.rows[Number(el('cc-adjust-row').value)],target=integerCell(el('cc-adjust-target').value),destination=el('cc-adjust-dest').value.trim(),reason=el('cc-adjust-reason').value.trim();if(!r||target===null||!reason)throw new Error('Lokasi, target stok, dan alasan wajib diisi.');const ok=await confirmActionModal({title:'Konfirmasi Adjustment Stok',message:'Koreksi '+r.lok+': '+r.qty+' → '+target+' PCS'+(destination?' · tujuan '+destination:'')+'?\nAlasan: '+reason,impact:'Stok Aktif gudang internal akan diperbarui sesuai target adjustment. Data WMS eksternal tidak berubah.',impactTone:'warn',confirmLabel:'Terapkan Koreksi'});if(!ok)return;await action('adjust',{adjustment:{warehouseId:r.warehouseId,key:r.key,expected:r.qty,target,destination,reason,revision:live.revision}});live=null;draw();showToast('Adjustment tersimpan dan Stok Aktif diperbarui.','ok');});
   }
   root.innerHTML='<div class="card">Memuat Cycle Count…</div>';
   let liveRefreshTimer: ReturnType<typeof setTimeout> | null = null;

@@ -22,7 +22,7 @@ import {
   setAttendanceCell,
   toggleWorkforcePeriodLock,
 } from '../services/workforceApi.ts';
-import { showToast } from '../ui/feedback.ts';
+import { confirmActionModal, mountInlineContainer, openInlineFormPanel, showToast } from '../ui/feedback.ts';
 import { esc } from '../utils/format.ts';
 import './workforceMatrix.css';
 
@@ -531,30 +531,44 @@ function openBulkFillModal(container: HTMLElement, callbacks: MatrixHostCallback
   const hasSelected = mxState.selectedIds.size > 0;
   const defIso = resolveActiveDate(data);
 
-  const modal = callbacks.onOpenModal(
-    `<div class="ot-modal-head"><h3>Isi Massal Absensi — Cut-Off ${esc(data.periodLabel)}</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
-     <form id="mx-bulk-form"><div class="ot-modal-body">
-       <div class="muted" style="font-size:12px">Rentang periode aktif: <strong>${esc(formatCutoffRangeId(data.from, data.to))}</strong></div>
-       <div class="ot-field"><label>Target Karyawan</label><select class="ot-select" id="mx-bf-scope">
-         ${hasSelected ? `<option value="selected">Karyawan Tercentang (${mxState.selectedIds.size} orang)</option>` : ''}
-         <option value="filtered">Semua Karyawan Sesuai Filter Aktif (${data.rows.length} orang)</option>
-       </select></div>
+  const mounted = mountInlineContainer({
+    anchor: container.querySelector('.mx-toolbar') || container,
+    fallbackContainer: container,
+    groupScope: container,
+    panelKey: 'mx-bulk-fill-inline',
+    mode: 'block',
+    toggleIfOpen: true,
+  });
+  if (!mounted) return;
+  const modal = mounted.panel;
+  const closeInline = mounted.close;
+  modal.innerHTML =
+    `<div class="app-inline-head"><div><h4 class="app-inline-title">Isi Massal Absensi — Cut-Off ${esc(data.periodLabel)}</h4><p class="app-inline-sub">Rentang periode aktif: <strong>${esc(formatCutoffRangeId(data.from, data.to))}</strong></p></div><button type="button" class="ot-btn ot-btn-sm" data-ot-close>Tutup</button></div>
+     <form id="mx-bulk-form">
        <div class="ot-form-grid-2">
+         <div class="ot-field"><label>Target Karyawan</label><select class="ot-select" id="mx-bf-scope">
+           ${hasSelected ? `<option value="selected">Karyawan Tercentang (${mxState.selectedIds.size} orang)</option>` : ''}
+           <option value="filtered">Semua Karyawan Sesuai Filter Aktif (${data.rows.length} orang)</option>
+         </select></div>
+         <div class="ot-field"><label>Status yang Diterapkan</label><select class="ot-select" id="mx-bf-status">
+           ${ATTENDANCE_STATUSES.map((st) => `<option value="${st}">${esc(ATTENDANCE_STATUS_META[st].code)} — ${esc(ATTENDANCE_STATUS_META[st].label)}</option>`).join('')}
+           <option value="__CLEAR__">Kosongkan Status</option>
+         </select></div>
+       </div>
+       <div class="ot-form-grid-2" style="margin-top:8px">
          <div class="ot-field"><label>Dari Tanggal</label><input type="date" class="ot-input" id="mx-bf-from" min="${esc(data.from)}" max="${esc(data.to)}" value="${esc(defIso)}" required /></div>
          <div class="ot-field"><label>Sampai Tanggal</label><input type="date" class="ot-input" id="mx-bf-to" min="${esc(data.from)}" max="${esc(data.to)}" value="${esc(defIso)}" required /></div>
        </div>
-       <div class="ot-field"><label>Status yang Diterapkan</label><select class="ot-select" id="mx-bf-status">
-         ${ATTENDANCE_STATUSES.map((st) => `<option value="${st}">${esc(ATTENDANCE_STATUS_META[st].code)} — ${esc(ATTENDANCE_STATUS_META[st].label)}</option>`).join('')}
-         <option value="__CLEAR__">Kosongkan Status</option>
-       </select></div>
-       <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+       <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-top:10px">
          <input type="checkbox" id="mx-bf-overwrite" />
          <span>Timpa sel yang <strong>sudah memiliki status</strong> (kosongkan agar hanya mengisi sel kosong)</span>
        </label>
-       <div class="ot-field"><label>Alasan / Catatan (Opsional)</label><input class="ot-input" id="mx-bf-reason" placeholder="Mis. Jadwal OFF Regu C" /></div>
-     </div>
-     <div class="ot-modal-foot"><button type="button" class="ot-btn" data-ot-close>Batal</button><button type="submit" class="ot-btn ot-btn-primary">Terapkan Massal</button></div></form>`
-  );
+       <div class="ot-field" style="margin-top:8px"><label>Alasan / Catatan (Opsional)</label><input class="ot-input" id="mx-bf-reason" placeholder="Mis. Jadwal OFF Regu C" /></div>
+       <div class="app-inline-actions"><button type="button" class="ot-btn" data-ot-close>Batal</button><button type="submit" class="ot-btn ot-btn-primary" id="mx-bf-submit">Terapkan Massal</button></div>
+     </form>`;
+
+  modal.querySelectorAll('[data-ot-close]').forEach((b) => b.addEventListener('click', () => closeInline()));
+  setTimeout(() => (modal.querySelector('#mx-bf-status') as HTMLElement | null)?.focus(), 20);
 
   modal.querySelector('#mx-bulk-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -576,23 +590,27 @@ function openBulkFillModal(container: HTMLElement, callbacks: MatrixHostCallback
       dates.push(dt.toISOString().slice(0, 10));
     }
     const targetIds = scope === 'selected' ? Array.from(mxState.selectedIds) : data.rows.map((r) => r.id);
-    const confirmMsg = `Terapkan status ${stRaw === '__CLEAR__' ? 'KOSONG' : stRaw} untuk ${targetIds.length} karyawan pada ${dates.length} tanggal?${overwriteExisting ? '\n\nPERINGATAN: Status yang sudah ada AKAN DITIMPA.' : '\n\nSel yang sudah terisi tidak akan diubah.'}`;
-    if (!window.confirm(confirmMsg)) return;
-
-    try {
-      const res = await bulkSetAttendance({
-        employeePks: targetIds,
-        dates,
-        status: stRaw === '__CLEAR__' ? null : (stRaw as AttendanceStatus),
-        overwriteExisting,
-        reason,
-      });
-      callbacks.onCloseModal();
-      showToast(`Input massal selesai: ${res.updatedCount} disimpan, ${res.skippedCount} dilewati.`, 'ok');
-      mountAttendanceMatrix(container, callbacks, true);
-    } catch (err: any) {
-      showToast(err?.message || 'Gagal menerapkan input massal.', 'err');
-    }
+    await confirmActionModal({
+      title: 'Konfirmasi Isi Massal Absensi',
+      message: `Terapkan status ${stRaw === '__CLEAR__' ? 'KOSONG' : stRaw} untuk ${targetIds.length} karyawan pada ${dates.length} tanggal?`,
+      impact: overwriteExisting
+        ? 'PERINGATAN: Status absensi yang sudah ada akan ditimpa. Riwayat perubahan tercatat di Audit Log.'
+        : 'Sel yang sudah terisi tidak akan diubah; hanya sel kosong yang akan diisi.',
+      impactTone: overwriteExisting ? 'warn' : 'info',
+      confirmLabel: 'Terapkan Massal',
+      onConfirm: async () => {
+        const res = await bulkSetAttendance({
+          employeePks: targetIds,
+          dates,
+          status: stRaw === '__CLEAR__' ? null : (stRaw as AttendanceStatus),
+          overwriteExisting,
+          reason,
+        });
+        closeInline();
+        showToast(`Input massal selesai: ${res.updatedCount} disimpan, ${res.skippedCount} dilewati.`, 'ok');
+        mountAttendanceMatrix(container, callbacks, true);
+      },
+    });
   });
 }
 
@@ -669,31 +687,48 @@ function bindMatrixEvents(container: HTMLElement, callbacks: MatrixHostCallbacks
   });
 
   // Closing Periode / Buka Kunci langsung dari Matrix Attendance
-  container.querySelector('#mx-lock-toggle-btn')?.addEventListener('click', async () => {
+  container.querySelector('#mx-lock-toggle-btn')?.addEventListener('click', () => {
     const data = mxState.data;
     if (!data) return;
     const rangeTxt = formatCutoffRangeId(data.from, data.to);
     if (!data.isLocked) {
-      if (!window.confirm(`Tutup periode cut-off ${data.periodLabel} (${rangeTxt})?\n\nSetelah ditutup, data absensi & lembur di rentang tanggal tersebut tidak dapat diubah tanpa membuka kunci dengan alasan.`)) {
-        return;
-      }
-      try {
-        await toggleWorkforcePeriodLock(data.month, true);
-        showToast(`Periode cut-off ${data.periodLabel} ditutup.`, 'ok');
-        mountAttendanceMatrix(container, callbacks, true);
-      } catch (err: any) {
-        showToast(err?.message || 'Gagal menutup periode.', 'err');
-      }
+      void confirmActionModal({
+        title: `Tutup Periode Cut-Off ${data.periodLabel}`,
+        message: `Tutup periode cut-off ${data.periodLabel} (${rangeTxt})?`,
+        impact: 'Setelah ditutup, data absensi & lembur di rentang tanggal tersebut tidak dapat diubah tanpa membuka kunci kembali dengan alasan tercatat.',
+        impactTone: 'warn',
+        confirmLabel: 'Tutup Periode',
+        onConfirm: async () => {
+          await toggleWorkforcePeriodLock(data.month, true);
+          showToast(`Periode cut-off ${data.periodLabel} ditutup.`, 'ok');
+          mountAttendanceMatrix(container, callbacks, true);
+        },
+      });
     } else {
-      const reason = window.prompt(`Wajib isi alasan membuka kembali periode ${data.periodLabel} (${rangeTxt}):`);
-      if (!reason || reason.trim().length < 3) return;
-      try {
-        await toggleWorkforcePeriodLock(data.month, false, reason.trim());
-        showToast(`Periode cut-off ${data.periodLabel} dibuka kembali.`, 'ok');
-        mountAttendanceMatrix(container, callbacks, true);
-      } catch (err: any) {
-        showToast(err?.message || 'Gagal membuka kembali periode.', 'err');
-      }
+      openInlineFormPanel({
+        anchor: container.querySelector('#mx-lock-toggle-btn') as HTMLElement | null,
+        fallbackContainer: container,
+        groupScope: container,
+        panelKey: 'mx-unlock-period-' + data.month,
+        mode: 'block',
+        tone: 'warn',
+        title: `Buka Kembali Periode Cut-Off ${data.periodLabel}`,
+        subtitle: `Rentang: ${rangeTxt}`,
+        impact: 'Membuka kunci mengizinkan koreksi absensi/lembur pada periode ini. Identitas Super Admin dan alasan tercatat di Audit Log.',
+        impactTone: 'warn',
+        fieldLabel: 'Alasan Membuka Kembali Periode (min. 3 karakter)',
+        fieldType: 'textarea',
+        placeholder: 'Contoh: Koreksi status sakit karyawan yang surat dokternya baru diterima…',
+        required: true,
+        minLength: 3,
+        maxLength: 500,
+        confirmLabel: 'Buka Kunci Periode',
+        onSubmit: async (reason) => {
+          await toggleWorkforcePeriodLock(data.month, false, reason);
+          showToast(`Periode cut-off ${data.periodLabel} dibuka kembali.`, 'ok');
+          mountAttendanceMatrix(container, callbacks, true);
+        },
+      });
     }
   });
 

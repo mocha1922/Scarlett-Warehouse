@@ -3,7 +3,7 @@ import { buildCycleCountCSV, downloadCSVFile } from '../core/cycleCountEngine.ts
 import { cycleLineKey, cycleLocationStock } from '../core/cycleLocationStock.ts';
 import { curData, getWhMeta, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { showToast } from '../ui/feedback.ts';
+import { confirmActionModal, showToast } from '../ui/feedback.ts';
 import { esc, fmtNum, normBarcode, normLoc, normSku, parseExpDate, todayISO, uid } from '../utils/format.ts';
 
 type Line = {lok:string; sku:string; barcode:string; nama:string; qty:number; stokFisik?:number|null; exp?:string};
@@ -167,27 +167,35 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
       }
       const dates=previousExpiries(fresh,target.tgl).get(key);
       if (dates && dates.size>1) {showToast('Stok punya beberapa EXP. Gunakan Perpindahan Barang per EXP.','warn');return;}
-      const confirmation = 'Koreksi lokasi '+line.sku+' dari '+line.lok+' ke '+destination+'?' +
-        (target.blindCount ? '' : '\nQty dipindahkan: '+fmtNum(qty)+' PCS.');
-      if (!window.confirm(confirmation)) return;
-      const actor=getCurrentActorName(appState.W.user);
-      const label='Koreksi Lokasi DCC '+target.tgl;
-      const move=stampCreateMetadata({
-        id:uid(),tgl:target.tgl,dari:line.lok,ke:destination,sku:line.sku,barcode:line.barcode,nama:line.nama,
-        qty,exp:dates?.values().next().value || item?.exp || '',by:actor,n:1,ket:label,
-      },{actor});
-      (fresh.pindah ||= []).push(move);
-      if (item) {
-        const before={...item};
-        item.lok=destination;
-        stampUpdateMetadata(item,before,{actor});
-        stampUpdateMetadata(target,target,{actor});
-      }
-      recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'CORRECT_LOCATION',entityId:move.id,entityLabel:label,actor,
-        summary:label+' · '+line.sku+' · '+line.lok+' → '+destination,after:move});
-      if (unsaved && !fresh.cycleCounts?.some(s=>s.id===target.id)) (fresh.cycleCounts ||= []).unshift(target);
-      writeWarehouseData(wh,fresh);
-      renderApp(); showToast('Lokasi stok diperbarui.','ok');
+      const confirmation = 'Koreksi lokasi ' + line.sku + ' (' + (line.nama || line.sku) + ') dari ' + line.lok + ' ke ' + destination + '?' +
+        (target.blindCount ? '' : '\nQty dipindahkan: ' + fmtNum(qty) + ' PCS.');
+      void confirmActionModal({
+        title: 'Konfirmasi Koreksi Lokasi Cycle Count',
+        message: confirmation,
+        impact: 'Sistem akan membuat transaksi Perpindahan Barang otomatis dari ' + line.lok + ' ke ' + destination + ' dan mencatatnya di Audit Log.',
+        impactTone: 'warn',
+        confirmLabel: 'Konfirmasi Koreksi',
+        onConfirm: () => {
+          const actor=getCurrentActorName(appState.W.user);
+          const label='Koreksi Lokasi DCC '+target.tgl;
+          const move=stampCreateMetadata({
+            id:uid(),tgl:target.tgl,dari:line.lok,ke:destination,sku:line.sku,barcode:line.barcode,nama:line.nama,
+            qty,exp:dates?.values().next().value || item?.exp || '',by:actor,n:1,ket:label,
+          },{actor});
+          (fresh.pindah ||= []).push(move);
+          if (item) {
+            const before={...item};
+            item.lok=destination;
+            stampUpdateMetadata(item,before,{actor});
+            stampUpdateMetadata(target,target,{actor});
+          }
+          recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'CORRECT_LOCATION',entityId:move.id,entityLabel:label,actor,
+            summary:label+' · '+line.sku+' · '+line.lok+' → '+destination,after:move});
+          if (unsaved && !fresh.cycleCounts?.some(s=>s.id===target.id)) (fresh.cycleCounts ||= []).unshift(target);
+          writeWarehouseData(wh,fresh);
+          renderApp(); showToast('Lokasi stok diperbarui.','ok');
+        },
+      });
     };
   });
   section.querySelector('#cc-save-grid')?.addEventListener('click',()=>{

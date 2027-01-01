@@ -4,15 +4,18 @@ import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/wa
 import { playBeep } from '../services/scannerService.ts';
 import { appendNeatSheet, findSheet, parseDelimitedLines, sheetToAoA, syncMasukBatchQty } from '../services/xlsxService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { iconSvg, showToast } from './feedback.ts';
+import { iconSvg, mountInlineContainer, showToast } from './feedback.ts';
 import { classifyExpiry, esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
 import { byId } from '../utils/dom.ts';
 
-// === MODAL BULK BARANG MASUK & BULK BARANG KELUAR ===
+// === PANEL INLINE BULK BARANG MASUK & BULK BARANG KELUAR (ZERO POP-UP) ===
 
 export function closeBulkTxModal() {
   var modal = byId('bulk-tx-modal');
   if (modal) modal.classList.remove('open');
+  document.querySelectorAll('[data-app-inline-key^="bulk-tx-inline-"]').forEach(function (el) {
+    el.remove();
+  });
   appState.bulkTxSubmitCb = null;
 }
 
@@ -21,15 +24,21 @@ export function openBulkTxModal(mode) {
   var d = curData();
   var an = computeWarehouseAnalysis(d);
   var whMeta = getWhMeta(appState.W.cur);
-  var modal = byId('bulk-tx-modal');
-  var titleEl = byId('bulk-tx-title');
-  var bodyEl = byId('bulk-tx-body');
-  var submitBtn = byId('bulk-tx-submit');
-  if (!modal || !bodyEl || !submitBtn) return;
-
-  titleEl.textContent = (isMasuk ? 'Bulk Barang Masuk — ' : 'Bulk Barang Keluar — ') + whMeta.nama;
-  submitBtn.disabled = true;
-  submitBtn.textContent = 'Simpan Baris Valid';
+  var viewRoot = document.getElementById('view-root') || document.body;
+  var mounted = mountInlineContainer({
+    anchor: viewRoot.querySelector('.page-head') ? viewRoot : viewRoot,
+    fallbackContainer: viewRoot,
+    groupScope: viewRoot,
+    panelKey: 'bulk-tx-inline-' + mode,
+    mode: 'block',
+    toggleIfOpen: true,
+  });
+  if (!mounted) return;
+  var panel = mounted.panel;
+  var pageHead = viewRoot.querySelector('.page-head');
+  if (pageHead && pageHead.parentElement === viewRoot) {
+    pageHead.insertAdjacentElement('afterend', panel);
+  }
 
   var defaultPic = isMasuk
     ? (appState.masukStockkeeperName || appState.W.user || '')
@@ -38,12 +47,16 @@ export function openBulkTxModal(mode) {
     return '<option value="' + esc(l) + '">';
   }).join('');
 
-  bodyEl.innerHTML =
-    '<p class="muted" style="margin:0 0 12px;font-size:13px">' +
+  panel.innerHTML =
+    '<div class="app-inline-head">' +
+    '<div><h3 class="app-inline-title">' + esc((isMasuk ? 'Bulk Barang Masuk — ' : 'Bulk Barang Keluar — ') + whMeta.nama) + '</h3>' +
+    '<p class="app-inline-sub">' +
     (isMasuk
-      ? 'Upload file Excel (<code>.xlsx</code>/<code>.csv</code>) atau tempel banyak baris dari Excel / Google Sheets untuk mencatat <strong>Barang Masuk</strong> sekaligus ke stok &amp; antrean Ancantho.'
-      : 'Upload file Excel (<code>.xlsx</code>/<code>.csv</code>) atau tempel banyak baris dari Excel / Google Sheets untuk mencatat <strong>Barang Keluar</strong> sekaligus dengan pengecekan stok berjalan per lokasi.') +
-    '</p>' +
+      ? 'Upload file Excel (.xlsx/.csv) atau tempel banyak baris untuk mencatat Barang Masuk sekaligus.'
+      : 'Upload file Excel (.xlsx/.csv) atau tempel banyak baris untuk mencatat Barang Keluar dengan cek stok per lokasi.') +
+    '</p></div>' +
+    '<button type="button" class="btn btn-sm" data-bulk-inline-close>Tutup</button>' +
+    '</div>' +
     '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px">' +
     '<button type="button" class="btn btn-sm" id="bulk-download-tpl">' + iconSvg('download') + '<span>Unduh Template Excel (.xlsx)</span></button>' +
     '<button type="button" class="btn btn-sm" id="bulk-upload-btn">' + iconSvg('master') + '<span>Upload File Excel / CSV</span></button>' +
@@ -72,7 +85,18 @@ export function openBulkTxModal(mode) {
     '<th>#</th><th>Tanggal &amp; Waktu (WIB)</th><th>PIC</th><th>Barcode / SKU</th><th>Nama Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty</th><th>Validasi</th>' +
     '</tr></thead><tbody id="bulk-preview-rows">' +
     '<tr><td colspan="9" class="muted" style="text-align:center;padding:18px">Tempel data atau upload file Excel/CSV untuk melihat pratinjau validasi.</td></tr>' +
-    '</tbody></table></div>';
+    '</tbody></table></div>' +
+    '<div class="app-inline-actions">' +
+    '<button type="button" class="btn" data-bulk-inline-close>Batal</button>' +
+    '<button type="button" class="btn btn-primary" id="bulk-inline-submit" disabled>Simpan Baris Valid</button>' +
+    '</div>';
+
+  var submitBtn = panel.querySelector('#bulk-inline-submit') as HTMLButtonElement;
+  panel.querySelectorAll('[data-bulk-inline-close]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      closeBulkTxModal();
+    });
+  });
 
   var pasteEl = byId('bulk-paste-area');
   var defTglEl = byId('bulk-def-tgl');
@@ -528,7 +552,9 @@ export function openBulkTxModal(mode) {
     renderApp();
   };
 
-  modal.classList.add('open');
+  submitBtn.addEventListener('click', function () {
+    if (typeof appState.bulkTxSubmitCb === 'function') appState.bulkTxSubmitCb();
+  });
   syncLiveWibClockElements();
   setTimeout(function () { pasteEl.focus(); }, 30);
 }

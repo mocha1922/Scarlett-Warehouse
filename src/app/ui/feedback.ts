@@ -44,11 +44,13 @@ export function showToast(msg: string, type?: string) {
   if (!wrap) return;
   var el = document.createElement('div');
   el.className = 'toast-pill' + (type ? ' ' + type : '');
+  el.setAttribute('role', type === 'err' || type === 'warn' ? 'alert' : 'status');
   el.textContent = msg;
   wrap.appendChild(el);
+  var duration = type === 'err' || type === 'warn' ? 4600 : 3200;
   setTimeout(function () {
     if (el.parentNode) el.parentNode.removeChild(el);
-  }, 3000);
+  }, duration);
 }
 
 export function applyTheme(mode: unknown) {
@@ -90,6 +92,400 @@ export function confirmDialog(title: string, msgHtml: string, onConfirm?: (() =>
 export function closeConfirm() {
   byId('confirm-modal').classList.remove('open');
   appState.confirmCb = null;
+}
+
+export interface ConfirmActionOptions {
+  title: string;
+  message: string;
+  isHtml?: boolean;
+  impact?: string;
+  impactTone?: 'info' | 'warn' | 'err';
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  onConfirm?: () => void | Promise<void>;
+}
+
+/**
+ * Reusable minimalist internal confirmation modal replacing window.confirm().
+ * Supports data/stock impact explanation, ESC/backdrop dismiss, loading state, and double-click lock.
+ */
+export function confirmActionModal(opts: ConfirmActionOptions): Promise<boolean> {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop open';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.style.zIndex = '1150';
+
+    const impactCls =
+      opts.impactTone === 'err'
+        ? 'app-confirm-impact is-err'
+        : opts.impactTone === 'warn'
+          ? 'app-confirm-impact is-warn'
+          : 'app-confirm-impact';
+
+    const bodyHtml = opts.isHtml
+      ? opts.message
+      : '<p style="margin:0;white-space:pre-line;line-height:1.5">' + esc(opts.message) + '</p>';
+
+    backdrop.innerHTML =
+      '<div class="modal-box sm">' +
+      '<div class="modal-head">' +
+      '<h3 class="modal-title">' + esc(opts.title || 'Konfirmasi Tindakan') + '</h3>' +
+      '<button type="button" class="btn btn-sm" data-acm-cancel>Tutup</button>' +
+      '</div>' +
+      '<div class="modal-body">' +
+      bodyHtml +
+      (opts.impact ? '<div class="' + impactCls + '">' + esc(opts.impact) + '</div>' : '') +
+      '<p class="app-inline-err" data-acm-err role="alert"></p>' +
+      '</div>' +
+      '<div class="modal-foot">' +
+      '<button type="button" class="btn" data-acm-cancel>' + esc(opts.cancelLabel || 'Batal') + '</button>' +
+      '<button type="button" class="btn ' + (opts.danger ? 'btn-danger' : 'btn-primary') + '" data-acm-ok>' + esc(opts.confirmLabel || 'Konfirmasi') + '</button>' +
+      '</div>' +
+      '</div>';
+
+    let settled = false;
+    let busy = false;
+    const okBtn = backdrop.querySelector<HTMLButtonElement>('[data-acm-ok]')!;
+    const cancelBtns = Array.from(backdrop.querySelectorAll<HTMLButtonElement>('[data-acm-cancel]'));
+    const errEl = backdrop.querySelector<HTMLElement>('[data-acm-err]')!;
+
+    const cleanup = (result: boolean) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKey);
+      backdrop.remove();
+      resolve(result);
+    };
+
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && !busy) {
+        ev.preventDefault();
+        cleanup(false);
+      }
+    };
+
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop && !busy) cleanup(false);
+    });
+    cancelBtns.forEach((b) => {
+      b.onclick = () => {
+        if (!busy) cleanup(false);
+      };
+    });
+
+    okBtn.onclick = async () => {
+      if (busy || settled) return;
+      if (!opts.onConfirm) {
+        cleanup(true);
+        return;
+      }
+      busy = true;
+      const prevLabel = okBtn.textContent || 'Konfirmasi';
+      okBtn.disabled = true;
+      okBtn.textContent = 'Memproses…';
+      cancelBtns.forEach((b) => { b.disabled = true; });
+      errEl.textContent = '';
+      try {
+        await opts.onConfirm();
+        cleanup(true);
+      } catch (err: any) {
+        busy = false;
+        okBtn.disabled = false;
+        okBtn.textContent = prevLabel;
+        cancelBtns.forEach((b) => { b.disabled = false; });
+        errEl.textContent = String(err?.message || 'Gagal memproses tindakan. Periksa data lalu coba lagi.');
+      }
+    };
+
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(backdrop);
+    setTimeout(() => okBtn.focus(), 15);
+  });
+}
+
+export interface InlineMountResult {
+  panel: HTMLElement;
+  close: () => void;
+}
+
+/**
+ * Mounts an inline panel either as a dedicated <tr class="app-inline-row"> directly below a table row
+ * or as an inline <div class="app-inline-panel"> inside a block container.
+ * Toggling the same panelKey closes the existing panel cleanly.
+ */
+export function mountInlineContainer(opts: {
+  anchor: HTMLElement | null;
+  fallbackContainer?: HTMLElement | null;
+  panelKey: string;
+  mode?: 'table-row' | 'block';
+  tone?: 'default' | 'warn' | 'danger';
+  toggleIfOpen?: boolean;
+  groupScope?: HTMLElement | null;
+}): InlineMountResult | null {
+  const scope = opts.groupScope || opts.fallbackContainer || document.body;
+  const existingSame = scope.querySelector<HTMLElement>('[data-app-inline-key="' + CSS.escape(opts.panelKey) + '"]');
+  if (existingSame) {
+    existingSame.remove();
+    if (opts.toggleIfOpen !== false) return null;
+  }
+  scope.querySelectorAll<HTMLElement>('[data-app-inline-key]').forEach((el) => el.remove());
+
+  const toneCls =
+    opts.tone === 'danger' ? ' is-danger' : opts.tone === 'warn' ? ' is-warn' : '';
+
+  const tr = opts.mode !== 'block' ? opts.anchor?.closest('tr') || null : null;
+  if (tr && tr.parentElement) {
+    const colCount = Math.max(
+      1,
+      tr.cells?.length || tr.closest('table')?.querySelectorAll('thead th').length || 6
+    );
+    const wrapTr = document.createElement('tr');
+    wrapTr.className = 'app-inline-row';
+    wrapTr.setAttribute('data-app-inline-key', opts.panelKey);
+    const td = document.createElement('td');
+    td.colSpan = colCount;
+    const panel = document.createElement('div');
+    panel.className = 'app-inline-panel' + toneCls;
+    td.appendChild(panel);
+    wrapTr.appendChild(td);
+    tr.insertAdjacentElement('afterend', wrapTr);
+    setTimeout(() => panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 20);
+    return {
+      panel,
+      close: () => wrapTr.remove(),
+    };
+  }
+
+  const host = opts.anchor || opts.fallbackContainer || document.body;
+  const panel = document.createElement('div');
+  panel.className = 'app-inline-panel' + toneCls;
+  panel.setAttribute('data-app-inline-key', opts.panelKey);
+  if (opts.anchor && opts.anchor.parentElement && opts.mode === 'block') {
+    opts.anchor.appendChild(panel);
+  } else {
+    host.prepend(panel);
+  }
+  setTimeout(() => panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 20);
+  return {
+    panel,
+    close: () => panel.remove(),
+  };
+}
+
+export interface InlineFormOptions {
+  anchor: HTMLElement | null;
+  fallbackContainer?: HTMLElement | null;
+  groupScope?: HTMLElement | null;
+  panelKey: string;
+  mode?: 'table-row' | 'block';
+  tone?: 'default' | 'warn' | 'danger';
+  title: string;
+  subtitle?: string;
+  metaItems?: Array<{ label: string; value: string; mono?: boolean }>;
+  impact?: string;
+  impactTone?: 'info' | 'warn' | 'err';
+  fieldLabel: string;
+  fieldType?: 'textarea' | 'text' | 'number' | 'select';
+  placeholder?: string;
+  initialValue?: string;
+  required?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  options?: Array<{ value: string; label: string }>;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  validate?: (val: string) => string | null;
+  onSubmit: (val: string) => void | Promise<void>;
+  onCancel?: () => void;
+}
+
+/**
+ * Reusable inline input form replacing window.prompt() & simple input pop-ups.
+ * Auto-focuses input, validates inline, locks submit button with loading state to prevent duplicates.
+ */
+export function openInlineFormPanel(opts: InlineFormOptions): InlineMountResult | null {
+  const mounted = mountInlineContainer({
+    anchor: opts.anchor,
+    fallbackContainer: opts.fallbackContainer,
+    groupScope: opts.groupScope,
+    panelKey: opts.panelKey,
+    mode: opts.mode,
+    tone: opts.tone || (opts.danger ? 'danger' : 'default'),
+    toggleIfOpen: true,
+  });
+  if (!mounted) return null;
+
+  const { panel, close } = mounted;
+  const impactCls =
+    opts.impactTone === 'err'
+      ? 'app-confirm-impact is-err'
+      : opts.impactTone === 'warn'
+        ? 'app-confirm-impact is-warn'
+        : 'app-confirm-impact';
+
+  const metaHtml = opts.metaItems?.length
+    ? '<div class="app-inline-meta">' +
+      opts.metaItems
+        .map(
+          (m) =>
+            '<span><span class="muted">' +
+            esc(m.label) +
+            ':</span> <strong' +
+            (m.mono ? ' class="mono"' : '') +
+            '>' +
+            esc(m.value) +
+            '</strong></span>'
+        )
+        .join('') +
+      '</div>'
+    : '';
+
+  const fType = opts.fieldType || 'textarea';
+  const maxAttr = opts.maxLength ? ' maxlength="' + opts.maxLength + '"' : '';
+  const minAttr = opts.minLength ? ' minlength="' + opts.minLength + '"' : '';
+  const reqAttr = opts.required ? ' required' : '';
+  let inputHtml = '';
+  if (fType === 'select') {
+    inputHtml =
+      '<select class="input" data-ifp-input' + reqAttr + '>' +
+      (opts.options || [])
+        .map(
+          (o) =>
+            '<option value="' +
+            esc(o.value) +
+            '"' +
+            (o.value === (opts.initialValue ?? '') ? ' selected' : '') +
+            '>' +
+            esc(o.label) +
+            '</option>'
+        )
+        .join('') +
+      '</select>';
+  } else if (fType === 'textarea') {
+    inputHtml =
+      '<textarea class="input" rows="3" data-ifp-input' +
+      reqAttr +
+      minAttr +
+      maxAttr +
+      ' placeholder="' +
+      esc(opts.placeholder || '') +
+      '">' +
+      esc(opts.initialValue ?? '') +
+      '</textarea>';
+  } else {
+    inputHtml =
+      '<input class="input" type="' +
+      (fType === 'number' ? 'number' : 'text') +
+      '" data-ifp-input' +
+      reqAttr +
+      minAttr +
+      maxAttr +
+      (fType === 'number' ? ' inputmode="numeric" step="1"' : '') +
+      ' placeholder="' +
+      esc(opts.placeholder || '') +
+      '" value="' +
+      esc(opts.initialValue ?? '') +
+      '" />';
+  }
+
+  panel.innerHTML =
+    '<div class="app-inline-head">' +
+    '<div><h4 class="app-inline-title">' + esc(opts.title) + '</h4>' +
+    (opts.subtitle ? '<p class="app-inline-sub">' + esc(opts.subtitle) + '</p>' : '') +
+    '</div>' +
+    '<button type="button" class="btn btn-sm" data-ifp-cancel>Tutup</button>' +
+    '</div>' +
+    metaHtml +
+    (opts.impact ? '<div class="' + impactCls + '" style="margin:0 0 10px">' + esc(opts.impact) + '</div>' : '') +
+    '<form data-ifp-form>' +
+    '<label class="field">' + esc(opts.fieldLabel) + (opts.required ? ' *' : '') + inputHtml + '</label>' +
+    '<p class="app-inline-err" data-ifp-err role="alert"></p>' +
+    '<div class="app-inline-actions">' +
+    '<button type="button" class="btn" data-ifp-cancel>' + esc(opts.cancelLabel || 'Batal') + '</button>' +
+    '<button type="submit" class="btn ' + (opts.danger ? 'btn-danger' : 'btn-primary') + '" data-ifp-submit>' + esc(opts.confirmLabel || 'Simpan') + '</button>' +
+    '</div></form>';
+
+  const form = panel.querySelector<HTMLFormElement>('[data-ifp-form]')!;
+  const inputEl = panel.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('[data-ifp-input]')!;
+  const errEl = panel.querySelector<HTMLElement>('[data-ifp-err]')!;
+  const submitBtn = panel.querySelector<HTMLButtonElement>('[data-ifp-submit]')!;
+  const cancelBtns = Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-ifp-cancel]'));
+
+  let busy = false;
+  const doClose = () => {
+    if (busy) return;
+    close();
+    if (opts.onCancel) opts.onCancel();
+  };
+
+  cancelBtns.forEach((b) => { b.onclick = doClose; });
+  panel.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      doClose();
+    }
+  });
+
+  form.onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (busy) return;
+    const rawVal = inputEl.value;
+    const val = fType === 'select' ? rawVal : rawVal.trim();
+    errEl.textContent = '';
+
+    if (opts.required && !val) {
+      errEl.textContent = 'Kolom ini wajib diisi.';
+      inputEl.focus();
+      return;
+    }
+    if (opts.minLength && val.length > 0 && val.length < opts.minLength) {
+      errEl.textContent = 'Minimal ' + opts.minLength + ' karakter.';
+      inputEl.focus();
+      return;
+    }
+    if (opts.maxLength && val.length > opts.maxLength) {
+      errEl.textContent = 'Maksimal ' + opts.maxLength + ' karakter.';
+      inputEl.focus();
+      return;
+    }
+    if (opts.validate) {
+      const msg = opts.validate(val);
+      if (msg) {
+        errEl.textContent = msg;
+        inputEl.focus();
+        return;
+      }
+    }
+
+    busy = true;
+    const prevLabel = submitBtn.textContent || 'Simpan';
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Menyimpan…';
+    cancelBtns.forEach((b) => { b.disabled = true; });
+    try {
+      await opts.onSubmit(val);
+      close();
+    } catch (err: any) {
+      busy = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevLabel;
+      cancelBtns.forEach((b) => { b.disabled = false; });
+      errEl.textContent = String(err?.message || 'Gagal menyimpan data. Periksa input lalu coba lagi.');
+    }
+  };
+
+  setTimeout(() => {
+    inputEl.focus();
+    if ('select' in inputEl && typeof inputEl.select === 'function' && fType !== 'select') {
+      inputEl.select();
+    }
+  }, 20);
+
+  return mounted;
 }
 
 

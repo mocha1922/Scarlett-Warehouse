@@ -4,7 +4,7 @@ import { curData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { buildPindahWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from '../services/transactionService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { confirmActionModal, iconSvg, mountInlineContainer, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
@@ -483,11 +483,19 @@ export function renderPindah(root, d, an) {
   });
   boxes.forEach(box => box.addEventListener('change', updateSelection));
 
-  function editMoves(selected: typeof snapshots) {
+  function editMoves(selected: typeof snapshots, anchorEl?: HTMLElement | null) {
     if (!selected.length) return;
-    const dialog = document.createElement('dialog');
-    dialog.className = 'card';
-    dialog.style.cssText = 'position:fixed;margin:auto;width:min(1180px,96vw);max-height:90dvh;overflow:auto;color:inherit;background:var(--surface,Canvas);color:var(--text,CanvasText);padding:18px';
+    const mounted = mountInlineContainer({
+      anchor: anchorEl?.closest<HTMLElement>('.card') || bulk.closest<HTMLElement>('.card') || root,
+      fallbackContainer: root,
+      groupScope: root,
+      panelKey: 'pindah-inline-edit',
+      mode: 'block',
+      toggleIfOpen: false,
+    });
+    if (!mounted) return;
+    const dialog = mounted.panel;
+    const closePanel = mounted.close;
     const fields = [
       ['by','Nama Petugas','text','maxlength="80"'],
       ['tgl','Tanggal','date',''],
@@ -497,12 +505,16 @@ export function renderPindah(root, d, an) {
       ['exp','EXP','date',''],
       ['qty','Qty (PCS)','number','min="1" step="1"']
     ];
-    dialog.innerHTML = '<form><h2 class="card-title">Edit Perpindahan Barang (' + selected.length + ')</h2>' +
-      '<p class="muted">Ubah langsung di tiap baris. Kosongkan EXP hanya untuk stok tanpa tanggal kedaluwarsa.</p>' +
+    dialog.innerHTML =
+      '<div class="app-inline-head">' +
+      '<div><h3 class="app-inline-title">Edit Perpindahan Barang (' + selected.length + ')</h3>' +
+      '<p class="app-inline-sub">Ubah langsung di tiap baris. Kosongkan EXP hanya untuk stok tanpa tanggal kedaluwarsa.</p></div>' +
+      '<button type="button" class="btn btn-sm" id="mv-close-top">Tutup</button></div>' +
+      '<form>' +
       (selected.length > 1 ? '<div class="toolbar"><select class="input" aria-label="Kolom massal">' +
         fields.map(([key,label]) => '<option value="' + key + '">' + label + '</option>').join('') +
         '</select><span id="mv-common"></span><button type="button" class="btn" id="mv-apply">Terapkan ke semua baris</button></div>' : '') +
-      '<div class="table-wrap" style="max-height:52dvh"><table><thead><tr><th>Transaksi awal</th>' +
+      '<div class="table-wrap" style="max-height:360px"><table><thead><tr><th>Transaksi awal</th>' +
       fields.map(([,label]) => '<th>' + label + '</th>').join('') + '</tr></thead><tbody>' +
       selected.map(({original:r}, i) => '<tr><td style="min-width:180px">' + esc((i+1) + '. ' + (r.nama || r.sku)) +
         '<br>' + esc(r.dari + ' → ' + r.ke + ' · ' + fmtNum(r.qty) + ' PCS') + '</td>' +
@@ -510,10 +522,9 @@ export function renderPindah(root, d, an) {
           const value = key === 'by' ? picOf(r) : key === 'barcode' ? r.barcode || r.sku : key === 'exp' ? parseExpDate(r.exp) : r[key];
           return '<td><input class="input" style="min-width:' + (key === 'qty' ? 90 : 148) + 'px" aria-label="' + label + ' baris ' + (i+1) + '" name="' + key + '" type="' + type + '" ' + attrs + (key === 'exp' ? '' : ' required') + ' value="' + esc(String(value ?? '')) + '"></td>';
         }).join('') + '</tr>').join('') +
-      '</tbody></table></div><p role="alert"></p><div class="toolbar"><button type="button" class="btn" id="mv-cancel">Batal</button><button class="btn btn-primary" type="submit">Simpan Perubahan</button></div></form>';
-    document.body.append(dialog);
-    dialog.onclose = () => dialog.remove();
-    dialog.querySelector<HTMLButtonElement>('#mv-cancel')!.onclick = () => dialog.close();
+      '</tbody></table></div><p class="app-inline-err" role="alert"></p><div class="app-inline-actions"><button type="button" class="btn" id="mv-cancel">Batal</button><button class="btn btn-primary" type="submit">Simpan Perubahan</button></div></form>';
+    dialog.querySelector<HTMLButtonElement>('#mv-cancel')!.onclick = () => closePanel();
+    dialog.querySelector<HTMLButtonElement>('#mv-close-top')!.onclick = () => closePanel();
     const lines = Array.from(dialog.querySelectorAll('tbody tr'));
     const error = (message:string) => { dialog.querySelector('[role=alert]')!.textContent = message; };
     const selector = dialog.querySelector('select');
@@ -536,7 +547,7 @@ export function renderPindah(root, d, an) {
         error('Periksa kembali sebelum menyimpan.');
       };
     }
-    dialog.querySelector('form')!.onsubmit = event => {
+    dialog.querySelector('form')!.onsubmit = async (event) => {
       event.preventDefault();
       if (warehouse !== appState.W.cur || account !== String(appState.W.user || '').trim()) return error('Gudang atau akun berubah. Buka ulang riwayat.');
       const current = curData();
@@ -584,7 +595,14 @@ export function renderPindah(root, d, an) {
       if (!changes.size) return error('Belum ada perubahan.');
       const issue = movementEditIssue(current, targets, changes);
       if (issue) return error(issue);
-      if (!window.confirm('Simpan koreksi ' + changes.size + ' transaksi perpindahan?')) return;
+      const ok = await confirmActionModal({
+        title: 'Konfirmasi Koreksi Perpindahan',
+        message: 'Simpan koreksi untuk ' + changes.size + ' transaksi perpindahan barang?',
+        impact: 'Saldo stok antar-lokasi akan disesuaikan sesuai data koreksi dan tercatat di Audit Log.',
+        impactTone: 'warn',
+        confirmLabel: 'Simpan Koreksi',
+      });
+      if (!ok) return;
       const updated = {...current, pindah:current.pindah.map(r => changes.get(r.id) || r), auditLogs:[...(current.auditLogs || [])]};
       changes.forEach((after,id) => {
         const before = targets.get(id);
@@ -594,16 +612,16 @@ export function renderPindah(root, d, an) {
           summary:'Koreksi perpindahan ' + after.sku + ' · ' + after.qty + ' PCS · ' + picOf(after),before,after});
       });
       writeWarehouseData(warehouse,updated);
-      dialog.close();
+      closePanel();
       renderApp();
       showToast(changes.size + ' perpindahan diperbarui.', 'ok');
     };
-    dialog.showModal();
+    setTimeout(() => dialog.querySelector<HTMLInputElement>('input[name="qty"]')?.focus(), 20);
   }
 
-  bulk.addEventListener('click', () => editMoves(snapshots.filter((_,i) => boxes[i]?.checked)));
+  bulk.addEventListener('click', () => editMoves(snapshots.filter((_,i) => boxes[i]?.checked), bulk));
   root.querySelectorAll('[data-edit-pic]').forEach(button => {
-    button.addEventListener('click', () => editMoves(snapshots.filter(row => row.id === button.getAttribute('data-edit-pic'))));
+    button.addEventListener('click', () => editMoves(snapshots.filter(row => row.id === button.getAttribute('data-edit-pic')), button as HTMLElement));
   });
 
   root.querySelectorAll('[data-del-pindah]').forEach(function (b) {

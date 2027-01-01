@@ -26,7 +26,7 @@ import { buildInboundWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from 
 import { exportFilteredInboundExcel, syncMasukBatchQty } from '../services/xlsxService.ts';
 import { SOUND_KEY, appState, renderApp, safeSet } from '../state/store.ts';
 import { openBulkTxModal } from '../ui/bulkTxModal.ts';
-import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { iconSvg, mountInlineContainer, openCopyTSV, openInlineFormPanel, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import {
   classifyExpiry,
@@ -118,7 +118,7 @@ function findLineInArrival(arrival: VehicleArrivalSummary | null, lineId: string
   return null;
 }
 
-function openEditPicModal(root: HTMLElement, rowId: string, isSkRole: boolean): void {
+function openEditPicModal(root: HTMLElement, rowId: string, isSkRole: boolean, triggerEl?: HTMLElement | null): void {
   const warehouse = appState.W.cur;
   const current = curData();
   const target = filterActiveRecords(current.masuk).find((r: any) => String(r.id) === String(rowId));
@@ -131,78 +131,64 @@ function openEditPicModal(root: HTMLElement, rowId: string, isSkRole: boolean): 
     return;
   }
   const currentPic = String(target.by || getRecordCreator(target) || '').trim();
-  const dialog = document.createElement('dialog');
-  dialog.className = 'card';
-  dialog.style.cssText = 'width:min(94vw,440px);background:var(--surface);color:var(--text);border:1px solid var(--border-strong);border-radius:var(--radius)';
-  dialog.innerHTML =
-    '<h3 style="margin:0 0 6px">Ubah PIC Stockkeeper / Nama Penginput</h3>' +
-    '<p class="muted" style="margin:0 0 12px;font-size:12.5px">' +
-    esc((target.nama || target.sku || '-') + ' · Qty +' + fmtNum(target.qty)) +
-    (target.vehicle_plate_number || target.noPlat
-      ? ' · Plat ' + esc(normalizeVehiclePlate(target.vehicle_plate_number || target.noPlat))
-      : '') +
-    '</p>' +
-    '<form id="va-edit-pic-form">' +
-    '<label class="field">Nama PIC Stockkeeper *' +
-    '<input class="input" name="pic" type="text" maxlength="120" required value="' + esc(currentPic) + '" placeholder="Ketik nama PIC Stockkeeper…" />' +
-    '</label>' +
-    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">' +
-    '<button type="button" class="btn" data-cancel>Batal</button>' +
-    '<button type="submit" class="btn btn-primary">Simpan PIC</button>' +
-    '</div>' +
-    '</form>';
-  root.append(dialog);
-  dialog.addEventListener('close', () => dialog.remove());
-  dialog.querySelector('[data-cancel]')!.addEventListener('click', () => dialog.close());
-  const inp = dialog.querySelector<HTMLInputElement>('input[name="pic"]')!;
-  dialog.querySelector('form')!.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    if (warehouse !== appState.W.cur) return;
-    const nextPic = inp.value.trim().slice(0, 120);
-    if (!nextPic) {
-      showToast('Nama PIC Stockkeeper wajib diisi.', 'warn');
-      inp.focus();
-      return;
-    }
-    const latest = curData();
-    const row = filterActiveRecords(latest.masuk).find((r: any) => String(r.id) === String(rowId));
-    if (!row) {
-      showToast('Data sudah berubah. Coba ulangi.', 'warn');
-      dialog.close();
+  const plateStr = target.vehicle_plate_number || target.noPlat
+    ? normalizeVehiclePlate(target.vehicle_plate_number || target.noPlat)
+    : '';
+  openInlineFormPanel({
+    anchor: triggerEl || null,
+    fallbackContainer: root,
+    groupScope: root,
+    panelKey: 'edit-pic-' + rowId,
+    mode: 'table-row',
+    title: 'Ubah PIC Stockkeeper / Nama Penginput',
+    metaItems: [
+      { label: 'SKU', value: String(target.sku || '-'), mono: true },
+      { label: 'Produk', value: String(target.nama || target.sku || '-') },
+      { label: 'Qty', value: '+' + fmtNum(target.qty) + ' PCS', mono: true },
+      ...(plateStr ? [{ label: 'Plat', value: plateStr, mono: true }] : []),
+    ],
+    impact: 'Mengubah nama PIC tidak memengaruhi saldo stok dan tercatat otomatis di Audit Log.',
+    fieldLabel: 'Nama PIC Stockkeeper',
+    fieldType: 'text',
+    placeholder: 'Ketik nama PIC Stockkeeper…',
+    initialValue: currentPic,
+    required: true,
+    maxLength: 120,
+    confirmLabel: 'Simpan PIC',
+    onSubmit: (nextPic) => {
+      if (warehouse !== appState.W.cur) return;
+      const latest = curData();
+      const row = filterActiveRecords(latest.masuk).find((r: any) => String(r.id) === String(rowId));
+      if (!row) {
+        showToast('Data sudah berubah. Coba ulangi.', 'warn');
+        renderApp();
+        return;
+      }
+      if (isSkRole && isMasukAncanthoDone(row)) {
+        showToast('Transaksi sudah disetujui Admin dan terkunci.', 'warn');
+        renderApp();
+        return;
+      }
+      const prevPic = String(row.by || getRecordCreator(row) || '').trim();
+      if (nextPic === prevPic) return;
+      const before = { ...row };
+      row.by = nextPic;
+      stampUpdateMetadata(row, before, { actor: nextPic });
+      recordAuditEvent(latest, {
+        module: 'BARANG_MASUK',
+        action: 'UPDATE_PIC',
+        entityId: row.id,
+        entityLabel: (row.sku || '') + ' · ' + (row.nama || ''),
+        actor: nextPic,
+        summary: 'Ubah PIC Stockkeeper: ' + (prevPic || '-') + ' → ' + nextPic,
+        before,
+        after: row,
+      });
+      writeWarehouseData(warehouse, latest);
+      showToast('PIC Stockkeeper diperbarui menjadi ' + nextPic, 'ok');
       renderApp();
-      return;
-    }
-    if (isSkRole && isMasukAncanthoDone(row)) {
-      showToast('Transaksi sudah disetujui Admin dan terkunci.', 'warn');
-      dialog.close();
-      renderApp();
-      return;
-    }
-    const prevPic = String(row.by || getRecordCreator(row) || '').trim();
-    if (nextPic === prevPic) {
-      dialog.close();
-      return;
-    }
-    const before = { ...row };
-    row.by = nextPic;
-    stampUpdateMetadata(row, before, { actor: nextPic });
-    recordAuditEvent(latest, {
-      module: 'BARANG_MASUK',
-      action: 'UPDATE_PIC',
-      entityId: row.id,
-      entityLabel: (row.sku || '') + ' · ' + (row.nama || ''),
-      actor: nextPic,
-      summary: 'Ubah PIC Stockkeeper: ' + (prevPic || '-') + ' → ' + nextPic,
-      before,
-      after: row,
-    });
-    writeWarehouseData(warehouse, latest);
-    dialog.close();
-    showToast('PIC Stockkeeper diperbarui menjadi ' + nextPic, 'ok');
-    renderApp();
+    },
   });
-  dialog.showModal();
-  setTimeout(() => { inp.focus(); inp.select(); }, 20);
 }
 
 // =========================================================================
@@ -787,7 +773,7 @@ function renderStockkeeperMasuk(root: HTMLElement, d: any) {
   root.querySelectorAll('[data-edit-pic]').forEach((b) => {
     b.addEventListener('click', () => {
       const id = b.getAttribute('data-edit-pic');
-      if (id) openEditPicModal(root, id, true);
+      if (id) openEditPicModal(root, id, true, b as HTMLElement);
     });
   });
 
@@ -1632,16 +1618,31 @@ export function renderMasuk(root, d) {
   bulkEdit.onclick = () => {
     const ids = new Set(checks.filter((c) => c.checked).map((c) => c.dataset.masukCheck));
     const rows = shownSk.filter((r) => ids.has(r.id));
+    if (!rows.length) return;
     const warehouse = appState.W.cur;
-    const dialog = document.createElement('dialog');
-    dialog.className = 'card';
-    dialog.style.cssText = 'width:min(96vw,1100px);max-height:85vh;overflow:auto;background:var(--card,var(--surface));color:inherit';
+    const cardHost = bulkEdit.closest<HTMLElement>('.card') || root;
+    const mounted = mountInlineContainer({
+      anchor: cardHost,
+      fallbackContainer: root,
+      groupScope: root,
+      panelKey: 'masuk-bulk-edit',
+      mode: 'block',
+      toggleIfOpen: false,
+    });
+    if (!mounted) return;
+    const dialog = mounted.panel;
+    const closePanel = mounted.close;
     const input = (name, value, attrs = '', prior = '') =>
       '<td><input class="input" style="min-width:8rem" aria-label="' + name + '" name="' + name +
       '" value="' + esc(value ?? '') + '" ' + attrs + '>' + prior + '</td>';
-    dialog.innerHTML = '<h2>Bulk Edit Barang Masuk</h2><form><div class="table-wrap"><table><thead><tr>' +
+    dialog.innerHTML =
+      '<div class="app-inline-head">' +
+      '<div><h3 class="app-inline-title">Bulk Edit Barang Masuk (' + fmtNum(rows.length) + ' baris)</h3>' +
+      '<p class="app-inline-sub">Ubah nominal Qty, PIC, plat, lokasi, expiry, atau keterangan langsung di tabel ini lalu simpan.</p></div>' +
+      '<button type="button" class="btn btn-sm" data-cancel>Tutup</button></div>' +
+      '<form><div class="table-wrap" style="max-height:360px"><table><thead><tr>' +
       '<th>Barang</th><th>PIC Stockkeeper</th><th>Plat Mobil</th><th>No. Dokumen</th><th>Tanggal Masuk</th><th>Lokasi</th><th>Expiry Date</th><th>Qty</th><th>Keterangan</th></tr></thead><tbody>' +
-      rows.map((r) => '<tr><td>' + esc(r.nama) + '<br>' + esc(r.sku) + '</td>' +
+      rows.map((r) => '<tr><td>' + esc(r.nama) + '<br><span class="mono muted">' + esc(r.sku) + '</span></td>' +
         input('PIC', r.by || getRecordCreator(r), 'maxlength="120"') +
         input('Plat', r.vehicle_plate_number || r.noPlat || '', 'maxlength="64"') +
         input('Dokumen', r.noDoc || r.po_delivery_number, 'maxlength="128"' + (r.inboundLineId ? ' disabled title="Terhubung ke Surat Jalan"' : '')) +
@@ -1650,14 +1651,13 @@ export function renderMasuk(root, d) {
         input('Expiry', parseExpDate(r.exp), 'type="date"') +
         input('Qty', r.qty, 'inputmode="decimal"', '<small>Awal: ' + fmtNum(r.qty) + '</small>') +
         input('Keterangan', r.ket, 'maxlength="500"') +
-        '</tr>').join('') + '</tbody></table></div><button type="button" class="btn" data-cancel>Batal</button> ' +
-      '<button class="btn btn-primary">Simpan Perubahan</button></form>';
-    root.append(dialog);
+        '</tr>').join('') + '</tbody></table></div>' +
+      '<div class="app-inline-actions"><button type="button" class="btn" data-cancel>Batal</button>' +
+      '<button type="submit" class="btn btn-primary">Simpan Perubahan</button></div></form>';
     dialog.querySelectorAll<HTMLInputElement>('input[name="Expiry"]').forEach((inp) => {
       inp.addEventListener('click', openExpiryPicker);
     });
-    dialog.addEventListener('close', () => dialog.remove());
-    dialog.querySelector('[data-cancel]')!.addEventListener('click', () => dialog.close());
+    dialog.querySelectorAll('[data-cancel]').forEach((b) => b.addEventListener('click', () => closePanel()));
     dialog.querySelector('form')!.onsubmit = (event) => {
       event.preventDefault();
       if (warehouse !== appState.W.cur) return;
@@ -1714,11 +1714,11 @@ export function renderMasuk(root, d) {
         count++;
       }
       if (count) writeWarehouseData(warehouse, current);
-      dialog.close();
+      closePanel();
       renderApp();
       showToast(count ? count + ' baris Barang Masuk diperbarui' : 'Tidak ada perubahan', 'ok');
     };
-    dialog.showModal();
+    setTimeout(() => dialog.querySelector<HTMLInputElement>('input[name="Qty"]')?.focus(), 20);
   };
 
   if (masukMode === 'manual') {
@@ -1991,7 +1991,7 @@ export function renderMasuk(root, d) {
   root.querySelectorAll('[data-edit-pic-admin]').forEach(function (b) {
     b.addEventListener('click', function () {
       var id = b.getAttribute('data-edit-pic-admin');
-      if (id) openEditPicModal(root, id, false);
+      if (id) openEditPicModal(root, id, false, b as HTMLElement);
     });
   });
 

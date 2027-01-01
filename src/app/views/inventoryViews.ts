@@ -3,7 +3,7 @@ import { computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, fin
 import { isWarehouseHydrated, readWarehouseData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { showToast, iconSvg, openCopyTSV, openSkuDetailModal, openSkuLocationBreakdownModal, pageHeaderHtml } from '../ui/feedback.ts';
+import { showToast, iconSvg, openCopyTSV, openInlineFormPanel, openSkuDetailModal, openSkuLocationBreakdownModal, pageHeaderHtml } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { addDaysISO, classifyExpiry, stockKey, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, uid, todayISO } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
@@ -389,41 +389,61 @@ function buildPaginationBarHtml(
 let showStockExpiry = false;
 let stockExpiryFilter = 'all';
 
-function removeActiveStock(warehouse: string, selected: any) {
+function removeActiveStock(warehouse: string, selected: any, triggerEl?: HTMLElement | null) {
   if (!selected || getEffectiveRole() !== 'super_admin' || warehouse !== appState.W.cur) return;
   const {lok, sku, barcode, qty} = selected;
-  const reason = window.prompt(
-    'Hapus stok aktif di ' + warehouse + ' / ' + lok + '?\n' +
-    sku + ' · ' + selected.nama + (barcode ? ' · ' + barcode : '') +
-    '\nSaldo ' + fmtNum(qty) + ' PCS → 0 PCS. Riwayat transaksi tetap tersimpan.\nAlasan penghapusan (wajib)'
-  );
-  if (reason === null) return;
-  if (!reason.trim() || reason.trim().length > 300) return showToast('Isi alasan 1–300 karakter.', 'warn');
-  if (!window.confirm('Konfirmasi hapus stok ' + sku + ' di ' + lok + ' (' + fmtNum(qty) + ' PCS → 0 PCS)?')) return;
-  if (warehouse !== appState.W.cur || getEffectiveRole() !== 'super_admin' ||
-      !isWarehouseHydrated(warehouse) || !navigator.onLine || appState.sharedSyncState.pending || appState.sharedSyncState.dirty) {
-    return showToast('Pastikan gudang aktif, online dan sudah tersinkron sebelum menghapus stok.', 'warn');
-  }
-  const data = readWarehouseData(warehouse);
-  const current = computeStockForMode(data)[stockKey(lok,sku,barcode)];
-  const tgl = todayISO();
-  if (!current || !Number.isSafeInteger(qty) || !qty || current.qty !== qty || (data.cutoff && tgl < data.cutoff)) {
-    return showToast('Saldo atau periode stok berubah. Cek ulang baris sebelum menghapus.', 'warn');
-  }
-  const actor = getCurrentActorName();
-  const collection = qty > 0 ? 'keluar' : 'masuk';
-  const tx = stampCreateMetadata({
-    id:uid(), tgl, lok, sku, barcode, nama:current.nama, qty:Math.abs(qty), by:actor,
-    n:1, ancanthoDone:true, stockRemoval:true, removalBalance:qty,
-    ket:'Hapus Stok Aktif · ' + reason.trim()
-  }, {actor});
-  (data[collection] ||= []).push(tx);
-  recordAuditEvent(data, {module:'STOK', action:'HAPUS_STOK_AKTIF', entityId:tx.id, entityLabel:sku,
-    actor, summary:tx.ket + ' · ' + lok + ' · ' + sku + ' · ' + qty + ' → 0',
-    before:{lok,sku,barcode,qty}, after:{lok,sku,barcode,qty:0,transactionId:tx.id}});
-  writeWarehouseData(warehouse,data);
-  renderApp();
-  showToast('Koreksi stok dikirim untuk sinkronisasi.', 'ok');
+  openInlineFormPanel({
+    anchor: triggerEl || null,
+    fallbackContainer: document.getElementById('view-root') || document.body,
+    groupScope: triggerEl?.closest<HTMLElement>('.card') || document.getElementById('view-root') || document.body,
+    panelKey: 'remove-stock-' + warehouse + '-' + lok + '-' + sku,
+    mode: 'table-row',
+    tone: 'danger',
+    danger: true,
+    title: 'Hapus Stok Aktif (Penyesuaian ke 0 PCS)',
+    subtitle: 'Tindakan khusus Super Admin. Riwayat transaksi sebelumnya tetap tersimpan di Audit Log.',
+    metaItems: [
+      { label: 'Gudang / Lokasi', value: warehouse + ' / ' + lok, mono: true },
+      { label: 'SKU', value: String(sku || '-'), mono: true },
+      { label: 'Nama Produk', value: String(selected.nama || '-') },
+      { label: 'Perubahan Saldo', value: fmtNum(qty) + ' PCS → 0 PCS', mono: true },
+    ],
+    impact: 'Saldo stok aktif pada lokasi ini akan disesuaikan menjadi 0 PCS melalui transaksi penyesuaian otomatis. Riwayat transaksi tetap utuh.',
+    impactTone: 'err',
+    fieldLabel: 'Alasan Penghapusan Stok (wajib, 1–300 karakter)',
+    fieldType: 'textarea',
+    placeholder: 'Jelaskan alasan penghapusan stok aktif (mis. hasil verifikasi fisik kosong / salah input lama)…',
+    required: true,
+    minLength: 1,
+    maxLength: 300,
+    confirmLabel: 'Konfirmasi Hapus Stok',
+    onSubmit: (reasonText) => {
+      if (warehouse !== appState.W.cur || getEffectiveRole() !== 'super_admin' ||
+          !isWarehouseHydrated(warehouse) || !navigator.onLine || appState.sharedSyncState.pending || appState.sharedSyncState.dirty) {
+        throw new Error('Pastikan gudang aktif, online, dan sudah tersinkron sebelum menghapus stok.');
+      }
+      const data = readWarehouseData(warehouse);
+      const current = computeStockForMode(data)[stockKey(lok,sku,barcode)];
+      const tgl = todayISO();
+      if (!current || !Number.isSafeInteger(qty) || !qty || current.qty !== qty || (data.cutoff && tgl < data.cutoff)) {
+        throw new Error('Saldo atau periode stok berubah. Cek ulang baris sebelum menghapus.');
+      }
+      const actor = getCurrentActorName();
+      const collection = qty > 0 ? 'keluar' : 'masuk';
+      const tx = stampCreateMetadata({
+        id:uid(), tgl, lok, sku, barcode, nama:current.nama, qty:Math.abs(qty), by:actor,
+        n:1, ancanthoDone:true, stockRemoval:true, removalBalance:qty,
+        ket:'Hapus Stok Aktif · ' + reasonText
+      }, {actor});
+      (data[collection] ||= []).push(tx);
+      recordAuditEvent(data, {module:'STOK', action:'HAPUS_STOK_AKTIF', entityId:tx.id, entityLabel:sku,
+        actor, summary:tx.ket + ' · ' + lok + ' · ' + sku + ' · ' + qty + ' → 0',
+        before:{lok,sku,barcode,qty}, after:{lok,sku,barcode,qty:0,transactionId:tx.id}});
+      writeWarehouseData(warehouse,data);
+      renderApp();
+      showToast('Koreksi stok dikirim untuk sinkronisasi.', 'ok');
+    },
+  });
 }
 
 export function renderStok(root, d, an) {
@@ -1076,9 +1096,9 @@ export function renderStok(root, d, an) {
     var stokTableBody = byId('stok-table-body');
     if (stokTableBody) {
       stokTableBody.addEventListener('click', function (e) {
-        const remove = (e.target as Element | null)?.closest('[data-remove-stock]');
+        const remove = (e.target as Element | null)?.closest<HTMLElement>('[data-remove-stock]');
         if (remove) {
-          removeActiveStock(stockWarehouse, displayedRows[Number(remove.getAttribute('data-remove-stock'))]);
+          removeActiveStock(stockWarehouse, displayedRows[Number(remove.getAttribute('data-remove-stock'))], remove);
           return;
         }
         var btn = (e.target as Element | null)?.closest('[data-stok-detail-sku]');

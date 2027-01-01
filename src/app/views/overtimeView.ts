@@ -51,7 +51,7 @@ import {
   type OvertimeSettingsDTO,
 } from '../services/overtimeApi.ts';
 import { appState } from '../state/store.ts';
-import { showToast } from '../ui/feedback.ts';
+import { confirmActionModal, mountInlineContainer, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { esc } from '../utils/format.ts';
 import './overtimeView.css';
@@ -1443,20 +1443,28 @@ function bindDataPage(root: HTMLElement): void {
     btn.addEventListener('click', () => {
       const id = btn.getAttribute('data-dt-edit') || '';
       const entry = state.dataResult?.items.find((x) => x.id === id);
-      if (entry) openEditModal(root, entry);
+      if (entry) openEditModal(root, entry, btn as HTMLElement);
     });
   });
   root.querySelectorAll('[data-dt-del]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       const id = btn.getAttribute('data-dt-del') || '';
-      if (!window.confirm('Hapus transaksi lembur ini? Histori tetap tersimpan di Audit Log.')) return;
-      try {
-        await deleteOvertimeEntry(id);
-        showToast('Transaksi lembur dihapus.', 'ok');
-        await loadSubTab(root, false);
-      } catch (err: any) {
-        showToast(err?.message || 'Gagal menghapus data.', 'err');
-      }
+      const entry = state.dataResult?.items.find((x) => x.id === id);
+      void confirmActionModal({
+        title: 'Hapus Transaksi Lembur',
+        message: entry
+          ? 'Hapus transaksi lembur ' + entry.employeeName + ' (' + formatShortDateId(entry.overtimeDate) + ' · ' + formatHours(entry.hours) + ' jam)?'
+          : 'Hapus transaksi lembur ini?',
+        impact: 'Transaksi dinonaktifkan dari rekap & total pembayaran. Histori perubahan tetap tersimpan di Audit Log.',
+        impactTone: 'warn',
+        confirmLabel: 'Ya, Hapus',
+        danger: true,
+        onConfirm: async () => {
+          await deleteOvertimeEntry(id);
+          showToast('Transaksi lembur dihapus.', 'ok');
+          await loadSubTab(root, false);
+        },
+      });
     });
   });
 }
@@ -1887,15 +1895,19 @@ function bindTarifPage(root: HTMLElement): void {
       showToast(err?.message || 'Gagal menyimpan tarif.', 'err');
     }
   });
-  document.getElementById('ot-recalc-all-btn')?.addEventListener('click', async () => {
-    if (!window.confirm('Backup & hitung ulang SELURUH transaksi lembur yang tersimpan dengan tarif aktif (interval 30 menit, sisa < 30 menit tidak dihitung)?')) return;
-    try {
-      const r = await recalculateAllOvertimeEntries('Recalculation manual oleh Super Admin.');
-      showToast(`Selesai: ${r.updatedCount}/${r.totalChecked} transaksi diperbarui (Total ${formatRupiah(r.oldGrandTotal)} → ${formatRupiah(r.newGrandTotal)}).`, 'ok');
-      await loadSubTab(root, false);
-    } catch (err: any) {
-      showToast(err?.message || 'Gagal melakukan recalculation.', 'err');
-    }
+  document.getElementById('ot-recalc-all-btn')?.addEventListener('click', () => {
+    void confirmActionModal({
+      title: 'Hitung Ulang Seluruh Transaksi Lembur',
+      message: 'Backup & hitung ulang SELURUH transaksi lembur yang tersimpan dengan tarif aktif (interval 30 menit, sisa < 30 menit tidak dihitung)?',
+      impact: 'Seluruh nominal transaksi lembur, rekap karyawan, dan laporan bulanan akan diperbarui sesuai tarif aktif. Backup histori disimpan otomatis sebelum recalculation.',
+      impactTone: 'warn',
+      confirmLabel: 'Konfirmasi Hitung Ulang',
+      onConfirm: async () => {
+        const r = await recalculateAllOvertimeEntries('Recalculation manual oleh Super Admin.');
+        showToast(`Selesai: ${r.updatedCount}/${r.totalChecked} transaksi diperbarui (Total ${formatRupiah(r.oldGrandTotal)} → ${formatRupiah(r.newGrandTotal)}).`, 'ok');
+        await loadSubTab(root, false);
+      },
+    });
   });
   document.getElementById('ot-tarif-manage-emp')?.addEventListener('click', () => {
     void openMasterEmployeesModal(root);
@@ -1960,51 +1972,69 @@ function openDetailModal(e: OvertimeEntryDTO): void {
   );
 }
 
-function openEditModal(root: HTMLElement, entry: OvertimeEntryDTO): void {
+function openEditModal(root: HTMLElement, entry: OvertimeEntryDTO, triggerEl?: HTMLElement | null): void {
   const rate = state.access?.hourlyRate ?? DEFAULT_OVERTIME_RATE;
   const halfRate = state.access?.halfHourRate ?? DEFAULT_OVERTIME_HALF_HOUR_RATE;
   const initBd = describeOvertimeRateBreakdown(entry.hours, rate, halfRate);
-  const modal = openModal(
-    `<div class="ot-modal-head"><h3>Edit Lembur — ${esc(entry.employeeName)}</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
+  const mounted = mountInlineContainer({
+    anchor: triggerEl || root.querySelector('.ot-panel') || root,
+    fallbackContainer: root,
+    groupScope: root,
+    panelKey: 'ot-edit-' + entry.id,
+    mode: triggerEl?.closest('tr') ? 'table-row' : 'block',
+    toggleIfOpen: true,
+  });
+  if (!mounted) return;
+  const modal = mounted.panel;
+  const closeInline = mounted.close;
+  modal.innerHTML =
+    `<div class="app-inline-head"><div><h4 class="app-inline-title">Edit Lembur — ${esc(entry.employeeName)}</h4><p class="app-inline-sub">ID: <span class="mono">${esc(entry.employeeId)}</span> · Tim ${esc(entry.team)} · Tarif standar: <strong>${esc(formatRupiah(rate))}/jam · ${esc(formatRupiah(halfRate))}/30 mnt</strong></p></div><button type="button" class="ot-btn ot-btn-sm" data-ot-close>Tutup</button></div>
      <form id="ot-edit-form">
-       <div class="ot-modal-body">
-         <div class="muted" style="font-size:12px">ID: <span class="mono">${esc(entry.employeeId)}</span> · Tim ${esc(entry.team)} · Tarif standar: <strong>${esc(formatRupiah(rate))}/jam · ${esc(formatRupiah(halfRate))}/30 mnt</strong></div>
-         <div class="ot-form-grid-2">
-           <div class="ot-field"><label>Tanggal</label><input type="date" class="ot-input" id="ot-ed-date" value="${esc(entry.overtimeDate)}" required /></div>
-           <div class="ot-field"><label>Jam Lembur</label><input type="text" inputmode="decimal" class="ot-input num" id="ot-ed-hrs" value="${esc(String(entry.hours))}" required /></div>
-         </div>
+       <div class="ot-form-grid-2">
+         <div class="ot-field"><label>Tanggal</label><input type="date" class="ot-input" id="ot-ed-date" value="${esc(entry.overtimeDate)}" required /></div>
+         <div class="ot-field"><label>Jam Lembur</label><input type="text" inputmode="decimal" class="ot-input num" id="ot-ed-hrs" value="${esc(String(entry.hours))}" required /></div>
+       </div>
+       <div class="ot-form-grid-2" style="margin-top:8px">
          <div class="ot-field"><label>Deskripsi Pekerjaan</label><input type="text" class="ot-input" id="ot-ed-act" value="${esc(entry.activity)}" required /></div>
          <div class="ot-field"><label>Catatan</label><input type="text" class="ot-input" id="ot-ed-notes" value="${esc(entry.notes)}" /></div>
-         <div class="ot-total-banner" style="padding:10px 12px">
-           <div>
-             <div style="font-size:12.5px;color:var(--text-subtle)">Nominal setelah perubahan</div>
-             <div style="font-size:11px;color:var(--text-subtle)" id="ot-ed-bd">${esc(initBd.label)}</div>
-           </div>
-           <strong class="num" id="ot-ed-prev">${esc(formatRupiah(initBd.totalAmount))}</strong>
+       </div>
+       <div class="ot-total-banner" style="padding:10px 12px;margin-top:10px">
+         <div>
+           <div style="font-size:12.5px;color:var(--text-subtle)">Nominal setelah perubahan</div>
+           <div style="font-size:11px;color:var(--text-subtle)" id="ot-ed-bd">${esc(initBd.label)}</div>
          </div>
+         <strong class="num" id="ot-ed-prev">${esc(formatRupiah(initBd.totalAmount))}</strong>
        </div>
-       <div class="ot-modal-foot">
+       <div class="app-inline-actions">
          <button type="button" class="ot-btn" data-ot-close>Batal</button>
-         <button type="submit" class="ot-btn ot-btn-primary">Simpan</button>
+         <button type="submit" class="ot-btn ot-btn-primary" id="ot-ed-submit">Simpan Perubahan</button>
        </div>
-     </form>`
-  );
+     </form>`;
+  modal.querySelectorAll('[data-ot-close]').forEach((b) => b.addEventListener('click', () => closeInline()));
   const hrsInp = modal.querySelector('#ot-ed-hrs') as HTMLInputElement;
   const prev = modal.querySelector('#ot-ed-prev') as HTMLElement;
   const bdEl = modal.querySelector('#ot-ed-bd') as HTMLElement;
+  const submitBtn = modal.querySelector('#ot-ed-submit') as HTMLButtonElement;
+  setTimeout(() => { hrsInp.focus(); hrsInp.select(); }, 20);
   hrsInp.addEventListener('input', () => {
     const h = roundHours(hrsInp.value);
     const bd = describeOvertimeRateBreakdown(h, rate, halfRate);
     prev.textContent = formatRupiah(!Number.isFinite(h) || h <= 0 ? 0 : bd.totalAmount);
     bdEl.textContent = bd.label;
   });
+  let busy = false;
   modal.querySelector('#ot-edit-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (busy) return;
     const h = roundHours(hrsInp.value);
     if (!Number.isFinite(h) || h <= 0 || h > 24) {
       showToast('Jumlah jam lembur harus 0,1 - 24 jam.', 'warn');
+      hrsInp.focus();
       return;
     }
+    busy = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Menyimpan…';
     try {
       await updateOvertimeEntry(entry.id, {
         overtimeDate: (modal.querySelector('#ot-ed-date') as HTMLInputElement).value,
@@ -2012,10 +2042,13 @@ function openEditModal(root: HTMLElement, entry: OvertimeEntryDTO): void {
         activity: (modal.querySelector('#ot-ed-act') as HTMLInputElement).value.trim(),
         notes: (modal.querySelector('#ot-ed-notes') as HTMLInputElement).value.trim(),
       });
-      closeModal();
+      closeInline();
       showToast('Transaksi lembur diperbarui.', 'ok');
       await loadSubTab(root, false);
     } catch (err: any) {
+      busy = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Simpan Perubahan';
       showToast(err?.message || 'Gagal memperbarui data.', 'err');
     }
   });
@@ -2030,53 +2063,59 @@ async function openMasterEmployeesModal(root: HTMLElement): Promise<void> {
     return;
   }
   const renderList = () => {
-    const modal = openModal(
-      `<div class="ot-modal-head"><h3>Master Karyawan (Tim A / B / C)</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
-       <div class="ot-modal-body">
-         <div class="ot-btn-group" style="justify-content:space-between">
-           <span class="muted" style="font-size:12px">Pindah tim tidak menghapus histori lembur sebelumnya.</span>
-           <div class="ot-btn-group">
-             <button type="button" class="ot-btn ot-btn-sm" id="ot-me-import">Import TSV/CSV</button>
-             <button type="button" class="ot-btn ot-btn-sm ot-btn-primary" id="ot-me-add">+ Tambah</button>
-           </div>
-         </div>
-         <div class="ot-table-wrap">
-           <table class="ot-table">
-             <thead><tr><th>ID</th><th>Nama</th><th>Tim</th><th>Jabatan</th><th>Site</th><th>Status</th><th>Aksi</th></tr></thead>
-             <tbody>
-               ${
-                 list.length
-                   ? list
-                       .map(
-                         (e) => `<tr>
-                           <td class="mono">${esc(e.employeeId)}</td>
-                           <td><strong>${esc(e.fullName)}</strong></td>
-                           <td>${teamTag(e.team)}</td>
-                           <td>${esc(e.position || '-')}</td>
-                           <td>${esc(e.site || '-')}</td>
-                           <td><span class="ot-status-badge ${e.status === 'active' ? 'ot-status-ok' : 'ot-status-neutral'}">${e.status === 'active' ? 'Aktif' : 'Nonaktif'}</span></td>
-                           <td style="white-space:nowrap">
-                             <div class="ot-btn-group">
-                               <button type="button" class="ot-btn ot-btn-sm" data-me-edit="${esc(e.id)}">Edit</button>
-                               ${
-                                 e.status === 'active'
-                                   ? `<button type="button" class="ot-btn ot-btn-sm ot-btn-danger" data-me-deact="${esc(e.id)}">Nonaktif</button>`
-                                   : `<button type="button" class="ot-btn ot-btn-sm" data-me-act="${esc(e.id)}">Aktifkan</button>`
-                               }
-                             </div>
-                           </td>
-                         </tr>`
-                       )
-                       .join('')
-                   : `<tr><td colspan="7" style="text-align:center;padding:18px" class="muted">Belum ada karyawan.</td></tr>`
-               }
-             </tbody>
-           </table>
-         </div>
-       </div>`,
-      true
-    );
+    const mounted = mountInlineContainer({
+      anchor: root.querySelector('.ot-content') || root,
+      fallbackContainer: root,
+      groupScope: root,
+      panelKey: 'ot-master-employees',
+      mode: 'block',
+      toggleIfOpen: false,
+    });
+    if (!mounted) return;
+    const modal = mounted.panel;
+    const closeInline = mounted.close;
+    modal.innerHTML =
+      `<div class="app-inline-head"><div><h3 class="app-inline-title">Master Karyawan (Tim A / B / C)</h3><p class="app-inline-sub">Pindah tim tidak menghapus histori lembur sebelumnya.</p></div><button type="button" class="ot-btn ot-btn-sm" data-ot-close>Tutup</button></div>
+       <div class="ot-btn-group" style="justify-content:flex-end;margin-bottom:10px">
+         <button type="button" class="ot-btn ot-btn-sm" id="ot-me-import">Import TSV/CSV</button>
+         <button type="button" class="ot-btn ot-btn-sm ot-btn-primary" id="ot-me-add">+ Tambah Karyawan</button>
+       </div>
+       <div id="ot-me-subform"></div>
+       <div class="ot-table-wrap" style="max-height:360px">
+         <table class="ot-table">
+           <thead><tr><th>ID</th><th>Nama</th><th>Tim</th><th>Jabatan</th><th>Site</th><th>Status</th><th>Aksi</th></tr></thead>
+           <tbody>
+             ${
+               list.length
+                 ? list
+                     .map(
+                       (e) => `<tr>
+                         <td class="mono">${esc(e.employeeId)}</td>
+                         <td><strong>${esc(e.fullName)}</strong></td>
+                         <td>${teamTag(e.team)}</td>
+                         <td>${esc(e.position || '-')}</td>
+                         <td>${esc(e.site || '-')}</td>
+                         <td><span class="ot-status-badge ${e.status === 'active' ? 'ot-status-ok' : 'ot-status-neutral'}">${e.status === 'active' ? 'Aktif' : 'Nonaktif'}</span></td>
+                         <td style="white-space:nowrap">
+                           <div class="ot-btn-group">
+                             <button type="button" class="ot-btn ot-btn-sm" data-me-edit="${esc(e.id)}">Edit</button>
+                             ${
+                               e.status === 'active'
+                                 ? `<button type="button" class="ot-btn ot-btn-sm ot-btn-danger" data-me-deact="${esc(e.id)}">Nonaktif</button>`
+                                 : `<button type="button" class="ot-btn ot-btn-sm" data-me-act="${esc(e.id)}">Aktifkan</button>`
+                             }
+                           </div>
+                         </td>
+                       </tr>`
+                     )
+                     .join('')
+                 : `<tr><td colspan="7" style="text-align:center;padding:18px" class="muted">Belum ada karyawan.</td></tr>`
+             }
+           </tbody>
+         </table>
+       </div>`;
 
+    modal.querySelectorAll('[data-ot-close]').forEach((b) => b.addEventListener('click', () => closeInline()));
     modal.querySelector('#ot-me-add')?.addEventListener('click', () => openEmployeeFormModal(root, null));
     modal.querySelector('#ot-me-import')?.addEventListener('click', () => openImportEmployeesModal(root));
     modal.querySelectorAll('[data-me-edit]').forEach((b) => {
@@ -2116,30 +2155,43 @@ async function openMasterEmployeesModal(root: HTMLElement): Promise<void> {
 }
 
 function openEmployeeFormModal(root: HTMLElement, emp: EmployeeDTO | null): void {
-  const modal = openModal(
-    `<div class="ot-modal-head"><h3>${emp ? 'Edit / Pindah Tim Karyawan' : 'Tambah Karyawan Baru'}</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
+  const host = root.querySelector<HTMLElement>('#ot-me-subform') || root.querySelector<HTMLElement>('.ot-content') || root;
+  const mounted = mountInlineContainer({
+    anchor: host,
+    fallbackContainer: root,
+    groupScope: host,
+    panelKey: 'ot-emp-form-' + (emp?.id || 'new'),
+    mode: 'block',
+    toggleIfOpen: false,
+  });
+  if (!mounted) return;
+  const modal = mounted.panel;
+  const closeInline = mounted.close;
+  modal.innerHTML =
+    `<div class="app-inline-head"><h4 class="app-inline-title">${emp ? 'Edit / Pindah Tim Karyawan' : 'Tambah Karyawan Baru'}</h4><button type="button" class="ot-btn ot-btn-sm" data-ot-close>Tutup</button></div>
      <form id="ot-emp-form">
-       <div class="ot-modal-body">
-         <div class="ot-form-grid-2">
-           <div class="ot-field"><label>Employee ID ${emp ? '' : '<span class="muted">(opsional)</span>'}</label><input type="text" class="ot-input mono" id="ot-ef-id" value="${esc(emp?.employeeId || '')}" ${emp ? 'required' : ''} placeholder="${emp ? '80000637' : 'Kosongkan untuk otomatis TEMP-001'}" /></div>
-           <div class="ot-field"><label>Tim</label><select class="ot-select" id="ot-ef-team">
-             ${OVERTIME_TEAMS.map((t) => `<option value="${t}"${(emp?.team || 'A') === t ? ' selected' : ''}>Tim ${t}</option>`).join('')}
-           </select></div>
-         </div>
-         <div class="ot-field"><label>Nama Lengkap</label><input type="text" class="ot-input" id="ot-ef-name" value="${esc(emp?.fullName || '')}" required /></div>
-         <div class="ot-form-grid-2">
-           <div class="ot-field"><label>Jabatan</label><input type="text" class="ot-input" id="ot-ef-pos" value="${esc(emp?.position || '')}" placeholder="Picker / Packer" /></div>
-           <div class="ot-field"><label>Site</label><input type="text" class="ot-input" id="ot-ef-site" value="${esc(emp?.site || '')}" placeholder="GP1 / GB1" /></div>
-         </div>
+       <div class="ot-form-grid-2">
+         <div class="ot-field"><label>Employee ID ${emp ? '' : '<span class="muted">(opsional)</span>'}</label><input type="text" class="ot-input mono" id="ot-ef-id" value="${esc(emp?.employeeId || '')}" ${emp ? 'required' : ''} placeholder="${emp ? '80000637' : 'Kosongkan untuk otomatis TEMP-001'}" /></div>
+         <div class="ot-field"><label>Tim</label><select class="ot-select" id="ot-ef-team">
+           ${OVERTIME_TEAMS.map((t) => `<option value="${t}"${(emp?.team || 'A') === t ? ' selected' : ''}>Tim ${t}</option>`).join('')}
+         </select></div>
        </div>
-       <div class="ot-modal-foot">
+       <div class="ot-field" style="margin-top:8px"><label>Nama Lengkap</label><input type="text" class="ot-input" id="ot-ef-name" value="${esc(emp?.fullName || '')}" required /></div>
+       <div class="ot-form-grid-2" style="margin-top:8px">
+         <div class="ot-field"><label>Jabatan</label><input type="text" class="ot-input" id="ot-ef-pos" value="${esc(emp?.position || '')}" placeholder="Picker / Packer" /></div>
+         <div class="ot-field"><label>Site</label><input type="text" class="ot-input" id="ot-ef-site" value="${esc(emp?.site || '')}" placeholder="GP1 / GB1" /></div>
+       </div>
+       <div class="app-inline-actions">
          <button type="button" class="ot-btn" data-ot-close>Batal</button>
-         <button type="submit" class="ot-btn ot-btn-primary">Simpan</button>
+         <button type="submit" class="ot-btn ot-btn-primary" id="ot-ef-submit">Simpan</button>
        </div>
-     </form>`
-  );
+     </form>`;
+  modal.querySelectorAll('[data-ot-close]').forEach((b) => b.addEventListener('click', () => closeInline()));
+  setTimeout(() => (modal.querySelector('#ot-ef-name') as HTMLInputElement | null)?.focus(), 20);
+  let busy = false;
   modal.querySelector('#ot-emp-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (busy) return;
     const rawId = (modal.querySelector('#ot-ef-id') as HTMLInputElement).value.trim();
     const isPlaceholder = !rawId || /^[-–—_./\s]+$/.test(rawId);
     if (emp && isPlaceholder) {
@@ -2154,6 +2206,10 @@ function openEmployeeFormModal(root: HTMLElement, emp: EmployeeDTO | null): void
       site: (modal.querySelector('#ot-ef-site') as HTMLInputElement).value.trim(),
       team: (modal.querySelector('#ot-ef-team') as HTMLSelectElement).value as OvertimeTeam,
     };
+    const btn = modal.querySelector('#ot-ef-submit') as HTMLButtonElement;
+    busy = true;
+    btn.disabled = true;
+    btn.textContent = 'Menyimpan…';
     try {
       if (emp) {
         await updateOvertimeEmployee(emp.id, payload);
@@ -2166,24 +2222,40 @@ function openEmployeeFormModal(root: HTMLElement, emp: EmployeeDTO | null): void
       await openMasterEmployeesModal(root);
       void loadSubTab(root, true);
     } catch (err: any) {
+      busy = false;
+      btn.disabled = false;
+      btn.textContent = 'Simpan';
       showToast(err?.message || 'Gagal menyimpan karyawan.', 'err');
     }
   });
 }
 
 function openImportEmployeesModal(root: HTMLElement): void {
-  const modal = openModal(
-    `<div class="ot-modal-head"><h3>Import Karyawan (TSV / CSV)</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
-     <div class="ot-modal-body">
-       <p class="muted" style="margin:0;font-size:12.5px">Urutan kolom: <strong>Employee ID, Nama, Jabatan, Site, Tim (A/B/C)</strong></p>
-       <textarea class="ot-textarea mono" id="ot-imp-area" rows="8" placeholder="EMP001&#9;Budi Santoso&#9;Picker&#9;GP1&#9;A&#10;EMP002&#9;Siti Rahma&#9;Packer&#9;GB1&#9;B"></textarea>
-     </div>
-     <div class="ot-modal-foot">
+  const host = root.querySelector<HTMLElement>('#ot-me-subform') || root.querySelector<HTMLElement>('.ot-content') || root;
+  const mounted = mountInlineContainer({
+    anchor: host,
+    fallbackContainer: root,
+    groupScope: host,
+    panelKey: 'ot-emp-import',
+    mode: 'block',
+    toggleIfOpen: false,
+  });
+  if (!mounted) return;
+  const modal = mounted.panel;
+  const closeInline = mounted.close;
+  modal.innerHTML =
+    `<div class="app-inline-head"><h4 class="app-inline-title">Import Karyawan (TSV / CSV)</h4><button type="button" class="ot-btn ot-btn-sm" data-ot-close>Tutup</button></div>
+     <p class="muted" style="margin:0 0 8px;font-size:12.5px">Urutan kolom: <strong>Employee ID, Nama, Jabatan, Site, Tim (A/B/C)</strong></p>
+     <textarea class="ot-textarea mono" id="ot-imp-area" rows="6" placeholder="EMP001&#9;Budi Santoso&#9;Picker&#9;GP1&#9;A&#10;EMP002&#9;Siti Rahma&#9;Packer&#9;GB1&#9;B"></textarea>
+     <div class="app-inline-actions">
        <button type="button" class="ot-btn" data-ot-close>Batal</button>
        <button type="button" class="ot-btn ot-btn-primary" id="ot-imp-go">Import</button>
-     </div>`
-  );
+     </div>`;
+  modal.querySelectorAll('[data-ot-close]').forEach((b) => b.addEventListener('click', () => closeInline()));
+  setTimeout(() => (modal.querySelector('#ot-imp-area') as HTMLTextAreaElement | null)?.focus(), 20);
+  let busy = false;
   modal.querySelector('#ot-imp-go')?.addEventListener('click', async () => {
+    if (busy) return;
     const raw = (modal.querySelector('#ot-imp-area') as HTMLTextAreaElement).value.trim();
     if (!raw) return;
     const rows = raw
@@ -2201,6 +2273,10 @@ function openImportEmployeesModal(root: HTMLElement): void {
       showToast('Tidak ada baris valid.', 'warn');
       return;
     }
+    const btn = modal.querySelector('#ot-imp-go') as HTMLButtonElement;
+    busy = true;
+    btn.disabled = true;
+    btn.textContent = 'Mengimpor…';
     try {
       const res = await importOvertimeEmployees(rows);
       showToast(`Import selesai: ${res.inserted} baru, ${res.updated} diperbarui, ${res.skipped} dilewati.`, 'ok');
@@ -2208,6 +2284,9 @@ function openImportEmployeesModal(root: HTMLElement): void {
       await openMasterEmployeesModal(root);
       void loadSubTab(root, true);
     } catch (err: any) {
+      busy = false;
+      btn.disabled = false;
+      btn.textContent = 'Import';
       showToast(err?.message || 'Gagal import karyawan.', 'err');
     }
   });

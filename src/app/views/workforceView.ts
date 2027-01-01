@@ -44,7 +44,7 @@ import {
   type WorkforceDashboardDTO,
 } from '../services/workforceApi.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { showToast } from '../ui/feedback.ts';
+import { mountInlineContainer, openInlineFormPanel, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { esc } from '../utils/format.ts';
 import './overtimeView.css';
@@ -602,17 +602,33 @@ function bindSp(root: HTMLElement): void {
     });
   });
   root.querySelectorAll('[data-wf-sp-cancel]').forEach((b) => {
-    b.addEventListener('click', async () => {
+    b.addEventListener('click', () => {
       const id = b.getAttribute('data-wf-sp-cancel') || '';
-      const reason = window.prompt('Wajib isi alasan pembatalan SP:');
-      if (!reason || reason.trim().length < 3) return;
-      try {
-        await updateDiscipline(id, { status: 'CANCELLED', statusReason: reason.trim() });
-        showToast('Dokumen SP dibatalkan dan tercatat di audit log.', 'ok');
-        await loadSection(root);
-      } catch (err: any) {
-        showToast(err?.message || 'Gagal membatalkan SP.', 'err');
-      }
+      if (!id) return;
+      openInlineFormPanel({
+        anchor: b as HTMLElement,
+        fallbackContainer: root,
+        groupScope: root,
+        panelKey: 'wf-sp-cancel-' + id,
+        mode: 'table-row',
+        tone: 'danger',
+        danger: true,
+        title: 'Batalkan Dokumen Peringatan / SP',
+        impact: 'Status dokumen SP akan diubah menjadi CANCELLED dan tercatat permanen pada Audit Log.',
+        impactTone: 'warn',
+        fieldLabel: 'Alasan Pembatalan SP (wajib, min. 3 karakter)',
+        fieldType: 'textarea',
+        placeholder: 'Jelaskan alasan pembatalan SP…',
+        required: true,
+        minLength: 3,
+        maxLength: 500,
+        confirmLabel: 'Konfirmasi Batalkan SP',
+        onSubmit: async (reason) => {
+          await updateDiscipline(id, { status: 'CANCELLED', statusReason: reason });
+          showToast('Dokumen SP dibatalkan dan tercatat di audit log.', 'ok');
+          await loadSection(root);
+        },
+      });
     });
   });
 }
@@ -848,11 +864,32 @@ function bindLaporan(root: HTMLElement): void {
       try { await toggleWorkforcePeriodLock(ym, true); showToast(`Periode ${ym} dikunci.`, 'ok'); await loadSection(root); } catch (err: any) { showToast(err?.message || 'Gagal mengunci periode.', 'err'); }
     });
     root.querySelectorAll('[data-wf-unlock]').forEach((b) => {
-      b.addEventListener('click', async () => {
+      b.addEventListener('click', () => {
         const ym = b.getAttribute('data-wf-unlock') || '';
-        const reason = window.prompt(`Alasan membuka kunci periode ${ym}:`);
-        if (!reason || reason.trim().length < 3) return;
-        try { await toggleWorkforcePeriodLock(ym, false, reason.trim()); showToast(`Periode ${ym} dibuka kembali.`, 'ok'); await loadSection(root); } catch (err: any) { showToast(err?.message || 'Gagal membuka kunci.', 'err'); }
+        if (!ym) return;
+        openInlineFormPanel({
+          anchor: b as HTMLElement,
+          fallbackContainer: root,
+          groupScope: root,
+          panelKey: 'wf-unlock-' + ym,
+          mode: 'table-row',
+          tone: 'warn',
+          title: `Buka Kunci Periode ${ym}`,
+          impact: 'Membuka kunci mengizinkan perubahan data absensi/lembur pada periode ini dan tercatat di Audit Log.',
+          impactTone: 'warn',
+          fieldLabel: 'Alasan Membuka Kunci Periode (wajib, min. 3 karakter)',
+          fieldType: 'textarea',
+          placeholder: 'Jelaskan alasan membuka kunci periode…',
+          required: true,
+          minLength: 3,
+          maxLength: 500,
+          confirmLabel: 'Buka Kunci',
+          onSubmit: async (reason) => {
+            await toggleWorkforcePeriodLock(ym, false, reason);
+            showToast(`Periode ${ym} dibuka kembali.`, 'ok');
+            await loadSection(root);
+          },
+        });
       });
     });
     return;
@@ -912,14 +949,25 @@ function bindLaporan(root: HTMLElement): void {
   });
 }
 
-// === MODALS ===
+// === INLINE FORMS (ZERO INPUT POP-UP) ===
 function openAttendanceModal(root: HTMLElement, existing: AttendanceRecordDTO | null): void {
-  const modal = openWfModal(
-    `<div class="ot-modal-head"><h3>${existing ? `Koreksi Absensi — ${esc(existing.employeeName)}` : 'Input Absensi Manual'}</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
-     <form id="wf-att-form"><div class="ot-modal-body">
+  const mounted = mountInlineContainer({
+    anchor: root.querySelector('.ot-panel') || root,
+    fallbackContainer: root,
+    groupScope: root,
+    panelKey: 'wf-att-inline-' + (existing?.id || 'new'),
+    mode: 'block',
+    toggleIfOpen: true,
+  });
+  if (!mounted) return;
+  const modal = mounted.panel;
+  const closeInline = mounted.close;
+  modal.innerHTML =
+    `<div class="app-inline-head"><div><h4 class="app-inline-title">${existing ? `Koreksi Absensi — ${esc(existing.employeeName)}` : 'Input Absensi Manual'}</h4>${existing ? `<p class="app-inline-sub">Tanggal: <strong>${esc(existing.attendanceDate)}</strong> · Jadwal: ${esc(existing.scheduledIn)}-${esc(existing.scheduledOut)}</p>` : ''}</div><button type="button" class="ot-btn ot-btn-sm" data-ot-close>Tutup</button></div>
+     <form id="wf-att-form">
        ${
          existing
-           ? `<div class="muted" style="font-size:12px">Tanggal: <strong>${esc(existing.attendanceDate)}</strong> · Jadwal: ${esc(existing.scheduledIn)}-${esc(existing.scheduledOut)}</div>`
+           ? ''
            : `<div class="ot-form-grid-2">
                <div class="ot-field"><label>Tanggal</label><input type="date" class="ot-input" id="wf-afm-date" value="${esc(getCurrentWibIsoDate())}" required /></div>
                <div class="ot-field"><label>Karyawan</label><select class="ot-select" id="wf-afm-emp" required>
@@ -928,21 +976,30 @@ function openAttendanceModal(root: HTMLElement, existing: AttendanceRecordDTO | 
                </select></div>
              </div>`
        }
-       <div class="ot-form-grid-2">
+       <div class="ot-form-grid-2" style="margin-top:8px">
          <div class="ot-field"><label>Jam Masuk</label><input type="time" class="ot-input" id="wf-afm-in" value="${esc(existing?.checkInTime || '')}" /></div>
          <div class="ot-field"><label>Jam Pulang</label><input type="time" class="ot-input" id="wf-afm-out" value="${esc(existing?.checkOutTime || '')}" /></div>
        </div>
-       <div class="ot-field"><label>Status (opsional — kosongkan untuk deteksi otomatis)</label><select class="ot-select" id="wf-afm-status">
-         <option value="">Deteksi Otomatis dari Jadwal</option>
-         ${ATTENDANCE_STATUSES.map((s) => `<option value="${s}"${existing?.status === s ? ' selected' : ''}>${esc(ATTENDANCE_STATUS_META[s].label)}</option>`).join('')}
-       </select></div>
-       <div class="ot-field"><label>Catatan</label><input class="ot-input" id="wf-afm-notes" value="${esc(existing?.notes || '')}" /></div>
-       ${existing ? `<div class="ot-field"><label>Alasan Koreksi (Wajib)</label><input class="ot-input" id="wf-afm-reason" required minlength="3" placeholder="Jelaskan alasan koreksi…" /></div>` : ''}
-     </div>
-     <div class="ot-modal-foot"><button type="button" class="ot-btn" data-ot-close>Batal</button><button type="submit" class="ot-btn ot-btn-primary">Simpan</button></div></form>`
-  );
+       <div class="ot-form-grid-2" style="margin-top:8px">
+         <div class="ot-field"><label>Status (opsional — kosongkan untuk deteksi otomatis)</label><select class="ot-select" id="wf-afm-status">
+           <option value="">Deteksi Otomatis dari Jadwal</option>
+           ${ATTENDANCE_STATUSES.map((s) => `<option value="${s}"${existing?.status === s ? ' selected' : ''}>${esc(ATTENDANCE_STATUS_META[s].label)}</option>`).join('')}
+         </select></div>
+         <div class="ot-field"><label>Catatan</label><input class="ot-input" id="wf-afm-notes" value="${esc(existing?.notes || '')}" /></div>
+       </div>
+       ${existing ? `<div class="ot-field" style="margin-top:8px"><label>Alasan Koreksi (Wajib)</label><input class="ot-input" id="wf-afm-reason" required minlength="3" placeholder="Jelaskan alasan koreksi…" /></div>` : ''}
+       <div class="app-inline-actions"><button type="button" class="ot-btn" data-ot-close>Batal</button><button type="submit" class="ot-btn ot-btn-primary" id="wf-afm-submit">Simpan</button></div>
+     </form>`;
+  modal.querySelectorAll('[data-ot-close]').forEach((b) => b.addEventListener('click', () => closeInline()));
+  setTimeout(() => (modal.querySelector(existing ? '#wf-afm-in' : '#wf-afm-emp') as HTMLElement | null)?.focus(), 20);
+  let busy = false;
   modal.querySelector('#wf-att-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (busy) return;
+    const submitBtn = modal.querySelector('#wf-afm-submit') as HTMLButtonElement;
+    busy = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Menyimpan…';
     const checkInTime = (modal.querySelector('#wf-afm-in') as HTMLInputElement).value || null;
     const checkOutTime = (modal.querySelector('#wf-afm-out') as HTMLInputElement).value || null;
     const stVal = (modal.querySelector('#wf-afm-status') as HTMLSelectElement).value as AttendanceStatus | '';
@@ -962,38 +1019,64 @@ function openAttendanceModal(root: HTMLElement, existing: AttendanceRecordDTO | 
         });
         showToast('Absensi disimpan.', 'ok');
       }
-      closeWfModal();
+      closeInline();
       await loadSection(root);
-    } catch (err: any) { showToast(err?.message || 'Gagal menyimpan absensi.', 'err'); }
+    } catch (err: any) {
+      busy = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Simpan';
+      showToast(err?.message || 'Gagal menyimpan absensi.', 'err');
+    }
   });
 }
 
 function openIssueSpModal(root: HTMLElement, rec: DisciplineRecommendationDTO | null): void {
-  const modal = openWfModal(
-    `<div class="ot-modal-head"><h3>Terbitkan Peringatan / SP (Persetujuan Super Admin)</h3><button type="button" class="ot-btn ot-btn-sm" data-ot-close>✕</button></div>
-     <form id="wf-sp-form"><div class="ot-modal-body">
+  const mounted = mountInlineContainer({
+    anchor: root.querySelector('.ot-panel') || root,
+    fallbackContainer: root,
+    groupScope: root,
+    panelKey: 'wf-sp-inline-' + (rec?.employeePk || 'new'),
+    mode: 'block',
+    tone: 'warn',
+    toggleIfOpen: true,
+  });
+  if (!mounted) return;
+  const modal = mounted.panel;
+  const closeInline = mounted.close;
+  modal.innerHTML =
+    `<div class="app-inline-head"><div><h4 class="app-inline-title">Terbitkan Peringatan / SP (Persetujuan Super Admin)</h4>${rec ? `<p class="app-inline-sub"><strong>${esc(rec.employeeName)}</strong> (${esc(rec.employeeId)}) · ${esc(rec.reasonSummary)}</p>` : ''}</div><button type="button" class="ot-btn ot-btn-sm" data-ot-close>Tutup</button></div>
+     <form id="wf-sp-form">
        ${
          rec
-           ? `<div class="muted" style="font-size:12.5px"><strong>${esc(rec.employeeName)}</strong> (${esc(rec.employeeId)}) · ${esc(rec.reasonSummary)}</div>`
+           ? ''
            : `<div class="ot-field"><label>Karyawan</label><select class="ot-select" id="wf-spf-emp" required>
                <option value="">— Pilih Karyawan —</option>
                ${wfState.employees.map((e) => `<option value="${esc(e.id)}">${esc(e.fullName)} (Tim ${e.team})</option>`).join('')}
              </select></div>`
        }
-       <div class="ot-form-grid-2">
+       <div class="ot-form-grid-2" style="margin-top:8px">
          <div class="ot-field"><label>Tahapan</label><select class="ot-select" id="wf-spf-stage">
            ${DISCIPLINE_STAGES.map((st) => `<option value="${st}"${(rec?.recommendedStage || 'PERINGATAN_AWAL') === st ? ' selected' : ''}>${esc(DISCIPLINE_STAGE_META[st].label)}</option>`).join('')}
          </select></div>
          <div class="ot-field"><label>Tanggal Terbit</label><input type="date" class="ot-input" id="wf-spf-date" value="${esc(getCurrentWibIsoDate())}" required /></div>
        </div>
-       <div class="ot-field"><label>Nomor Dokumen (opsional — otomatis jika kosong)</label><input class="ot-input mono" id="wf-spf-doc" placeholder="Mis. SP1/202612/001" /></div>
-       <div class="ot-field"><label>Alasan Penerbitan (Wajib)</label><textarea class="ot-textarea" id="wf-spf-reason" rows="2" required>${esc(rec?.reasonSummary || '')}</textarea></div>
-       <div class="ot-field"><label>Bukti / Catatan Pendukung</label><input class="ot-input" id="wf-spf-ev" placeholder="Mis. Rekap absensi bulan berjalan" /></div>
-     </div>
-     <div class="ot-modal-foot"><button type="button" class="ot-btn" data-ot-close>Batal</button><button type="submit" class="ot-btn ot-btn-primary">Setujui & Terbitkan</button></div></form>`
-  );
+       <div class="ot-form-grid-2" style="margin-top:8px">
+         <div class="ot-field"><label>Nomor Dokumen (opsional — otomatis jika kosong)</label><input class="ot-input mono" id="wf-spf-doc" placeholder="Mis. SP1/202612/001" /></div>
+         <div class="ot-field"><label>Bukti / Catatan Pendukung</label><input class="ot-input" id="wf-spf-ev" placeholder="Mis. Rekap absensi bulan berjalan" /></div>
+       </div>
+       <div class="ot-field" style="margin-top:8px"><label>Alasan Penerbitan (Wajib)</label><textarea class="ot-textarea" id="wf-spf-reason" rows="2" required>${esc(rec?.reasonSummary || '')}</textarea></div>
+       <div class="app-inline-actions"><button type="button" class="ot-btn" data-ot-close>Batal</button><button type="submit" class="ot-btn ot-btn-primary" id="wf-spf-submit">Setujui &amp; Terbitkan</button></div>
+     </form>`;
+  modal.querySelectorAll('[data-ot-close]').forEach((b) => b.addEventListener('click', () => closeInline()));
+  setTimeout(() => (modal.querySelector(rec ? '#wf-spf-reason' : '#wf-spf-emp') as HTMLElement | null)?.focus(), 20);
+  let busy = false;
   modal.querySelector('#wf-sp-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (busy) return;
+    const submitBtn = modal.querySelector('#wf-spf-submit') as HTMLButtonElement;
+    busy = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Menerbitkan…';
     try {
       await issueDiscipline({
         employeePk: rec ? rec.employeePk : (modal.querySelector('#wf-spf-emp') as HTMLSelectElement).value,
@@ -1004,10 +1087,15 @@ function openIssueSpModal(root: HTMLElement, rec: DisciplineRecommendationDTO | 
         reason: (modal.querySelector('#wf-spf-reason') as HTMLTextAreaElement).value.trim(),
         evidenceNote: (modal.querySelector('#wf-spf-ev') as HTMLInputElement).value.trim(),
       });
-      closeWfModal();
+      closeInline();
       showToast('Dokumen peringatan / SP diterbitkan.', 'ok');
       await loadSection(root);
-    } catch (err: any) { showToast(err?.message || 'Gagal menerbitkan SP.', 'err'); }
+    } catch (err: any) {
+      busy = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Setujui & Terbitkan';
+      showToast(err?.message || 'Gagal menerbitkan SP.', 'err');
+    }
   });
 }
 

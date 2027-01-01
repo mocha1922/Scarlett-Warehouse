@@ -6,6 +6,7 @@ import {
   normalizeSupplierName,
   normalizeSuratJalanRecord,
   normalizeVehiclePlate,
+  plateCompareKey,
   validateSuratJalanHeader,
   type SuratJalanRecord,
 } from './suratJalan.ts';
@@ -22,6 +23,23 @@ export type SjDocumentStatus =
   | 'MENUNGGU'
   | 'PERLU_PEMERIKSAAN';
 export type PoMatchStatus = 'BELUM' | 'PARSIAL' | 'COCOK' | 'SELISIH';
+export type SjReadinessCategory =
+  | 'SIAP_DONE'
+  | 'SIAP_DONE_SELISIH'
+  | 'PERLU_PEMERIKSAAN'
+  | 'DATA_BELUM_LENGKAP'
+  | 'BELUM_LENGKAP'
+  | 'SELESAI';
+
+function dayDiffAbsIso(isoA: string, isoB: string): number {
+  const a = parseDate(isoA);
+  const b = parseDate(isoB);
+  if (!a || !b) return 9999;
+  const msA = Date.parse(a + 'T00:00:00Z');
+  const msB = Date.parse(b + 'T00:00:00Z');
+  if (!Number.isFinite(msA) || !Number.isFinite(msB)) return 9999;
+  return Math.round(Math.abs(msA - msB) / 86400000);
+}
 
 export interface VehicleArrivalLineProgress {
   line: SuratJalanRecord;
@@ -105,6 +123,13 @@ export interface VehicleArrivalSjGroup {
   sjCompletedAt?: string;
   sjCompletedBy?: string;
   sjCompletionSnapshot?: Record<string, unknown>;
+  isAutoDraft: boolean;
+  draftStatus: 'DRAFT_AUTO' | 'DATA_BELUM_LENGKAP' | 'MANUAL' | '';
+  dataIncomplete: boolean;
+  missingFields: string[];
+  readinessCategory: SjReadinessCategory;
+  readinessLabel: string;
+  readinessBadgeCls: string;
   pos: VehicleArrivalPoGroup[];
 }
 
@@ -149,6 +174,11 @@ export interface VehicleArrivalSummary {
   sjStatusCounts: ArrivalSjStatusCounts;
   hasForceCompleted: boolean;
   hasVarianceCompleted: boolean;
+  hasAutoDraft: boolean;
+  hasDataIncomplete: boolean;
+  readinessCategory: SjReadinessCategory;
+  readinessLabel: string;
+  readinessBadgeCls: string;
   canEdit: boolean;
   canSubmitAllDone: boolean;
   readySjDocKeys: string[];
@@ -337,14 +367,15 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
   const linesByDocSku = new Map<string, LineEntry[]>();
   const linesByArrival = new Map<string, LineEntry[]>();
   const arrivalKeyByDocKey = new Map<string, Set<string>>();
-  const arrivalMetaByKey = new Map<string, { tgl: string; plate: string }>();
+  const arrivalMetaByKey = new Map<string, { tgl: string; plate: string; plateKey: string }>();
   const arrivalKeysByPlate = new Map<string, string[]>();
 
   for (const line of activeRegister) {
     const sjNumber = getLineSjNumber(line);
     const poNumber = getLinePoNumber(line) || sjNumber;
     const skuKey = normSku(line.sku || line.barcode);
-    if (!sjNumber || !skuKey || !(Number(line.qty) > 0)) continue;
+    const isDraftIncomplete = line.dataIncomplete === true || line.isAutoDraft === true;
+    if (!sjNumber || !skuKey || (!(Number(line.qty) > 0) && !isDraftIncomplete)) continue;
     const arrivalKey = getArrivalGroupKey(line);
     const docKey = datedKey({ noDoc: sjNumber, tgl: line.tgl });
     const entry: LineEntry = {
@@ -369,12 +400,13 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
 
     if (!arrivalMetaByKey.has(arrivalKey)) {
       const normPlate = normalizeVehiclePlate(line.vehicle_plate_number || line.noPlat || '');
+      const plateKey = plateCompareKey(normPlate);
       const normTgl = parseDate(line.tgl) || String(line.tgl || '').trim();
-      arrivalMetaByKey.set(arrivalKey, { tgl: normTgl, plate: normPlate });
-      if (normPlate) {
-        const pk = arrivalKeysByPlate.get(normPlate) || [];
+      arrivalMetaByKey.set(arrivalKey, { tgl: normTgl, plate: normPlate, plateKey });
+      if (plateKey) {
+        const pk = arrivalKeysByPlate.get(plateKey) || [];
         pk.push(arrivalKey);
-        arrivalKeysByPlate.set(normPlate, pk);
+        arrivalKeysByPlate.set(plateKey, pk);
       }
     }
 
@@ -485,15 +517,15 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     const candidates = dsKey ? linesByDocSku.get(dsKey) : undefined;
     if (candidates && candidates.length > 0) {
       const rPo = normalizeDocRef(r?.poNumber || (r?.po_delivery_number && r?.po_delivery_number !== r?.noDoc ? r?.po_delivery_number : ''));
-      const rPlate = normalizeVehiclePlate(r?.vehicle_plate_number || r?.noPlat || '');
+      const rPlateKey = plateCompareKey(r?.vehicle_plate_number || r?.noPlat || '');
       let pool = candidates;
       if (rPo) {
         const byPo = pool.filter((c) => c.poNumber === rPo);
         if (byPo.length) pool = byPo;
       }
       const distinctArrivalsInPool = new Set(pool.map((c) => c.arrivalKey));
-      if (distinctArrivalsInPool.size > 1 && rPlate) {
-        const byPlate = pool.filter((c) => arrivalMetaByKey.get(c.arrivalKey)?.plate === rPlate);
+      if (distinctArrivalsInPool.size > 1 && rPlateKey) {
+        const byPlate = pool.filter((c) => arrivalMetaByKey.get(c.arrivalKey)?.plateKey === rPlateKey);
         if (byPlate.length) pool = byPlate;
       }
       const remainingArrivals = new Set(pool.map((c) => c.arrivalKey));
@@ -513,10 +545,18 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     if (recDocKey && arrivalKeyByDocKey.has(recDocKey)) {
       const arrKeys = [...arrivalKeyByDocKey.get(recDocKey)!];
       if (arrKeys.length === 1) {
-        const list = unmatchedByArrival.get(arrKeys[0]) || [];
-        list.push(r);
-        unmatchedByArrival.set(arrKeys[0], list);
-        if (rid) usedReceiptIds.add(rid);
+        const onlyArr = arrKeys[0];
+        const arrMeta = arrivalMetaByKey.get(onlyArr);
+        const recTgl = parseDate(r?.tgl) || String(r?.tgl || '').trim();
+        const recPlateKey = plateCompareKey(r?.vehicle_plate_number || r?.noPlat || '');
+        const dateOk = !arrMeta?.tgl || !recTgl || dayDiffAbsIso(arrMeta.tgl, recTgl) <= 1;
+        const plateOk = !arrMeta?.plateKey || !recPlateKey || arrMeta.plateKey === recPlateKey;
+        if (dateOk && plateOk) {
+          const list = unmatchedByArrival.get(onlyArr) || [];
+          list.push(r);
+          unmatchedByArrival.set(onlyArr, list);
+          if (rid) usedReceiptIds.add(rid);
+        }
       }
     } else if (!recDocKey) {
       plateFallbackReceipts.push(r);
@@ -529,46 +569,49 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     if (!arrEntries.length) return false;
     return arrEntries.every((e) => {
       if (e.line.forceCompleted === true || e.line.sjCompleted === true) return true;
+      if (e.line.dataIncomplete === true || !(Number(e.line.qty || 0) > 0)) return false;
       return e.receipts.length > 0 && e.receivedQty === Number(e.line.qty || 0) && e.receipts.every(isMasukAncanthoDone);
     });
   };
 
   // Priority 4: plate-based matching for Stockkeeper manual Barang Masuk (with Nomor Plat, without No. Dokumen).
-  // STRICT ISOLATION RULES: never match across dates, closed arrivals, >1 open arrival, or >1 SJ for the same SKU.
+  // Space-insensitive plate comparison + SKU-unique strict matching across same-date open arrivals.
   for (const r of plateFallbackReceipts) {
     const rid = String(r?.id || '');
     if (rid && usedReceiptIds.has(rid)) continue;
     if (isMasukAncanthoDone(r)) continue;
-    const rPlate = normalizeVehiclePlate(r?.vehicle_plate_number || r?.noPlat || '');
+    const rPlateKey = plateCompareKey(r?.vehicle_plate_number || r?.noPlat || '');
     const skuKey = normSku(r?.sku || r?.barcode);
-    if (!rPlate || !skuKey) continue;
+    if (!rPlateKey || !skuKey) continue;
 
-    let matchedArrKey = '';
-    const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
+    const candidateArrKeys = arrivalKeysByPlate.get(rPlateKey) || [];
     const rTgl = parseDate(r?.tgl) || String(r?.tgl || '').trim();
     const sameDateOpenKeys = candidateArrKeys.filter(
       (k) => arrivalMetaByKey.get(k)?.tgl === rTgl && !isArrivalAlreadyClosed(k)
     );
-    if (sameDateOpenKeys.length === 1) {
-      matchedArrKey = sameDateOpenKeys[0];
-    } else if (sameDateOpenKeys.length > 1) {
-      for (const ak of sameDateOpenKeys) markArrivalAmbiguous(ak);
-    }
-    if (!matchedArrKey) continue;
+    if (!sameDateOpenKeys.length) continue;
 
-    const arrEntries = linesByArrival.get(matchedArrKey) || [];
-    const skuLines = arrEntries.filter((e) => e.skuKey === skuKey);
+    const skuLines: LineEntry[] = [];
+    for (const ak of sameDateOpenKeys) {
+      for (const e of linesByArrival.get(ak) || []) {
+        if (e.skuKey === skuKey) skuLines.push(e);
+      }
+    }
     if (!skuLines.length) {
-      const list = unmatchedByArrival.get(matchedArrKey) || [];
-      list.push(r);
-      unmatchedByArrival.set(matchedArrKey, list);
-      if (rid) usedReceiptIds.add(rid);
+      if (sameDateOpenKeys.length === 1) {
+        const onlyArr = sameDateOpenKeys[0];
+        const list = unmatchedByArrival.get(onlyArr) || [];
+        list.push(r);
+        unmatchedByArrival.set(onlyArr, list);
+        if (rid) usedReceiptIds.add(rid);
+      }
       continue;
     }
 
-    const distinctSjsForSku = new Set(skuLines.map((e) => e.sjNumber));
-    if (distinctSjsForSku.size > 1) {
-      markArrivalAmbiguous(matchedArrKey);
+    const distinctTargets = new Set(skuLines.map((e) => `${e.arrivalKey}::${e.sjNumber}`));
+    if (distinctTargets.size > 1) {
+      const targetArrs = new Set(skuLines.map((e) => e.arrivalKey));
+      for (const ak of targetArrs) markArrivalAmbiguous(ak);
       continue;
     }
 
@@ -774,13 +817,27 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       const supplierConflict = sjSuppliers.size > 1;
       const sjForceCompleted = sjEntries.length > 0 && sjEntries.every((e) => e.line.forceCompleted === true);
       const sjMarkedCompleted = sjEntries.length > 0 && sjEntries.every((e) => e.line.sjCompleted === true);
+      const sjIsAutoDraft = sjEntries.some((e) => e.line.isAutoDraft === true);
+      const sjDataIncomplete = sjEntries.some((e) => e.line.dataIncomplete === true || Number(e.line.qty || 0) <= 0);
+      const sjMissingSet = new Set<string>();
+      for (const e of sjEntries) {
+        if (Array.isArray(e.line.missingFields)) {
+          for (const f of e.line.missingFields) if (f) sjMissingSet.add(f);
+        }
+        if (Number(e.line.qty || 0) <= 0) sjMissingSet.add('Qty Dokumen SJ');
+      }
+      const sjMissingFields = [...sjMissingSet];
+      const sjDraftStatus: VehicleArrivalSjGroup['draftStatus'] =
+        sjEntries[0].line.draftStatus || (sjIsAutoDraft ? (sjDataIncomplete ? 'DATA_BELUM_LENGKAP' : 'DRAFT_AUTO') : '');
       const forceMetaLine = sjForceCompleted ? sjEntries[0].line : undefined;
       const compMetaLine = sjMarkedCompleted ? sjEntries[0].line : undefined;
-      const matched = sjAllLinesMatched && unmatchedForSj.length === 0 && !supplierConflict;
+      const matched = !sjDataIncomplete && sjAllLinesMatched && unmatchedForSj.length === 0 && !supplierConflict;
       const effectiveAllDone =
-        sjForceCompleted || sjMarkedCompleted || (sjAllDone && unmatchedForSj.length === 0 && !supplierConflict);
+        sjForceCompleted ||
+        sjMarkedCompleted ||
+        (!sjDataIncomplete && sjAllDone && unmatchedForSj.length === 0 && !supplierConflict);
       const effectiveHasAnyDone = sjForceCompleted || sjMarkedCompleted || sjHasAnyDone;
-      const canSubmitDone = !effectiveAllDone && matched && sjHasAnyPendingReceipt;
+      const canSubmitDone = !effectiveAllDone && !sjDataIncomplete && matched && sjHasAnyPendingReceipt;
       if (canSubmitDone && sjDocKey) readySjDocKeys.push(sjDocKey);
 
       // Compute independent multi-dimension status for THIS SJ
@@ -797,6 +854,11 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         sjDocStatusLabel = String(compMetaLine?.sjCompletionLabel || 'Selesai');
         sjDocStatusBadgeCls = 'badge-ok';
         sjStatusCounts.selesai++;
+      } else if (sjDataIncomplete) {
+        sjDocStatus = 'PERLU_PEMERIKSAAN';
+        sjDocStatusLabel = 'Data Belum Lengkap';
+        sjDocStatusBadgeCls = 'badge-warn';
+        sjStatusCounts.perluPemeriksaan++;
       } else if (canSubmitDone) {
         sjDocStatus = 'COCOK_SIAP_SUBMIT';
         sjDocStatusLabel = 'Cocok · Siap Submit';
@@ -817,6 +879,36 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         sjDocStatusLabel = 'Menunggu Penerimaan';
         sjDocStatusBadgeCls = 'badge-muted';
         sjStatusCounts.menunggu++;
+      }
+
+      const sjAmbiguous = (ambiguousCountByArrival.get(arrivalKey) || 0) > 0;
+      let sjReadinessCategory: SjReadinessCategory;
+      let sjReadinessLabel: string;
+      let sjReadinessBadgeCls: string;
+      if (effectiveAllDone) {
+        sjReadinessCategory = 'SELESAI';
+        sjReadinessLabel = sjDocStatusLabel || 'Selesai';
+        sjReadinessBadgeCls = 'badge-ok';
+      } else if (sjDataIncomplete) {
+        sjReadinessCategory = 'DATA_BELUM_LENGKAP';
+        sjReadinessLabel = 'Data Belum Lengkap';
+        sjReadinessBadgeCls = 'badge-warn';
+      } else if (sjAmbiguous || supplierConflict || unmatchedForSj.length > 0) {
+        sjReadinessCategory = 'PERLU_PEMERIKSAAN';
+        sjReadinessLabel = 'Perlu Pemeriksaan';
+        sjReadinessBadgeCls = 'badge-err';
+      } else if (sjReceived <= 0) {
+        sjReadinessCategory = 'BELUM_LENGKAP';
+        sjReadinessLabel = 'Belum Lengkap';
+        sjReadinessBadgeCls = 'badge-muted';
+      } else if (matched) {
+        sjReadinessCategory = 'SIAP_DONE';
+        sjReadinessLabel = 'Siap DONE';
+        sjReadinessBadgeCls = 'badge-ok';
+      } else {
+        sjReadinessCategory = 'SIAP_DONE_SELISIH';
+        sjReadinessLabel = 'Siap DONE dengan Selisih';
+        sjReadinessBadgeCls = 'badge-info';
       }
 
       const receivingStatusLabel =
@@ -891,6 +983,13 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         ...(compMetaLine?.sjCompletedAt ? { sjCompletedAt: compMetaLine.sjCompletedAt } : {}),
         ...(compMetaLine?.sjCompletedBy ? { sjCompletedBy: compMetaLine.sjCompletedBy } : {}),
         ...(compMetaLine?.sjCompletionSnapshot ? { sjCompletionSnapshot: compMetaLine.sjCompletionSnapshot } : {}),
+        isAutoDraft: sjIsAutoDraft,
+        draftStatus: sjDraftStatus,
+        dataIncomplete: sjDataIncomplete,
+        missingFields: sjMissingFields,
+        readinessCategory: sjReadinessCategory,
+        readinessLabel: sjReadinessLabel,
+        readinessBadgeCls: sjReadinessBadgeCls,
         pos,
       });
     }
@@ -901,6 +1000,8 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     );
     const hasForceCompleted = sjs.some((sj) => sj.forceCompleted);
     const hasVarianceCompleted = sjs.some((sj) => sj.sjCompletionType === 'WITH_VARIANCE');
+    const hasAutoDraft = sjs.some((sj) => sj.isAutoDraft);
+    const hasDataIncomplete = sjs.some((sj) => sj.dataIncomplete);
     const allSjsExplicitlyClosed = sjs.length > 0 && sjs.every((sj) => sj.forceCompleted || sj.sjCompleted);
     const allSjsDone =
       sjs.length > 0 &&
@@ -911,6 +1012,8 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     let status: ArrivalStatus;
     if (allSjsDone) {
       status = 'SELESAI';
+    } else if (hasDataIncomplete) {
+      status = 'SELISIH';
     } else if (allSjsMatched) {
       status = 'COCOK';
     } else if (totalReceivedQty === 0 && unmatchedReceipts.length === 0 && sjStatusCounts.selesai === 0) {
@@ -922,11 +1025,10 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     }
 
     const ambiguousCount = ambiguousCountByArrival.get(arrivalKey) || 0;
-    const meta = getArrivalStatusMeta(status);
     const simpleStatus: SimpleArrivalStatus =
       status === 'SELESAI'
         ? 'SELESAI'
-        : status === 'SELISIH' || ambiguousCount > 0
+        : status === 'SELISIH' || ambiguousCount > 0 || hasDataIncomplete
           ? 'PERLU_PEMERIKSAAN'
           : status === 'MENUNGGU'
             ? 'MENUNGGU'
@@ -935,6 +1037,36 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     const effectiveStatusLabel = simpleMeta.label;
     const progressPct =
       totalExpectedQty > 0 ? Math.min(100, Math.round((totalReceivedQty / totalExpectedQty) * 100)) : 0;
+
+    const openSjs = sjs.filter((sj) => !sj.allDone);
+    let arrReadinessCategory: SjReadinessCategory;
+    let arrReadinessLabel: string;
+    let arrReadinessBadgeCls: string;
+    if (allSjsDone) {
+      arrReadinessCategory = 'SELESAI';
+      arrReadinessLabel = 'Selesai';
+      arrReadinessBadgeCls = 'badge-ok';
+    } else if (openSjs.some((sj) => sj.readinessCategory === 'DATA_BELUM_LENGKAP')) {
+      arrReadinessCategory = 'DATA_BELUM_LENGKAP';
+      arrReadinessLabel = 'Data Belum Lengkap';
+      arrReadinessBadgeCls = 'badge-warn';
+    } else if (ambiguousCount > 0 || unmatchedReceipts.length > 0 || openSjs.some((sj) => sj.readinessCategory === 'PERLU_PEMERIKSAAN')) {
+      arrReadinessCategory = 'PERLU_PEMERIKSAAN';
+      arrReadinessLabel = 'Perlu Pemeriksaan';
+      arrReadinessBadgeCls = 'badge-err';
+    } else if (openSjs.every((sj) => sj.readinessCategory === 'SIAP_DONE')) {
+      arrReadinessCategory = 'SIAP_DONE';
+      arrReadinessLabel = 'Siap DONE';
+      arrReadinessBadgeCls = 'badge-ok';
+    } else if (openSjs.some((sj) => sj.readinessCategory === 'SIAP_DONE' || sj.readinessCategory === 'SIAP_DONE_SELISIH')) {
+      arrReadinessCategory = 'SIAP_DONE_SELISIH';
+      arrReadinessLabel = 'Siap DONE dengan Selisih';
+      arrReadinessBadgeCls = 'badge-info';
+    } else {
+      arrReadinessCategory = 'BELUM_LENGKAP';
+      arrReadinessLabel = 'Belum Lengkap';
+      arrReadinessBadgeCls = 'badge-muted';
+    }
 
     summaries.push({
       arrivalKey,
@@ -969,6 +1101,11 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       sjStatusCounts,
       hasForceCompleted,
       hasVarianceCompleted,
+      hasAutoDraft,
+      hasDataIncomplete,
+      readinessCategory: arrReadinessCategory,
+      readinessLabel: arrReadinessLabel,
+      readinessBadgeCls: arrReadinessBadgeCls,
       canEdit: !sjs.every((sj) => sj.hasAnyDone),
       canSubmitAllDone: readySjDocKeys.length > 0,
       readySjDocKeys,
@@ -1250,10 +1387,12 @@ export function inspectRepeatedSjMatches(
   const existingArrivals = buildVehicleArrivals(existingRegisterRaw, existingMasukRaw);
   const currentEditKey = String(draft.arrivalId || draft.receivingId || '').trim();
   const otherArrivals = existingArrivals.filter((a) => !currentEditKey || a.arrivalKey !== currentEditKey);
-  const normPlateVal = normalizeVehiclePlate(draft.vehiclePlate);
+  const normPlateKey = plateCompareKey(draft.vehiclePlate);
   const draftTgl = parseDate(draft.tgl) || String(draft.tgl || '').trim();
 
-  const plateArrivals = normPlateVal ? otherArrivals.filter((a) => a.vehiclePlate === normPlateVal) : [];
+  const plateArrivals = normPlateKey
+    ? otherArrivals.filter((a) => plateCompareKey(a.vehiclePlate) === normPlateKey)
+    : [];
   const lastPlate = plateArrivals[0] || null;
 
   const masterByCode = new Map<string, string>();
@@ -1296,7 +1435,7 @@ export function inspectRepeatedSjMatches(
           }
         }
         const sameDate = Boolean(draftTgl && prevSj.tgl === draftTgl);
-        const samePlate = Boolean(normPlateVal && arr.vehiclePlate === normPlateVal);
+        const samePlate = Boolean(normPlateKey && plateCompareKey(arr.vehiclePlate) === normPlateKey);
         const exactLineOverlap =
           draftLineSigs.size > 0 &&
           [...draftLineSigs].some((sig) => prevLineSigs.has(sig));
@@ -1421,7 +1560,7 @@ export function buildUnregisteredPlateRecaps(
       }
     }
     if (arr.vehiclePlate && arr.status !== 'SELESAI') {
-      const key = `${arr.tgl}|${arr.vehiclePlate}`;
+      const key = `${arr.tgl}|${plateCompareKey(arr.vehiclePlate)}`;
       const list = openArrivalsByDatePlate.get(key) || [];
       list.push(arr);
       openArrivalsByDatePlate.set(key, list);
@@ -1438,6 +1577,7 @@ export function buildUnregisteredPlateRecaps(
     if (row.arrivalId && builtArrivals.some((a) => a.arrivalKey === row.arrivalId)) continue;
 
     const plate = normalizeVehiclePlate(row?.vehicle_plate_number || row?.noPlat || '');
+    const plateKey = plateCompareKey(plate);
     const tgl = parseDate(row?.tgl) || String(row?.tgl || '').trim();
     const recDocKey = resolveReceiptKey(row);
     const skuKey = normSku(row?.sku || row?.barcode);
@@ -1460,34 +1600,55 @@ export function buildUnregisteredPlateRecaps(
         continue;
       }
     } else {
-      if (!plate) continue;
-      const plateCands = openArrivalsByDatePlate.get(`${tgl}|${plate}`) || [];
-      if (plateCands.length > 1) {
-        reviewKind = 'AMBIGUOUS_MATCH';
-        candidateArrivals = plateCands;
-        reasonText =
-          'Ada ' +
-          plateCands.length +
-          ' kedatangan aktif dengan plat ' +
-          plate +
-          ' pada tanggal ini — sistem tidak menebak, pilih SJ tujuan secara manual.';
-      } else if (plateCands.length === 1) {
-        // Check if SKU appeared in >1 distinct SJ inside that single open arrival
-        const singleArr = plateCands[0];
-        const matchingSjs = singleArr.sjs.filter((sj) =>
-          sj.pos.some((po) => po.lines.some((ln) => normSku(ln.line.sku || ln.line.barcode) === skuKey))
-        );
-        if (matchingSjs.length > 1) {
+      if (!plateKey) continue;
+      const plateCands = openArrivalsByDatePlate.get(`${tgl}|${plateKey}`) || [];
+      if (plateCands.length > 0) {
+        const skuMatchedArrs: VehicleArrivalSummary[] = [];
+        const skuMatchedSjNames: string[] = [];
+        for (const cand of plateCands) {
+          const matchingSjs = cand.sjs.filter(
+            (sj) =>
+              !sj.allDone &&
+              sj.pos.some((po) => po.lines.some((ln) => normSku(ln.line.sku || ln.line.barcode) === skuKey))
+          );
+          if (matchingSjs.length > 0) {
+            skuMatchedArrs.push(cand);
+            for (const s of matchingSjs) skuMatchedSjNames.push(s.sjNumber);
+          }
+        }
+        if (skuMatchedArrs.length > 1) {
           reviewKind = 'AMBIGUOUS_MATCH';
-          candidateArrivals = [singleArr];
+          candidateArrivals = skuMatchedArrs;
+          reasonText =
+            'Ada ' +
+            skuMatchedArrs.length +
+            ' kedatangan aktif dengan plat ' +
+            plate +
+            ' pada tanggal ini yang memuat SKU ' +
+            skuKey +
+            ' — sistem tidak menebak, pilih SJ tujuan secara manual.';
+        } else if (skuMatchedArrs.length === 1 && skuMatchedSjNames.length > 1) {
+          reviewKind = 'AMBIGUOUS_MATCH';
+          candidateArrivals = skuMatchedArrs;
           reasonText =
             'SKU ini muncul di ' +
-            matchingSjs.length +
+            skuMatchedSjNames.length +
             ' nomor SJ berbeda (' +
-            matchingSjs.map((s) => s.sjNumber).join(', ') +
+            skuMatchedSjNames.join(', ') +
             ') pada kedatangan ' +
-            singleArr.receivingId +
+            skuMatchedArrs[0].receivingId +
             ' — pilih SJ tujuan secara manual.';
+        } else if (skuMatchedArrs.length === 0 && plateCands.length > 1) {
+          reviewKind = 'AMBIGUOUS_MATCH';
+          candidateArrivals = plateCands;
+          reasonText =
+            'Ada ' +
+            plateCands.length +
+            ' kedatangan aktif dengan plat ' +
+            plate +
+            ' pada tanggal ini, namun SKU ' +
+            skuKey +
+            ' belum tercantum pada SJ — periksa atau hubungkan manual.';
         } else {
           continue;
         }

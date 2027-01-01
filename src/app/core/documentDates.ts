@@ -4,6 +4,24 @@ export function documentNumber(row) {
   return String(row.noDoc || row.po_delivery_number || '').trim().toUpperCase();
 }
 
+export function isGenericNonDocumentLabel(raw: unknown): boolean {
+  const s = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+  if (!s) return true;
+  if (s === '-' || s === '--' || s === 'N/A' || s === 'NA' || s === 'NONE' || s === 'NULL' || s === 'WHBC') {
+    return true;
+  }
+  if (/^(GOP\/OUT\/?|PO\/?|SO\/?|SJ\/?)$/.test(s)) return true;
+  if (/^(ADJUSTMENT|ADJ\b|DCC\b|ITUNG\s*ULANG|HITUNG\s*ULANG|SALDO\s*AWAL|ALL\s*STOCK|STOCK\s*OPNAME|OPNAME|CYCLE\s*COUNT|OPENING|STOK\s*AWAL|KOREKSI|SELISIH)/.test(s)) {
+    return true;
+  }
+  if (/\bDCC\b/.test(s)) return true;
+  return false;
+}
+
 export function datedKey(row) {
   const number = documentNumber(row);
   return number ? JSON.stringify([number, parseDate(row.tgl) || String(row.tgl || '')]) : '';
@@ -15,6 +33,7 @@ export function label(key: string) {
 
 // Keep cross-day receipts for unique numbers. Never guess between two dated SJ.
 // Explicitly linked receipts (inboundLineId) always resolve directly to their linked SJ line.
+// Generic labels (ADJUSTMENT, DCC, etc.) NEVER match across dates unless explicitly linked.
 export function receiptKeyFor(register: any[]) {
   const single = new Map<string,string>();
   const byLineId = new Map<string,string>();
@@ -23,6 +42,7 @@ export function receiptKeyFor(register: any[]) {
     const number = documentNumber(row);
     const key = datedKey(row);
     if (row.id && key) byLineId.set(String(row.id), key);
+    if (!number || isGenericNonDocumentLabel(number)) continue;
     single.set(number, single.has(number) && single.get(number) !== key ? '' : key);
   }
   return (row: any) => {
@@ -31,6 +51,7 @@ export function receiptKeyFor(register: any[]) {
     const number = documentNumber(row);
     if (row.ancanthoDone && row.sjApprovalDocument === number && row.sjApprovalDate)
       return datedKey({noDoc:number, tgl:row.sjApprovalDate});
+    if (isGenericNonDocumentLabel(number)) return datedKey(row);
     return single.get(number) || datedKey(row);
   };
 }

@@ -3,6 +3,14 @@ import { normBarcode, normSku, parseDate } from '../utils/format.js';
 
 export type SjCompletionType = 'NORMAL' | 'WITH_VARIANCE' | 'ADMINISTRATIVE';
 
+export type SjReadinessCategory =
+  | 'SIAP_DONE'
+  | 'SIAP_DONE_SELISIH'
+  | 'PERLU_PEMERIKSAAN'
+  | 'DATA_BELUM_LENGKAP'
+  | 'BELUM_LENGKAP'
+  | 'SELESAI';
+
 export type VarianceReasonCategory =
   | 'KEKURANGAN_SUPPLIER'
   | 'KELEBIHAN_KIRIM'
@@ -26,6 +34,7 @@ export interface CompletionBlocker {
     | 'AMBIGUOUS_RECEIPTS'
     | 'SUPPLIER_MISMATCH'
     | 'ALL_UNRECEIVED'
+    | 'DATA_BELUM_LENGKAP'
     | 'DOUBLE_ALLOCATION'
     | 'INVALID_DOCUMENT';
   message: string;
@@ -128,6 +137,12 @@ export interface SuratJalanCompletionInspection {
   hasVariance: boolean;
   requiresReason: boolean;
   canComplete: boolean;
+  isAutoDraft: boolean;
+  draftStatus: 'DRAFT_AUTO' | 'DATA_BELUM_LENGKAP' | 'MANUAL' | '';
+  dataIncomplete: boolean;
+  missingFields: string[];
+  readinessCategory: SjReadinessCategory;
+  readinessLabel: string;
   blockers: CompletionBlocker[];
   warnings: string[];
   lines: CompletionLineSummary[];
@@ -249,6 +264,12 @@ function normPlate(raw: unknown): string {
     .toUpperCase();
 }
 
+function plateCompareKey(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
+}
+
 function normSup(raw: unknown): string {
   return String(raw ?? '')
     .replace(/[\r\n\t]+/g, ' ')
@@ -365,7 +386,7 @@ export function analyzeWarehouseSuratJalan(
   const linesByDocSku = new Map<string, AnalyzedLineSlot[]>();
   const linesByArrival = new Map<string, AnalyzedLineSlot[]>();
   const arrivalKeyByDocKey = new Map<string, Set<string>>();
-  const arrivalMetaByKey = new Map<string, { tgl: string; plate: string; suppliers: Set<string> }>();
+  const arrivalMetaByKey = new Map<string, { tgl: string; plate: string; plateKey: string; suppliers: Set<string> }>();
   const arrivalKeysByPlate = new Map<string, string[]>();
 
   for (const r of allRegister) {
@@ -373,7 +394,8 @@ export function analyzeWarehouseSuratJalan(
     const poNo = getLinePo(r) || sjNo;
     const skuKey = normSku(r.sku || r.barcode);
     const qtyNum = Number(r.qty || 0);
-    if (!sjNo || !skuKey || !(qtyNum > 0)) continue;
+    const isDraftIncomplete = r.dataIncomplete === true || r.isAutoDraft === true;
+    if (!sjNo || !skuKey || (!(qtyNum > 0) && !isDraftIncomplete)) continue;
     const arrKey = getArrivalKey(r);
     const dk = datedKey(r);
     const packingObj = isGp1 && isObj(r.gp1Packing) ? r.gp1Packing : null;
@@ -387,7 +409,7 @@ export function analyzeWarehouseSuratJalan(
       poNumber: poNo,
       docKey: dk,
       skuKey,
-      expectedQty: qtyNum,
+      expectedQty: qtyNum > 0 ? qtyNum : 0,
       storageQty: 0,
       packingQty,
       receipts: [],
@@ -411,13 +433,14 @@ export function analyzeWarehouseSuratJalan(
     let meta = arrivalMetaByKey.get(arrKey);
     if (!meta) {
       const plate = normPlate(r.vehicle_plate_number || r.noPlat || '');
+      const plateKey = plateCompareKey(plate);
       const tgl = parseDate(r.tgl) || String(r.tgl ?? '').trim();
-      meta = { tgl, plate, suppliers: new Set<string>() };
+      meta = { tgl, plate, plateKey, suppliers: new Set<string>() };
       arrivalMetaByKey.set(arrKey, meta);
-      if (plate) {
-        const list = arrivalKeysByPlate.get(plate) || [];
+      if (plateKey) {
+        const list = arrivalKeysByPlate.get(plateKey) || [];
         list.push(arrKey);
-        arrivalKeysByPlate.set(plate, list);
+        arrivalKeysByPlate.set(plateKey, list);
       }
     }
     const sup = normSup(r.supplier);
@@ -557,14 +580,14 @@ export function analyzeWarehouseSuratJalan(
     if (candidates && candidates.length > 0) {
       let pool = candidates;
       const rPo = normRef(m.poNumber || (m.po_delivery_number && m.po_delivery_number !== m.noDoc ? m.po_delivery_number : ''));
-      const rPlate = normPlate(m.vehicle_plate_number || m.noPlat || '');
+      const rPlateKey = plateCompareKey(m.vehicle_plate_number || m.noPlat || '');
       const rSup = normSup(m.supplier);
       if (rPo) {
         const byPo = pool.filter((c) => c.poNumber === rPo);
         if (byPo.length) pool = byPo;
       }
-      if (new Set(pool.map((c) => c.arrivalKey)).size > 1 && rPlate) {
-        const byPlate = pool.filter((c) => arrivalMetaByKey.get(c.arrivalKey)?.plate === rPlate);
+      if (new Set(pool.map((c) => c.arrivalKey)).size > 1 && rPlateKey) {
+        const byPlate = pool.filter((c) => arrivalMetaByKey.get(c.arrivalKey)?.plateKey === rPlateKey);
         if (byPlate.length) pool = byPlate;
       }
       if (new Set(pool.map((c) => c.arrivalKey)).size > 1 && rSup) {
@@ -593,14 +616,22 @@ export function analyzeWarehouseSuratJalan(
       continue;
     }
 
-    // SKU not listed on SJ document, but docKey belongs to a unique arrival -> record as extra SKU anomaly
+    // SKU not listed on SJ document, but docKey belongs to a unique arrival ->
+    // Only record as extra SKU anomaly if date & plate are compatible (prevents cross-date/cross-plate suction!)
     const arrKeys = arrivalKeyByDocKey.get(recDocKey);
     if (arrKeys && arrKeys.size === 1) {
       const onlyArr = [...arrKeys][0];
-      const list = unmatchedByArrival.get(onlyArr) || [];
-      list.push(m);
-      unmatchedByArrival.set(onlyArr, list);
-      if (rid) usedReceiptIds.add(rid);
+      const arrMeta = arrivalMetaByKey.get(onlyArr);
+      const recTgl = parseDate(m.tgl) || String(m.tgl ?? '').trim();
+      const recPlateKey = plateCompareKey(m.vehicle_plate_number || m.noPlat || '');
+      const dateOk = !arrMeta?.tgl || !recTgl || dayDiffAbs(arrMeta.tgl, recTgl) <= 1;
+      const plateOk = !arrMeta?.plateKey || !recPlateKey || arrMeta.plateKey === recPlateKey;
+      if (dateOk && plateOk) {
+        const list = unmatchedByArrival.get(onlyArr) || [];
+        list.push(m);
+        unmatchedByArrival.set(onlyArr, list);
+        if (rid) usedReceiptIds.add(rid);
+      }
     }
   }
 
@@ -609,6 +640,7 @@ export function analyzeWarehouseSuratJalan(
     if (!slots.length) return false;
     return slots.every((s) => {
       if (isRegisterLineClosed(s.row)) return true;
+      if (s.row.dataIncomplete === true || s.expectedQty <= 0) return false;
       const actual = s.storageQty + s.packingQty;
       const hasPackDone = s.packingQty > 0 && isObj(s.row.gp1Packing) && s.row.gp1Packing.done === true;
       const receiptsDone = s.receipts.length > 0 ? s.receipts.every((e) => isReceiptDone(e.row)) : hasPackDone;
@@ -616,51 +648,56 @@ export function analyzeWarehouseSuratJalan(
     });
   };
 
-  // === PRIORITY 4: Plat Mobil (manual Stockkeeper without noDoc — strict single open arrival & single SJ) ===
+  // === PRIORITY 4: Plat Mobil (manual Stockkeeper without noDoc — space-insensitive plate + SKU-unique strict matching) ===
   for (const m of plateCandidates) {
     const rid = String(m.id ?? '');
     if (rid && usedReceiptIds.has(rid)) continue;
     if (isReceiptDone(m)) continue; // Already closed outside SJ — never auto-pull into a new arrival
     const rPlate = normPlate(m.vehicle_plate_number || m.noPlat || '');
+    const rPlateKey = plateCompareKey(rPlate);
     const skuKey = normSku(m.sku || m.barcode);
-    if (!rPlate || !skuKey) continue;
+    if (!rPlateKey || !skuKey) continue;
     const rTgl = parseDate(m.tgl) || String(m.tgl ?? '').trim();
-    const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
+    const candidateArrKeys = arrivalKeysByPlate.get(rPlateKey) || [];
     const sameDateOpen = candidateArrKeys.filter(
       (k) => arrivalMetaByKey.get(k)?.tgl === rTgl && !isArrivalClosedNow(k)
     );
-    if (sameDateOpen.length > 1) {
-      for (const ak of sameDateOpen) {
+    if (!sameDateOpen.length) continue;
+
+    // Collect all slots across open arrivals on this (plate, date) that carry this exact SKU
+    const matchingSlots: AnalyzedLineSlot[] = [];
+    for (const ak of sameDateOpen) {
+      for (const s of linesByArrival.get(ak) || []) {
+        if (s.skuKey === skuKey) matchingSlots.push(s);
+      }
+    }
+    if (!matchingSlots.length) {
+      if (sameDateOpen.length === 1) {
+        const onlyArr = sameDateOpen[0];
+        const list = unmatchedByArrival.get(onlyArr) || [];
+        list.push(m);
+        unmatchedByArrival.set(onlyArr, list);
+        if (rid) usedReceiptIds.add(rid);
+      }
+      continue;
+    }
+
+    const distinctTargets = new Set(matchingSlots.map((s) => `${s.arrivalKey}::${s.sjNumber}`));
+    if (distinctTargets.size > 1) {
+      const targetArrs = new Set(matchingSlots.map((s) => s.arrivalKey));
+      const distinctSjs = new Set(matchingSlots.map((s) => s.sjNumber));
+      for (const ak of targetArrs) {
         pushAmbiguous(
           ak,
           m,
-          `Terdapat ${sameDateOpen.length} kedatangan aktif dengan plat ${rPlate} pada tanggal yang sama — pilih SJ tujuan secara manual.`
+          targetArrs.size > 1
+            ? `Terdapat ${targetArrs.size} kedatangan aktif dengan plat ${rPlate} pada tanggal yang sama yang memuat SKU ${skuKey} — pilih SJ tujuan secara manual.`
+            : `SKU ${skuKey} muncul di ${distinctSjs.size} nomor SJ (${[...distinctSjs].join(', ')}) pada kedatangan ini — pilih SJ tujuan secara manual.`
         );
       }
       continue;
     }
-    if (sameDateOpen.length !== 1) continue;
-
-    const arrKey = sameDateOpen[0];
-    const arrSlots = linesByArrival.get(arrKey) || [];
-    const skuSlots = arrSlots.filter((s) => s.skuKey === skuKey);
-    if (!skuSlots.length) {
-      const list = unmatchedByArrival.get(arrKey) || [];
-      list.push(m);
-      unmatchedByArrival.set(arrKey, list);
-      if (rid) usedReceiptIds.add(rid);
-      continue;
-    }
-    const distinctSjs = new Set(skuSlots.map((s) => s.sjNumber));
-    if (distinctSjs.size > 1) {
-      pushAmbiguous(
-        arrKey,
-        m,
-        `SKU ${skuKey} muncul di ${distinctSjs.size} nomor SJ (${[...distinctSjs].join(', ')}) pada kedatangan ini — pilih SJ tujuan secara manual.`
-      );
-      continue;
-    }
-    allocateIntoSlots(skuSlots, m, 'plate_auto');
+    allocateIntoSlots(matchingSlots, m, 'plate_auto');
   }
 
   return {
@@ -690,7 +727,7 @@ export function findSuggestedReceiptsForSlots(
   );
   if (!incompleteSlots.length) return [];
 
-  const normSjPlate = normPlate(sjPlate);
+  const normSjPlateKey = plateCompareKey(sjPlate);
   const targetSjNumbers = new Set(incompleteSlots.map((s) => s.sjNumber));
   const targetPoNumbers = new Set(incompleteSlots.map((s) => s.poNumber));
   const suggestions: SuggestedReceiptCandidate[] = [];
@@ -721,9 +758,10 @@ export function findSuggestedReceiptsForSlots(
     seenPair.add(pairKey);
 
     const mPlate = normPlate(m.vehicle_plate_number || m.noPlat || '');
+    const mPlateKey = plateCompareKey(mPlate);
     const mTgl = parseDate(m.tgl) || String(m.tgl ?? '');
     const days = dayDiffAbs(sjTgl, mTgl);
-    const samePlate = Boolean(normSjPlate && mPlate && normSjPlate === mPlate);
+    const samePlate = Boolean(normSjPlateKey && mPlateKey && normSjPlateKey === mPlateKey);
     const remNeed = Math.max(0, matchingSlot.expectedQty - (matchingSlot.storageQty + matchingSlot.packingQty));
     const exactQty = qty === remNeed || qty === matchingSlot.expectedQty;
 
@@ -921,7 +959,30 @@ export function inspectSuratJalanForCompletion(
   const qtyAktual = qtyStorage + qtyPackingan;
   const selisih = qtyAktual - qtySj;
   const supplierConflict = supplierSet.size > 1;
-  const alreadyClosed = isMarkedClosed || (allLinesNormalDone && !supplierConflict && unmatchedExtraReceipts.length === 0);
+  const isAutoDraft = targetRegisterRows.some((r) => r.isAutoDraft === true);
+  const dataIncomplete = targetSlots.some((s) => s.row.dataIncomplete === true || s.expectedQty <= 0);
+  const missingFieldSet = new Set<string>();
+  for (const s of targetSlots) {
+    if (Array.isArray(s.row.missingFields)) {
+      for (const f of s.row.missingFields) {
+        if (String(f || '').trim()) missingFieldSet.add(String(f).trim());
+      }
+    }
+    if (s.expectedQty <= 0) missingFieldSet.add('Qty Dokumen SJ');
+  }
+  const missingFields = [...missingFieldSet];
+  const draftStatusRaw = String(first.draftStatus || '');
+  const draftStatus: SuratJalanCompletionInspection['draftStatus'] =
+    draftStatusRaw === 'DRAFT_AUTO' || draftStatusRaw === 'DATA_BELUM_LENGKAP' || draftStatusRaw === 'MANUAL'
+      ? draftStatusRaw
+      : isAutoDraft
+        ? dataIncomplete
+          ? 'DATA_BELUM_LENGKAP'
+          : 'DRAFT_AUTO'
+        : '';
+  const alreadyClosed =
+    isMarkedClosed ||
+    (!dataIncomplete && allLinesNormalDone && !supplierConflict && unmatchedExtraReceipts.length === 0);
 
   const blockers: CompletionBlocker[] = [];
   const warnings: string[] = [];
@@ -933,6 +994,13 @@ export function inspectSuratJalanForCompletion(
       code: 'ALREADY_COMPLETED',
       message: `Surat Jalan ${sjNumber} sudah selesai dan terkunci${closedBy ? ' oleh ' + closedBy : ''}${closedAt ? ' pada ' + closedAt + ' WIB' : ''}.`,
       actionHint: 'Buka tab Selesai atau Riwayat untuk melihat arsip penyelesaian.',
+    });
+  }
+  if (!alreadyClosed && dataIncomplete) {
+    blockers.push({
+      code: 'DATA_BELUM_LENGKAP',
+      message: `Data dokumen Surat Jalan belum lengkap (${missingFields.join(', ') || 'Qty Dokumen SJ'}). Qty fisik tidak otomatis disalin menjadi Qty dokumen.`,
+      actionHint: 'Klik Edit Kedatangan untuk melengkapi Qty Dokumen SJ (dan data header yang kosong) terlebih dahulu sebelum DONE.',
     });
   }
   if (!alreadyClosed && ambiguousReceipts.length > 0) {
@@ -949,7 +1017,7 @@ export function inspectSuratJalanForCompletion(
       actionHint: 'Samakan nama supplier pada dokumen SJ / Barang Masuk, atau minta Super Admin menggunakan Selesaikan Administratif.',
     });
   }
-  if (!alreadyClosed && qtyAktual <= 0 && unmatchedExtraReceipts.length === 0) {
+  if (!alreadyClosed && !dataIncomplete && qtyAktual <= 0 && unmatchedExtraReceipts.length === 0) {
     blockers.push({
       code: 'ALL_UNRECEIVED',
       message: 'Belum ada satu pun barang yang tercatat diterima untuk Surat Jalan ini (Qty Aktual = 0).',
@@ -972,7 +1040,8 @@ export function inspectSuratJalanForCompletion(
   }
 
   const hasVariance =
-    shortSku > 0 || overSku > 0 || unreceivedSku > 0 || selisih !== 0 || unmatchedExtraReceipts.length > 0;
+    !dataIncomplete &&
+    (shortSku > 0 || overSku > 0 || unreceivedSku > 0 || selisih !== 0 || unmatchedExtraReceipts.length > 0);
   const canComplete = blockers.length === 0;
   const requiresReason = hasVariance;
 
@@ -983,6 +1052,31 @@ export function inspectSuratJalanForCompletion(
       : alreadyClosed
         ? 'Selesai'
         : '';
+
+  let readinessCategory: SjReadinessCategory;
+  let readinessLabel: string;
+  if (alreadyClosed) {
+    readinessCategory = 'SELESAI';
+    readinessLabel = alreadyClosedLabel || 'Selesai';
+  } else if (dataIncomplete) {
+    readinessCategory = 'DATA_BELUM_LENGKAP';
+    readinessLabel = 'Data Belum Lengkap';
+  } else if (ambiguousReceipts.length > 0 || supplierConflict || unmatchedExtraReceipts.length > 0) {
+    readinessCategory = 'PERLU_PEMERIKSAAN';
+    readinessLabel = 'Perlu Pemeriksaan';
+  } else if (qtyAktual <= 0) {
+    readinessCategory = 'BELUM_LENGKAP';
+    readinessLabel = 'Belum Lengkap';
+  } else if (canComplete && !hasVariance) {
+    readinessCategory = 'SIAP_DONE';
+    readinessLabel = 'Siap DONE';
+  } else if (canComplete) {
+    readinessCategory = 'SIAP_DONE_SELISIH';
+    readinessLabel = 'Siap DONE dengan Selisih';
+  } else {
+    readinessCategory = 'PERLU_PEMERIKSAAN';
+    readinessLabel = 'Perlu Pemeriksaan';
+  }
 
   return {
     warehouseId,
@@ -1012,6 +1106,12 @@ export function inspectSuratJalanForCompletion(
     hasVariance,
     requiresReason,
     canComplete,
+    isAutoDraft,
+    draftStatus,
+    dataIncomplete,
+    missingFields,
+    readinessCategory,
+    readinessLabel,
     blockers,
     warnings,
     lines,

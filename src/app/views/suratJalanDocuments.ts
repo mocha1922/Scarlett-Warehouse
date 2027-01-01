@@ -407,10 +407,12 @@ function buildArrivalCardsHtml(
       '<div class="va-arrival-title-row">' +
       '<span class="va-plate-badge">' + esc(arr.vehiclePlate || 'TANPA PLAT') + '</span>' +
       '<span class="va-rcv-badge" title="Receiving ID unik kedatangan mobil">' + esc(arr.receivingId) + '</span>' +
-      '<span class="badge ' + esc(arr.simpleStatusBadgeCls) + '">' + esc(arr.simpleStatusLabel) + '</span>' +
+      (arr.simpleStatus === 'SELESAI'
+        ? '<span class="badge ' + esc(arr.simpleStatusBadgeCls) + '">' + esc(arr.simpleStatusLabel) + '</span>'
+        : '<span class="badge ' + esc(arr.readinessBadgeCls) + '">' + esc(arr.readinessLabel) + '</span>') +
+      (arr.hasAutoDraft && arr.simpleStatus !== 'SELESAI' ? '<span class="va-pill" style="background:var(--info-bg);color:var(--info-text);border-color:var(--info-border)">Draft SJ Baru</span>' : '') +
       (arr.hasForceCompleted ? '<span class="va-pill">Administratif</span>' : '') +
       (!arr.hasForceCompleted && arr.hasVarianceCompleted ? '<span class="badge badge-warn">Dengan Selisih</span>' : '') +
-      (arr.canSubmitAllDone && arr.simpleStatus !== 'SELESAI' ? '<span class="badge badge-ok">Siap Selesai</span>' : '') +
       '<span class="va-pill is-sj">' + fmtNum(arr.totalSj) + ' SJ</span>' +
       '<span class="va-pill is-po">' + fmtNum(arr.totalPo) + ' PO</span>' +
       '<span class="va-pill">' + fmtNum(arr.totalLines) + ' SKU</span>' +
@@ -424,12 +426,16 @@ function buildArrivalCardsHtml(
       (arr.ambiguousCount > 0 && arr.simpleStatus !== 'SELESAI'
         ? '<div class="muted" style="font-size:12px;color:var(--warn-text)">⚠ ' + fmtNum(arr.ambiguousCount) + ' Barang Masuk cocok ke lebih dari 1 tujuan — periksa dan hubungkan manual di panel pemeriksaan.</div>'
         : '') +
+      (arr.hasDataIncomplete && arr.simpleStatus !== 'SELESAI'
+        ? '<div class="muted" style="font-size:12px;color:var(--warn-text)">⚠ Draft SJ otomatis — lengkapi Qty Dokumen SJ (dan header kosong) melalui Edit Kedatangan sebelum DONE.</div>'
+        : '') +
       '</div>' +
       '<div class="va-arrival-head-right">' +
       '<div class="va-progress-box">' +
       '<div class="va-progress-nums">' +
-      '<span>Aktual <strong>' + fmtNum(arr.totalReceivedQty) + '</strong> / SJ <strong>' + fmtNum(arr.totalExpectedQty) + '</strong> PCS</span>' +
-      '<span class="' + varCls + '">Selisih ' + varStr + '</span>' +
+      (arr.hasDataIncomplete
+        ? '<span>Aktual <strong>' + fmtNum(arr.totalReceivedQty) + '</strong> PCS · SJ <strong>Belum diisi</strong></span><span class="badge badge-warn" style="font-size:10.5px">Data Belum Lengkap</span>'
+        : '<span>Aktual <strong>' + fmtNum(arr.totalReceivedQty) + '</strong> / SJ <strong>' + fmtNum(arr.totalExpectedQty) + '</strong> PCS</span><span class="' + varCls + '">Selisih ' + varStr + '</span>') +
       '</div>' +
       '<div class="va-progress-track"><div class="va-progress-fill' + fillCls + '" style="width:' + arr.progressPct + '%"></div></div>' +
       '</div>' +
@@ -470,21 +476,32 @@ function buildArrivalCardsHtml(
           '<div class="va-sj-head">' +
           '<div style="display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center">' +
           '<span class="va-pill is-sj">SJ: ' + esc(sj.sjNumber) + '</span>' +
-          '<span class="badge ' + esc(sj.simpleStatusBadgeCls) + '">' + esc(sj.simpleStatusLabel) + '</span>' +
+          '<span class="badge ' + esc(sj.allDone ? sj.simpleStatusBadgeCls : sj.readinessBadgeCls) + '">' + esc(sj.allDone ? sj.simpleStatusLabel : sj.readinessLabel) + '</span>' +
+          (sj.isAutoDraft && !sj.allDone ? '<span class="va-pill" style="background:var(--info-bg);color:var(--info-text);border-color:var(--info-border)">Draft SJ Baru</span>' : '') +
           (sj.forceCompleted ? '<span class="va-pill">Administratif</span>' : '') +
           (!sj.forceCompleted && sj.sjCompletionType === 'WITH_VARIANCE' ? '<span class="badge badge-warn">Dengan Selisih</span>' : '') +
-          (sj.canSubmitDone ? '<span class="badge badge-ok">Cocok</span>' : '') +
           '<span style="font-size:12px;color:var(--text-muted)">Supplier: <strong>' + esc(sj.supplier || '—') + '</strong></span>' +
           '</div>' +
           '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
-          '<span style="font-size:12px">Qty SJ: <strong>' + fmtNum(sj.totalExpectedQty) + '</strong> · Qty Aktual: <strong>' + fmtNum(sj.totalReceivedQty) + '</strong> · Selisih: <strong class="' + sjVarCls + '">' + sjVarStr + '</strong></span>' +
-          (opts.allowOperationalActions && !sj.allDone
-            ? '<button type="button" class="btn ' + (sj.canSubmitDone ? 'btn-primary ' : '') + 'btn-sm" data-open-complete-sj="' + esc(sj.datedDocKey) + '" data-open-complete-arrival="' + esc(arr.arrivalKey) + '">Selesaikan Penerimaan</button>'
-            : '') +
+          (sj.dataIncomplete
+            ? '<span style="font-size:12px">Qty SJ: <strong style="color:var(--warn-text)">Belum diisi</strong> · Qty Aktual: <strong>' + fmtNum(sj.totalReceivedQty) + '</strong></span>'
+            : '<span style="font-size:12px">Qty SJ: <strong>' + fmtNum(sj.totalExpectedQty) + '</strong> · Qty Aktual: <strong>' + fmtNum(sj.totalReceivedQty) + '</strong> · Selisih: <strong class="' + sjVarCls + '">' + sjVarStr + '</strong></span>') +
+          (opts.allowOperationalActions && !sj.allDone && sj.dataIncomplete
+            ? '<button type="button" class="btn btn-primary btn-sm" data-va-edit-arrival="' + esc(arr.arrivalKey) + '">Lengkapi Data SJ</button>'
+            : opts.allowOperationalActions && !sj.allDone
+              ? '<button type="button" class="btn ' + (sj.canSubmitDone ? 'btn-primary ' : '') + 'btn-sm" data-open-complete-sj="' + esc(sj.datedDocKey) + '" data-open-complete-arrival="' + esc(arr.arrivalKey) + '">Selesaikan Penerimaan</button>'
+              : '') +
           (opts.allowOperationalActions && opts.isSuperAdmin && !sj.allDone
             ? '<button type="button" class="btn btn-sm btn-force-complete" data-force-complete-sj="' + esc(sj.datedDocKey) + '" data-force-complete-arrival="' + esc(arr.arrivalKey) + '">Selesaikan Administratif</button>'
             : '') +
           '</div></div>' +
+          (!sj.allDone && sj.dataIncomplete
+            ? '<div style="padding:10px 14px 0"><div class="inline-alert warn" style="margin:0;font-size:12.5px">' +
+              '<strong>Draft SJ Baru — Data Belum Lengkap:</strong> ' +
+              esc(sj.missingFields.join(', ') || 'Qty Dokumen SJ') +
+              '. Qty Barang Masuk aktual (' + fmtNum(sj.totalReceivedQty) + ' PCS) sudah terhubung dan TIDAK otomatis disalin menjadi Qty Dokumen. Klik <strong>Lengkapi Data SJ</strong> untuk mengisi Qty Dokumen asli sebelum menekan DONE.' +
+              '</div></div>'
+            : '') +
           (sj.forceCompleted
             ? '<div style="padding:10px 14px 0">' +
               renderForceCompletedBannerHtml({
@@ -568,7 +585,7 @@ function buildArrivalCardsHtml(
                 '<details style="margin-top:6px"><summary style="cursor:pointer">' + (ln.line.productNote ? 'Edit Keterangan' : '+ Keterangan') +
                 '</summary><textarea class="input" maxlength="500" rows="3" style="min-width:180px" aria-label="Keterangan produk ' + esc(ln.line.sku) + '" placeholder="Opsional, misalnya dus penyok">' + esc(ln.line.productNote || '') +
                 '</textarea><button type="button" class="btn btn-sm" data-note-line="' + esc(ln.lineId) + '">Simpan Keterangan</button></details>' : '') + '</td>' +
-              '<td class="right num"><strong>' + fmtNum(ln.expectedQty) + '</strong></td>' +
+              '<td class="right num">' + (ln.line.dataIncomplete || ln.expectedQty <= 0 ? '<span class="badge badge-warn">Belum diisi</span>' : '<strong>' + fmtNum(ln.expectedQty) + '</strong>') + '</td>' +
               (appState.W.cur === 'gp1' ?
                 '<td class="right num">' + fmtNum(ln.receivedQty - (ln.line.gp1Packing?.qty || 0)) + '</td>' +
                 '<td>' +
@@ -582,8 +599,8 @@ function buildArrivalCardsHtml(
                 (ln.line.gp1Packing ? '<div class="muted" style="font-size:11px;margin-top:2px">' + esc(ln.line.gp1Packing.by + ' · ' + ln.line.gp1Packing.at) + '</div>' : '') +
                 '</td>' : '') +
               '<td class="right num"><strong>' + fmtNum(ln.receivedQty) + '</strong></td>' +
-              '<td class="right num"><span class="' + dCls + '">' + diffStr + '</span></td>' +
-              '<td>' + lineStatusBadge(ln.lineStatus, ln.allReceiptsDone, sj.forceCompleted || sj.sjCompleted) + '</td>' +
+              '<td class="right num">' + (ln.line.dataIncomplete || ln.expectedQty <= 0 ? '<span class="muted">—</span>' : '<span class="' + dCls + '">' + diffStr + '</span>') + '</td>' +
+              '<td>' + (ln.line.dataIncomplete || ln.expectedQty <= 0 ? '<span class="badge badge-warn">Data Belum Lengkap</span>' : lineStatusBadge(ln.lineStatus, ln.allReceiptsDone, sj.forceCompleted || sj.sjCompleted)) + '</td>' +
               '<td>' + receiptChips +
               ((() => {
                 const sugs = opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && ln.lineId
@@ -732,7 +749,20 @@ export function renderDocumentComparison(root, d, _legacy) {
   const filteredActive = activeArrivalsAll.filter((arr) => {
     if (activeDateFrom && arr.tgl < activeDateFrom) return false;
     if (activeDateTo && arr.tgl > activeDateTo) return false;
-    if (activeStatusFilter !== 'all' && arr.simpleStatus !== activeStatusFilter) return false;
+    if (activeStatusFilter !== 'all') {
+      if (activeStatusFilter === 'DRAFT_BARU') {
+        if (!arr.hasAutoDraft) return false;
+      } else if (
+        activeStatusFilter === 'SIAP_DONE' ||
+        activeStatusFilter === 'SIAP_DONE_SELISIH' ||
+        activeStatusFilter === 'DATA_BELUM_LENGKAP' ||
+        activeStatusFilter === 'BELUM_LENGKAP'
+      ) {
+        if (arr.readinessCategory !== activeStatusFilter) return false;
+      } else if (arr.simpleStatus !== activeStatusFilter) {
+        return false;
+      }
+    }
     return matchesArrivalQuery(arr, activeSearch);
   });
 
@@ -835,15 +865,26 @@ export function renderDocumentComparison(root, d, _legacy) {
   }
   const ignoredReceipts = buildIgnoredReceiptsList(d.masuk);
 
+  const kpiSiapDone = activeArrivalsAll.filter((a) => a.readinessCategory === 'SIAP_DONE').length;
+  const kpiSiapDoneSelisih = activeArrivalsAll.filter((a) => a.readinessCategory === 'SIAP_DONE_SELISIH').length;
+  const kpiDataBelumLengkap = activeArrivalsAll.filter((a) => a.readinessCategory === 'DATA_BELUM_LENGKAP').length;
+  const kpiDraftBaru = activeArrivalsAll.filter((a) => a.hasAutoDraft).length;
+  const kpiBelumLengkap = activeArrivalsAll.filter((a) => a.readinessCategory === 'BELUM_LENGKAP').length;
+
   html +=
     '<div class="card">' +
     '<div class="toolbar">' +
     '<div class="search-wrap" style="flex:1;min-width:220px"><input id="va-arr-search" type="search" class="input" placeholder="Cari Receiving ID, No. SJ, No. PO, SKU, plat, supplier…" value="' + esc(activeSearch) + '" /></div>' +
     '<select id="va-arr-status" class="input filter-select" aria-label="Filter status aktif">' +
     '<option value="all"' + (activeStatusFilter === 'all' ? ' selected' : '') + '>Semua Aktif (' + fmtNum(activeArrivalsAll.length) + ')</option>' +
+    '<option value="SIAP_DONE"' + (activeStatusFilter === 'SIAP_DONE' ? ' selected' : '') + '>Siap DONE (' + fmtNum(kpiSiapDone) + ')</option>' +
+    '<option value="SIAP_DONE_SELISIH"' + (activeStatusFilter === 'SIAP_DONE_SELISIH' ? ' selected' : '') + '>Siap DONE dgn Selisih (' + fmtNum(kpiSiapDoneSelisih) + ')</option>' +
+    '<option value="DATA_BELUM_LENGKAP"' + (activeStatusFilter === 'DATA_BELUM_LENGKAP' ? ' selected' : '') + '>Data Belum Lengkap (' + fmtNum(kpiDataBelumLengkap) + ')</option>' +
+    '<option value="DRAFT_BARU"' + (activeStatusFilter === 'DRAFT_BARU' ? ' selected' : '') + '>Draft SJ Baru (' + fmtNum(kpiDraftBaru) + ')</option>' +
+    '<option value="PERLU_PEMERIKSAAN"' + (activeStatusFilter === 'PERLU_PEMERIKSAAN' ? ' selected' : '') + '>Perlu Pemeriksaan (' + fmtNum(kpiPeriksa) + ')</option>' +
+    '<option value="BELUM_LENGKAP"' + (activeStatusFilter === 'BELUM_LENGKAP' ? ' selected' : '') + '>Belum Lengkap (' + fmtNum(kpiBelumLengkap) + ')</option>' +
     '<option value="MENUNGGU"' + (activeStatusFilter === 'MENUNGGU' ? ' selected' : '') + '>Menunggu</option>' +
     '<option value="PROSES"' + (activeStatusFilter === 'PROSES' ? ' selected' : '') + '>Proses</option>' +
-    '<option value="PERLU_PEMERIKSAAN"' + (activeStatusFilter === 'PERLU_PEMERIKSAAN' ? ' selected' : '') + '>Perlu Pemeriksaan</option>' +
     '</select>' +
     '<input id="va-arr-from" type="date" class="input filter-date" value="' + esc(activeDateFrom) + '" aria-label="Dari tanggal" />' +
     '<input id="va-arr-to" type="date" class="input filter-date" value="' + esc(activeDateTo) + '" aria-label="Sampai tanggal" />' +

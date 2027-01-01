@@ -62,6 +62,11 @@ export interface SuratJalanRecord {
   sjCompletedByEmail?: string;
   sjCompletedRole?: 'admin' | 'super_admin';
   sjCompletionSnapshot?: Record<string, unknown>;
+  isAutoDraft?: boolean;
+  draftStatus?: 'DRAFT_AUTO' | 'DATA_BELUM_LENGKAP' | 'MANUAL';
+  dataIncomplete?: boolean;
+  missingFields?: string[];
+  draftSourceNote?: string;
 }
 
 export interface SuratJalanInputPayload {
@@ -272,6 +277,12 @@ export function normalizeVehiclePlate(raw: unknown): string {
     .toUpperCase();
 }
 
+export function plateCompareKey(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
+}
+
 export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
   const src = raw && typeof raw === 'object' ? raw : {};
   const rawSj = String(src.sjNumber ?? '').trim();
@@ -344,6 +355,13 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
     ...(src.sjCompletionSnapshot && typeof src.sjCompletionSnapshot === 'object'
       ? { sjCompletionSnapshot: src.sjCompletionSnapshot }
       : {}),
+    ...(src.isAutoDraft === true ? { isAutoDraft: true } : {}),
+    ...(src.draftStatus ? { draftStatus: src.draftStatus } : {}),
+    ...(src.dataIncomplete === true ? { dataIncomplete: true } : {}),
+    ...(Array.isArray(src.missingFields) && src.missingFields.length
+      ? { missingFields: src.missingFields.map((f: unknown) => String(f)).filter(Boolean) }
+      : {}),
+    ...(src.draftSourceNote ? { draftSourceNote: String(src.draftSourceNote).trim().slice(0, 500) } : {}),
   };
 }
 
@@ -508,6 +526,14 @@ export function buildSuratJalanRecord(
     exp: String(existing?.exp ?? '').trim(),
     qty: validated.qty,
   };
+  // When Admin validates and saves a completed qty > 0, clear incomplete-draft blockers
+  if (validated.qty > 0 && record.dataIncomplete) {
+    delete record.dataIncomplete;
+    delete record.missingFields;
+    if (record.draftStatus === 'DATA_BELUM_LENGKAP') {
+      record.draftStatus = 'MANUAL';
+    }
+  }
   if (existing && existing.id) {
     stampUpdateMetadata(record, existing);
   } else {

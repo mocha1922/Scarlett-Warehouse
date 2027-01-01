@@ -486,7 +486,7 @@ export function renderPindah(root, d, an) {
   function editMoves(selected: typeof snapshots, anchorEl?: HTMLElement | null) {
     if (!selected.length) return;
     const mounted = mountInlineContainer({
-      anchor: anchorEl?.closest<HTMLElement>('.card') || bulk.closest<HTMLElement>('.card') || root,
+      anchor: (anchorEl?.closest('.card') as HTMLElement | null) || (bulk?.closest?.('.card') as HTMLElement | null) || root,
       fallbackContainer: root,
       groupScope: root,
       panelKey: 'pindah-inline-edit',

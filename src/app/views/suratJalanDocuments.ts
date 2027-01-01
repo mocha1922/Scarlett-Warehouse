@@ -3397,14 +3397,17 @@ function bindCreateFormHandlers(
               '<li><strong>SJ ' + esc(m.sjNumber) + '</strong> pernah dicatat pada kedatangan <strong class="mono">' + esc(m.previousReceivingId) + '</strong> (' + esc(formatDateId(m.previousTgl)) + ', Plat ' + esc(m.previousPlate) + ', PO: ' + esc(m.previousPoNumbers.join(', ')) + ', Qty SJ ' + fmtNum(m.previousTotalQty) + ', Diterima ' + fmtNum(m.previousReceivedQty) + ', Status: ' + esc(m.previousStatusLabel) + ').</li>'
           )
           .join('');
-        confirmDialog(
-          'Peringatan Pemeriksaan Duplikasi Surat Jalan',
-          '<p>Ditemukan nomor SJ dan rincian PO/SKU/Qty yang sama dengan kedatangan sebelumnya:</p>' +
-            '<ul style="margin:8px 0 10px 18px;font-size:13px">' + dupListHtml + '</ul>' +
-            '<p>Sistem <strong>tidak menggabungkan</strong> data ini dengan kedatangan lama. Pastikan ini bukan input ganda. Tetap simpan sebagai kedatangan baru terpisah (<strong>' + esc(res.arrivalId) + '</strong>)?</p>',
-          executeCommitArrival,
-          false
-        );
+        void confirmActionModal({
+          title: 'Peringatan Pemeriksaan Duplikasi Surat Jalan',
+          message:
+            '<p style="margin:0">Ditemukan nomor SJ dan rincian PO/SKU/Qty yang sama dengan kedatangan sebelumnya:</p>' +
+            '<ul style="margin:8px 0 0 18px;font-size:13px">' + dupListHtml + '</ul>',
+          isHtml: true,
+          impact: 'Sistem tidak menggabungkan data ini dengan kedatangan lama. Pastikan ini bukan input ganda. Tetap simpan sebagai kedatangan baru terpisah (' + res.arrivalId + ')?',
+          impactTone: 'warn',
+          confirmLabel: 'Tetap Simpan Terpisah',
+          onConfirm: executeCommitArrival,
+        });
         return;
       }
 

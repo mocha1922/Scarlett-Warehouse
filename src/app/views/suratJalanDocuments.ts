@@ -53,6 +53,11 @@ import {
   type AutoFillProductLine,
   type CreateArrivalFromReceiptsConflict,
 } from '../core/suratJalanCreateFromReceipts.ts';
+import {
+  formatLineStatusIndonesian,
+  previewEditSuratJalanLineQty,
+  sjRequiresEditReason,
+} from '../core/suratJalanLineMutations.ts';
 import { curData, getWhMeta, pullSharedWarehouseState, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
 import {
@@ -150,6 +155,85 @@ interface AutoFillFormState {
 
 let autoFillState: AutoFillFormState | null = null;
 let isSavingAutoFill = false;
+
+let createWizardStep: 1 | 2 | 3 = 1;
+let activeLineAddTarget: {
+  warehouseId: string;
+  docKey: string;
+  arrivalKey: string;
+  sjNumber: string;
+  defaultPo: string;
+  requiresReason: boolean;
+} | null = null;
+let activeLineEditId = '';
+let activeSjHistoryKey = '';
+let isMutatingLine = false;
+let lastRenderedWarehouseId = '';
+let wizardErrors: Record<string, string> = {};
+
+function lockIconSvg(): string {
+  return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+}
+
+function pencilIconSvg(): string {
+  return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+}
+
+function trashIconSvg(): string {
+  return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>';
+}
+
+function renderPlainStatusBadge(
+  category: string,
+  labelText: string,
+  isDone = false
+): string {
+  if (isDone || category === 'SELESAI') {
+    return '<span class="sj-st-badge sj-st-done">' + lockIconSvg() + '<span>' + esc(labelText || 'Selesai') + '</span></span>';
+  }
+  if (category === 'DATA_BELUM_LENGKAP') {
+    return '<span class="sj-st-badge sj-st-incomplete">Data Belum Lengkap</span>';
+  }
+  if (category === 'PERLU_PEMERIKSAAN') {
+    return '<span class="sj-st-badge sj-st-review">' + esc(labelText || 'Perlu Diperiksa') + '</span>';
+  }
+  if (category === 'SIAP_DONE' || category === 'COCOK') {
+    return '<span class="sj-st-badge sj-st-ok">Cocok</span>';
+  }
+  if (category === 'LEBIH') {
+    return '<span class="sj-st-badge sj-st-over">' + esc(labelText || 'Lebih') + '</span>';
+  }
+  if (category === 'KURANG' || category === 'PARSIAL') {
+    return '<span class="sj-st-badge sj-st-short">' + esc(labelText || 'Kurang') + '</span>';
+  }
+  if (category === 'SIAP_DONE_SELISIH') {
+    const isOver = /lebih/i.test(labelText);
+    return '<span class="sj-st-badge ' + (isOver ? 'sj-st-over' : 'sj-st-short') + '">' + esc(labelText || 'Kurang') + '</span>';
+  }
+  return '<span class="sj-st-badge sj-st-incomplete">' + esc(labelText || 'Belum Diterima') + '</span>';
+}
+
+function renderQtyStepperControl(opts: {
+  id?: string;
+  dataAttr: string;
+  value: number | '';
+  ariaLabel: string;
+  placeholder?: string;
+}): string {
+  const valStr = opts.value !== '' && Number(opts.value) > 0 ? String(Math.floor(Number(opts.value))) : '';
+  return (
+    '<div class="sj-qty-stepper" data-qty-stepper>' +
+    '<button type="button" class="sj-qty-btn" data-qty-dec aria-label="Kurangi qty">−</button>' +
+    '<input type="number" inputmode="numeric" min="0" step="1" class="sj-qty-input"' +
+    (opts.id ? ' id="' + esc(opts.id) + '"' : '') +
+    ' ' + opts.dataAttr +
+    ' value="' + esc(valStr) + '"' +
+    ' placeholder="' + esc(opts.placeholder ?? '0') + '"' +
+    ' aria-label="' + esc(opts.ariaLabel) + '" />' +
+    '<button type="button" class="sj-qty-btn" data-qty-inc aria-label="Tambah qty">+</button>' +
+    '</div>'
+  );
+}
 
 function createEmptyBuilderState(): BuilderState {
   const signedInUser = window.__sgpCloud?.getUser?.();
@@ -251,18 +335,25 @@ function formatDateId(iso: string): string {
 function lineStatusBadge(
   status: 'BELUM' | 'PARSIAL' | 'COCOK' | 'LEBIH',
   allDone: boolean,
-  forceCompleted = false
+  forceCompleted = false,
+  variance = 0,
+  dataIncomplete = false
 ): string {
-  if (forceCompleted || (allDone && status === 'COCOK')) return '<span class="badge badge-ok">Selesai</span>';
+  if (forceCompleted || (allDone && status === 'COCOK')) {
+    return renderPlainStatusBadge('SELESAI', 'Selesai', true);
+  }
+  if (dataIncomplete) {
+    return renderPlainStatusBadge('DATA_BELUM_LENGKAP', 'Data Belum Lengkap');
+  }
   switch (status) {
     case 'COCOK':
-      return '<span class="badge badge-ok">Proses · Cocok</span>';
+      return renderPlainStatusBadge('COCOK', 'Cocok');
     case 'PARSIAL':
-      return '<span class="badge badge-info">Proses</span>';
+      return renderPlainStatusBadge('KURANG', variance < 0 ? 'Kurang ' + fmtNum(Math.abs(variance)) : 'Kurang');
     case 'LEBIH':
-      return '<span class="badge badge-err">Perlu Pemeriksaan</span>';
+      return renderPlainStatusBadge('LEBIH', variance > 0 ? 'Lebih ' + fmtNum(variance) : 'Lebih');
     default:
-      return '<span class="badge badge-muted">Menunggu</span>';
+      return renderPlainStatusBadge('BELUM_LENGKAP', 'Belum Diterima');
   }
 }
 
@@ -396,14 +487,20 @@ function buildArrivalCardsHtml(
     isSuperAdmin: boolean;
     emptyTitle: string;
     emptyDesc: string;
+    emptyCtaLabel?: string;
+    emptyCtaId?: string;
     suggestedByLineId?: Map<string, SuggestedReceiptCandidate[]>;
+    whData?: any;
+    warehouseId?: string;
   }
 ): string {
   if (list.length === 0) {
     return (
       '<div class="empty-state" style="padding:28px 16px">' +
-      '<h3>' + esc(opts.emptyTitle) + '</h3>' +
-      '<p class="muted">' + esc(opts.emptyDesc) + '</p>' +
+      '<p class="muted" style="margin:0 0 12px;font-size:14px">' + esc(opts.emptyDesc || opts.emptyTitle) + '</p>' +
+      (opts.emptyCtaLabel && opts.emptyCtaId
+        ? '<button type="button" class="btn btn-primary" id="' + esc(opts.emptyCtaId) + '">' + esc(opts.emptyCtaLabel) + '</button>'
+        : '') +
       '</div>'
     );
   }
@@ -419,51 +516,50 @@ function buildArrivalCardsHtml(
           : arr.simpleStatus === 'PROSES'
             ? ''
             : ' is-warn';
-    const varCls =
-      arr.totalVariance === 0 ? 'va-diff-ok' : arr.totalVariance < 0 ? 'va-diff-neg' : 'va-diff-pos';
-    const varStr = (arr.totalVariance > 0 ? '+' : '') + fmtNum(arr.totalVariance);
+    const arrIsDone = arr.simpleStatus === 'SELESAI';
+    const arrLineSummary = arr.hasDataIncomplete
+      ? 'Dokumen Belum diisi · Fisik ' + fmtNum(arr.totalReceivedQty)
+      : 'Dokumen ' + fmtNum(arr.totalExpectedQty) + ' · Fisik ' + fmtNum(arr.totalReceivedQty) +
+        (arr.totalVariance === 0
+          ? ' · Cocok'
+          : arr.totalVariance < 0
+            ? ' · Kurang ' + fmtNum(Math.abs(arr.totalVariance))
+            : ' · Lebih ' + fmtNum(arr.totalVariance));
 
+    // LEVEL 1: KEDATANGAN (ID Kedatangan, Plat, Tanggal)
     html +=
       '<div class="va-arrival-card" data-va-card="' + esc(arr.arrivalKey) + '">' +
       '<div class="va-arrival-head" data-va-toggle="' + esc(arr.arrivalKey) + '">' +
       '<div class="va-arrival-head-left">' +
       '<div class="va-arrival-title-row">' +
       '<span class="va-plate-badge">' + esc(arr.vehiclePlate || 'TANPA PLAT') + '</span>' +
-      '<span class="va-rcv-badge" title="Receiving ID unik kedatangan mobil">' + esc(arr.receivingId) + '</span>' +
-      (arr.simpleStatus === 'SELESAI'
-        ? '<span class="badge ' + esc(arr.simpleStatusBadgeCls) + '">' + esc(arr.simpleStatusLabel) + '</span>'
-        : '<span class="badge ' + esc(arr.readinessBadgeCls) + '">' + esc(arr.readinessLabel) + '</span>') +
-      (arr.hasAutoDraft && arr.simpleStatus !== 'SELESAI' ? '<span class="va-pill" style="background:var(--info-bg);color:var(--info-text);border-color:var(--info-border)">Draft SJ Baru</span>' : '') +
+      '<span class="va-rcv-badge" title="ID unik kedatangan mobil">' + esc(arr.receivingId) + '</span>' +
+      renderPlainStatusBadge(
+        arrIsDone ? 'SELESAI' : arr.readinessCategory,
+        arrIsDone ? 'Selesai' : arr.readinessLabel,
+        arrIsDone
+      ) +
+      (arr.hasAutoDraft && !arrIsDone ? '<span class="va-pill">Draft</span>' : '') +
       (arr.hasForceCompleted ? '<span class="va-pill">Administratif</span>' : '') +
-      (!arr.hasForceCompleted && arr.hasVarianceCompleted ? '<span class="badge badge-warn">Dengan Selisih</span>' : '') +
       '<span class="va-pill is-sj">' + fmtNum(arr.totalSj) + ' SJ</span>' +
-      '<span class="va-pill is-po">' + fmtNum(arr.totalPo) + ' PO</span>' +
-      '<span class="va-pill">' + fmtNum(arr.totalLines) + ' SKU</span>' +
+      '<span class="va-pill">' + fmtNum(arr.totalLines) + ' Barang</span>' +
       '</div>' +
       '<div class="va-arrival-meta">' +
-      '<span>Tgl: <strong>' + esc(formatDateId(arr.tgl)) + '</strong></span>' +
+      '<span>Tanggal: <strong>' + esc(formatDateId(arr.tgl)) + '</strong></span>' +
       '<span>Supplier: <strong>' + esc(arr.suppliers.join(', ') || '—') + '</strong></span>' +
-      (arr.driverName ? '<span>Driver: <strong>' + esc(arr.driverName) + '</strong></span>' : '') +
-      (arr.createdBy.length ? '<span>Admin: ' + esc(arr.createdBy.join(', ')) + '</span>' : '') +
+      (arr.driverName ? '<span>Pengemudi: <strong>' + esc(arr.driverName) + '</strong></span>' : '') +
       '</div>' +
-      (arr.ambiguousCount > 0 && arr.simpleStatus !== 'SELESAI'
-        ? '<div class="muted" style="font-size:12px;color:var(--warn-text)">⚠ ' + fmtNum(arr.ambiguousCount) + ' Barang Masuk cocok ke lebih dari 1 tujuan — periksa dan hubungkan manual di panel pemeriksaan.</div>'
-        : '') +
-      (arr.hasDataIncomplete && arr.simpleStatus !== 'SELESAI'
-        ? '<div class="muted" style="font-size:12px;color:var(--warn-text)">⚠ Draft SJ otomatis — lengkapi Qty Dokumen SJ (dan header kosong) melalui Edit Kedatangan sebelum DONE.</div>'
+      (arr.ambiguousCount > 0 && !arrIsDone
+        ? '<div class="muted" style="font-size:12px;color:#9a3412">⚠ ' + fmtNum(arr.ambiguousCount) + ' barang masuk cocok ke lebih dari 1 dokumen — periksa di bagian Perlu Diperiksa.</div>'
         : '') +
       '</div>' +
       '<div class="va-arrival-head-right">' +
       '<div class="va-progress-box">' +
-      '<div class="va-progress-nums">' +
-      (arr.hasDataIncomplete
-        ? '<span>Aktual <strong>' + fmtNum(arr.totalReceivedQty) + '</strong> PCS · SJ <strong>Belum diisi</strong></span><span class="badge badge-warn" style="font-size:10.5px">Data Belum Lengkap</span>'
-        : '<span>Aktual <strong>' + fmtNum(arr.totalReceivedQty) + '</strong> / SJ <strong>' + fmtNum(arr.totalExpectedQty) + '</strong> PCS</span><span class="' + varCls + '">Selisih ' + varStr + '</span>') +
-      '</div>' +
+      '<div class="va-progress-nums"><span>' + esc(arrLineSummary) + '</span></div>' +
       '<div class="va-progress-track"><div class="va-progress-fill' + fillCls + '" style="width:' + arr.progressPct + '%"></div></div>' +
       '</div>' +
       '<button type="button" class="btn btn-sm" data-va-toggle-btn="' + esc(arr.arrivalKey) + '">' +
-      (isExpanded ? 'Tutup' : 'Detail') +
+      (isExpanded ? 'Tutup' : 'Buka Detail') +
       '</button>' +
       '</div>' +
       '</div>';
@@ -471,99 +567,189 @@ function buildArrivalCardsHtml(
     if (isExpanded) {
       const hasAnyDone = arr.sjs.some((s) => s.hasAnyDone);
       html += '<div class="va-arrival-body">';
-      if (opts.allowOperationalActions) {
-        html +=
-          '<div class="toolbar" style="margin-bottom:12px">' +
-          '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-          (arr.canSubmitAllDone
-            ? '<button type="button" class="btn btn-primary btn-sm" data-va-done-arrival="' + esc(arr.arrivalKey) + '">Selesaikan Penerimaan' + (arr.readySjDocKeys.length > 1 ? ' (' + fmtNum(arr.readySjDocKeys.length) + ' SJ)' : '') + '</button>'
-            : '') +
-          (arr.canEdit
-            ? '<button type="button" class="btn btn-sm" data-va-edit-arrival="' + esc(arr.arrivalKey) + '">Edit Kedatangan</button>'
-            : '') +
-          (!hasAnyDone
-            ? '<button type="button" class="btn btn-sm btn-danger" data-va-delete-arrival="' + esc(arr.arrivalKey) + '">Hapus</button>'
-            : '<span class="muted" style="font-size:12px">Dokumen sudah selesai (terkunci)</span>') +
-          '</div>' +
-          (arr.ket ? '<span class="muted" style="font-size:12px">Catatan: ' + esc(arr.ket) + '</span>' : '') +
-          '</div>';
-      } else if (arr.ket) {
-        html += '<p class="muted" style="margin:0 0 10px;font-size:12px">Catatan: ' + esc(arr.ket) + '</p>';
+      if (arr.ket) {
+        html += '<p class="muted" style="margin:0 0 10px;font-size:12.5px">Catatan kedatangan: <strong>' + esc(arr.ket) + '</strong></p>';
       }
 
+      // LEVEL 2: SURAT JALAN
       for (const sj of arr.sjs) {
-        const sjVarCls = sj.variance === 0 ? 'va-diff-ok' : sj.variance < 0 ? 'va-diff-neg' : 'va-diff-pos';
-        const sjVarStr = (sj.variance > 0 ? '+' : '') + fmtNum(sj.variance);
+        const isAddingHere =
+          Boolean(activeLineAddTarget) &&
+          activeLineAddTarget!.docKey === sj.datedDocKey &&
+          activeLineAddTarget!.arrivalKey === arr.arrivalKey;
+        const isShowingHistory = activeSjHistoryKey === sj.sjInstanceKey;
+        const sjLineSummary = sj.dataIncomplete
+          ? 'Dokumen Belum diisi · Fisik ' + fmtNum(sj.totalReceivedQty) + ' · Data Belum Lengkap'
+          : 'Dokumen ' + fmtNum(sj.totalExpectedQty) + ' · Fisik ' + fmtNum(sj.totalReceivedQty) +
+            (sj.variance === 0
+              ? ' · Cocok'
+              : sj.variance < 0
+                ? ' · Kurang ' + fmtNum(Math.abs(sj.variance))
+                : ' · Lebih ' + fmtNum(sj.variance));
+        const defaultPoForAdd = sj.pos[0]?.poNumber || sj.sjNumber;
+
         html +=
           '<div class="va-sj-block">' +
           '<div class="va-sj-head">' +
+          '<div style="display:flex;flex-direction:column;gap:4px">' +
           '<div style="display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center">' +
-          '<span class="va-pill is-sj">SJ: ' + esc(sj.sjNumber) + '</span>' +
-          '<span class="badge ' + esc(sj.allDone ? sj.simpleStatusBadgeCls : sj.readinessBadgeCls) + '">' + esc(sj.allDone ? sj.simpleStatusLabel : sj.readinessLabel) + '</span>' +
-          (sj.isAutoDraft && !sj.allDone ? '<span class="va-pill" style="background:var(--info-bg);color:var(--info-text);border-color:var(--info-border)">Draft SJ Baru</span>' : '') +
-          (sj.forceCompleted ? '<span class="va-pill">Administratif</span>' : '') +
-          (!sj.forceCompleted && sj.sjCompletionType === 'WITH_VARIANCE' ? '<span class="badge badge-warn">Dengan Selisih</span>' : '') +
+          '<span class="va-pill is-sj">Surat Jalan: ' + esc(sj.sjNumber) + '</span>' +
+          renderPlainStatusBadge(
+            sj.allDone ? 'SELESAI' : sj.readinessCategory,
+            sj.allDone ? (sj.forceCompleted ? 'Selesai Administratif' : 'Selesai') : sj.readinessLabel,
+            sj.allDone
+          ) +
+          (sj.supplierConflict && !sj.allDone ? '<span class="sj-st-badge sj-st-review">Supplier bentrok</span>' : '') +
           '<span style="font-size:12px;color:var(--text-muted)">Supplier: <strong>' + esc(sj.supplier || '—') + '</strong></span>' +
           '</div>' +
-          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
-          (sj.dataIncomplete
-            ? '<span style="font-size:12px">Qty SJ: <strong style="color:var(--warn-text)">Belum diisi</strong> · Qty Aktual: <strong>' + fmtNum(sj.totalReceivedQty) + '</strong></span>'
-            : '<span style="font-size:12px">Qty SJ: <strong>' + fmtNum(sj.totalExpectedQty) + '</strong> · Qty Aktual: <strong>' + fmtNum(sj.totalReceivedQty) + '</strong> · Selisih: <strong class="' + sjVarCls + '">' + sjVarStr + '</strong></span>') +
-          (opts.allowOperationalActions && !sj.allDone && sj.dataIncomplete
-            ? '<button type="button" class="btn btn-primary btn-sm" data-va-edit-arrival="' + esc(arr.arrivalKey) + '">Lengkapi Data SJ</button>'
-            : opts.allowOperationalActions && !sj.allDone
-              ? '<button type="button" class="btn ' + (sj.canSubmitDone ? 'btn-primary ' : '') + 'btn-sm" data-open-complete-sj="' + esc(sj.datedDocKey) + '" data-open-complete-arrival="' + esc(arr.arrivalKey) + '">Selesaikan Penerimaan</button>'
-              : '') +
-          (opts.allowOperationalActions && opts.isSuperAdmin && !sj.allDone
-            ? '<button type="button" class="btn btn-sm btn-force-complete" data-force-complete-sj="' + esc(sj.datedDocKey) + '" data-force-complete-arrival="' + esc(arr.arrivalKey) + '">Selesaikan Administratif</button>'
+          '<div class="sj-line-summary">' + esc(sjLineSummary) + '</div>' +
+          (sj.lastUpdatedBy || sj.lastUpdatedAt
+            ? '<div class="sj-updated-meta">Diperbarui oleh <strong>' + esc(sj.lastUpdatedBy || 'Admin') + '</strong>' + (sj.lastUpdatedAt ? ' · ' + esc(sj.lastUpdatedAt) : '') + '</div>'
             : '') +
-          '</div></div>' +
-          (!sj.allDone && sj.dataIncomplete
-            ? '<div style="padding:10px 14px 0"><div class="inline-alert warn" style="margin:0;font-size:12.5px">' +
-              '<strong>Draft SJ Baru — Data Belum Lengkap:</strong> ' +
-              esc(sj.missingFields.join(', ') || 'Qty Dokumen SJ') +
-              '. Qty Barang Masuk aktual (' + fmtNum(sj.totalReceivedQty) + ' PCS) sudah terhubung dan TIDAK otomatis disalin menjadi Qty Dokumen. Klik <strong>Lengkapi Data SJ</strong> untuk mengisi Qty Dokumen asli sebelum menekan DONE.' +
-              '</div></div>'
-            : '') +
-          (sj.forceCompleted
-            ? '<div style="padding:10px 14px 0">' +
-              renderForceCompletedBannerHtml({
-                type: sj.forceCompletedType,
-                statusLabel: sj.forceCompletedStatusLabel,
-                by: sj.forceCompletedBy,
-                at: sj.forceCompletedAt,
-                reason: sj.forceCompletedReason,
-                snapshot: sj.forceCompletedSnapshot,
-              }) +
+          '</div>' +
+          // 1 PRIMARY CTA ("Selesaikan Penerimaan", disabled with reason below if blocked) + 1 SECONDARY ("+ Tambah Barang") + "⋯" OVERFLOW MENU
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start">' +
+          (opts.allowOperationalActions && !sj.allDone
+            ? '<button type="button" class="btn btn-sm" data-open-add-line="' + esc(sj.datedDocKey) + '" data-add-line-arrival="' + esc(arr.arrivalKey) + '" data-add-line-sj="' + esc(sj.sjNumber) + '" data-add-line-po="' + esc(defaultPoForAdd) + '">+ Tambah Barang</button>' +
+              '<div class="sj-done-cta-wrap">' +
+              '<button type="button" class="btn btn-primary btn-sm" data-open-complete-sj="' + esc(sj.datedDocKey) + '" data-open-complete-arrival="' + esc(arr.arrivalKey) + '"' + (sj.canDoneAction ? '' : ' disabled') + '>Selesaikan Penerimaan</button>' +
+              (!sj.canDoneAction && sj.disableDoneReason
+                ? '<div class="sj-done-reason">' + esc(sj.disableDoneReason) + '</div>'
+                : '') +
               '</div>'
-            : sj.sjCompleted && sj.sjCompletionType === 'WITH_VARIANCE'
-              ? '<div style="padding:10px 14px 0">' +
-                renderVarianceCompletedBannerHtml({
-                  label: sj.sjCompletionLabel,
-                  category: sj.sjCompletionReasonCategory,
-                  reason: sj.sjCompletionReason,
-                  by: sj.sjCompletedBy,
-                  at: sj.sjCompletedAt,
-                  snapshot: sj.sjCompletionSnapshot,
-                }) +
-                '</div>'
-              : '');
+            : '') +
+          (opts.allowOperationalActions || sj.recentHistory.length > 0
+            ? '<details class="sj-more-menu">' +
+              '<summary class="sj-more-trigger" aria-label="Menu aksi lainnya">⋯</summary>' +
+              '<div class="sj-more-list">' +
+              (opts.allowOperationalActions && !sj.allDone && arr.canEdit
+                ? '<button type="button" class="sj-more-item" data-va-edit-arrival="' + esc(arr.arrivalKey) + '"><span>Ubah Info Kedatangan</span></button>'
+                : '') +
+              (sj.recentHistory.length > 0
+                ? '<button type="button" class="sj-more-item" data-toggle-sj-history="' + esc(sj.sjInstanceKey) + '"><span>' + (isShowingHistory ? 'Tutup Riwayat Perubahan' : 'Riwayat Perubahan (' + fmtNum(sj.recentHistory.length) + ')') + '</span></button>'
+                : '') +
+              (opts.allowOperationalActions && opts.isSuperAdmin && !sj.allDone
+                ? '<button type="button" class="sj-more-item is-warn" data-force-complete-sj="' + esc(sj.datedDocKey) + '" data-force-complete-arrival="' + esc(arr.arrivalKey) + '"><span>Selesaikan Administratif</span><span>Super Admin</span></button>'
+                : '') +
+              (opts.allowOperationalActions && !hasAnyDone
+                ? '<button type="button" class="sj-more-item is-danger" data-va-delete-arrival="' + esc(arr.arrivalKey) + '"><span>Hapus Kedatangan</span></button>'
+                : '') +
+              '</div></details>'
+            : '') +
+          '</div></div>';
 
+        // Supplier conflict warning banner
+        if (!sj.allDone && sj.supplierConflict) {
+          html +=
+            '<div style="padding:10px 14px 0"><div class="inline-alert warn" style="margin:0;font-size:12.5px">' +
+            '<strong>Supplier bentrok:</strong> Supplier barang masuk tidak sama dengan supplier Surat Jalan ini. Supplier tidak diubah otomatis dan tombol Selesaikan Penerimaan diblokir sampai diperiksa.' +
+            '</div></div>';
+        }
+
+        // Data Belum Lengkap notice
+        if (!sj.allDone && sj.dataIncomplete) {
+          html +=
+            '<div style="padding:10px 14px 0"><div class="inline-alert warn" style="margin:0;font-size:12.5px">' +
+            '<strong>Data Belum Lengkap:</strong> ' + esc(sj.disableDoneReason || 'Qty Dokumen belum diisi') +
+            '. Klik ikon pensil (✎) pada baris barang di bawah untuk mengisi Qty Dokumen.' +
+            '</div></div>';
+        }
+
+        // Inline Add Line Panel (Fitur 1)
+        if (isAddingHere && !sj.allDone) {
+          html +=
+            '<div class="sj-line-panel" id="sj-add-line-panel">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">' +
+            '<strong style="font-size:14px">Tambah Barang ke SJ ' + esc(sj.sjNumber) + '</strong>' +
+            '<button type="button" class="btn btn-sm" id="sj-add-line-cancel">Batal</button>' +
+            '</div>' +
+            '<div class="form-grid">' +
+            '<label class="field">Nomor PO *<input class="input mono" id="sj-al-po" list="sj-pos" value="' + esc(activeLineAddTarget!.defaultPo) + '" placeholder="Mis. PO-1001" /><div class="sj-field-error" id="sj-al-po-err"></div></label>' +
+            '<label class="field">Cari Produk (Nama / SKU / Barcode) *<input class="input" id="sj-al-sku" list="sj-products-bc" placeholder="Ketik nama produk atau SKU…" /><div class="sj-field-error" id="sj-al-sku-err"></div></label>' +
+            '<div class="field"><span>Qty Dokumen (kosongkan jika belum tahu)</span>' +
+            renderQtyStepperControl({ id: 'sj-al-qty', dataAttr: 'data-al-qty', value: '', ariaLabel: 'Qty Dokumen barang baru', placeholder: 'Kosong' }) +
+            '<div class="sj-field-error" id="sj-al-qty-err"></div></div>' +
+            (activeLineAddTarget!.requiresReason
+              ? '<label class="field">Alasan Penambahan *<input class="input" id="sj-al-reason" maxlength="500" placeholder="Contoh: Susulan dari supplier, min. 5 karakter" /><div class="sj-field-error" id="sj-al-reason-err"></div></label>'
+              : '<label class="field">Alasan (opsional)<input class="input" id="sj-al-reason" maxlength="500" placeholder="Opsional" /></label>') +
+            '</div>' +
+            '<div id="sj-al-general-err" class="sj-field-error" style="margin-top:4px"></div>' +
+            '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;flex-wrap:wrap">' +
+            '<button type="button" class="btn" id="sj-add-line-cancel-2">Batal</button>' +
+            '<button type="button" class="btn btn-primary" id="sj-add-line-submit">Simpan Barang</button>' +
+            '</div></div>';
+        }
+
+        // Inline SJ Change History Disclosure
+        if (isShowingHistory && sj.recentHistory.length > 0) {
+          html +=
+            '<div class="sj-line-panel" style="border-color:var(--border-strong)">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+            '<strong style="font-size:13.5px">Riwayat Perubahan SJ ' + esc(sj.sjNumber) + '</strong>' +
+            '<button type="button" class="btn btn-sm" data-toggle-sj-history="' + esc(sj.sjInstanceKey) + '">Tutup</button>' +
+            '</div>' +
+            '<div class="table-wrap"><table><thead><tr><th>Waktu</th><th>Oleh</th><th>Aksi</th><th>PO / SKU</th><th>Qty Dokumen</th><th>Alasan</th></tr></thead><tbody>' +
+            sj.recentHistory
+              .map((h) => {
+                const actLbl =
+                  h.action === 'ADD_LINE' ? 'Tambah Barang' : h.action === 'EDIT_QTY' ? 'Ubah Qty' : 'Hapus Baris';
+                const qtyText =
+                  h.action === 'ADD_LINE'
+                    ? (h.newQty && h.newQty > 0 ? fmtNum(h.newQty) : 'Belum diisi')
+                    : h.action === 'DELETE_LINE'
+                      ? fmtNum(h.oldQty || 0) + ' → Dihapus'
+                      : fmtNum(h.oldQty || 0) + ' → ' + (h.newQty && h.newQty > 0 ? fmtNum(h.newQty) : 'Belum diisi');
+                return (
+                  '<tr><td class="mono" style="font-size:12px">' + esc(h.at) + '</td>' +
+                  '<td><strong>' + esc(h.by) + '</strong></td>' +
+                  '<td>' + esc(actLbl) + '</td>' +
+                  '<td class="mono">' + esc(h.poNumber + ' · ' + h.sku) + '</td>' +
+                  '<td class="num"><strong>' + esc(qtyText) + '</strong></td>' +
+                  '<td>' + esc(h.reason || '—') + '</td></tr>'
+                );
+              })
+              .join('') +
+            '</tbody></table></div></div>';
+        }
+
+        if (sj.forceCompleted) {
+          html +=
+            '<div style="padding:10px 14px 0">' +
+            renderForceCompletedBannerHtml({
+              type: sj.forceCompletedType,
+              statusLabel: sj.forceCompletedStatusLabel,
+              by: sj.forceCompletedBy,
+              at: sj.forceCompletedAt,
+              reason: sj.forceCompletedReason,
+              snapshot: sj.forceCompletedSnapshot,
+            }) +
+            '</div>';
+        } else if (sj.sjCompleted && sj.sjCompletionType === 'WITH_VARIANCE') {
+          html +=
+            '<div style="padding:10px 14px 0">' +
+            renderVarianceCompletedBannerHtml({
+              label: sj.sjCompletionLabel,
+              category: sj.sjCompletionReasonCategory,
+              reason: sj.sjCompletionReason,
+              by: sj.sjCompletedBy,
+              at: sj.sjCompletedAt,
+              snapshot: sj.sjCompletionSnapshot,
+            }) +
+            '</div>';
+        }
+
+        // LEVEL 3: BARANG DI DALAM SJ
         for (const po of sj.pos) {
           const cumHtml =
             po.poCumulative && po.poCumulative.isMultiArrival
-              ? '<span class="va-po-cum-pill" title="Akumulasi PO lintas kedatangan — transaksi tetap terpisah per Receiving ID">Akumulasi PO (' +
+              ? '<span class="va-po-cum-pill">Total PO (' +
                 fmtNum(po.poCumulative.arrivalCount) +
-                ' kedatangan / ' +
-                fmtNum(po.poCumulative.sjCount) +
-                ' SJ): Aktual <strong>' +
+                ' kedatangan): Fisik <strong>' +
                 fmtNum(po.poCumulative.totalReceivedQty) +
-                '</strong> / Total SJ <strong>' +
+                '</strong> / Dokumen <strong>' +
                 fmtNum(po.poCumulative.totalSjQty) +
-                '</strong> PCS</span>'
+                '</strong></span>'
               : '';
-          const poVarCls = po.variance === 0 ? 'va-diff-ok' : po.variance < 0 ? 'va-diff-neg' : 'va-diff-pos';
-          const poVarStr = (po.variance > 0 ? '+' : '') + fmtNum(po.variance);
           html +=
             '<div class="va-po-block">' +
             '<div class="va-po-head">' +
@@ -571,17 +757,31 @@ function buildArrivalCardsHtml(
             '<span class="va-pill is-po">PO: ' + esc(po.poNumber) + '</span>' +
             cumHtml +
             '</div>' +
-            '<span class="muted" style="font-size:12px">Qty SJ: <strong>' + fmtNum(po.totalExpectedQty) + '</strong> · Qty Aktual: <strong>' + fmtNum(po.totalReceivedQty) + '</strong> · Selisih: <strong class="' + poVarCls + '">' + poVarStr + '</strong> PCS</span>' +
             '</div>' +
             '<div class="table-wrap"><table><thead><tr>' +
-            '<th>SKU &amp; Barcode</th><th>Nama Barang</th><th class="right">Qty SJ</th>' +
-            (appState.W.cur === 'gp1' ? '<th class="right">Storage</th><th>Packingan</th>' : '') +
-            '<th class="right">Qty Aktual</th><th class="right">Selisih</th><th>Status</th><th>Penerimaan</th>' +
+            '<th>Barang &amp; SKU</th>' +
+            '<th>Ringkasan Qty &amp; Status</th>' +
+            (appState.W.cur === 'gp1' ? '<th>Packingan GP1</th>' : '') +
+            '<th>Cocok dengan Barang Masuk</th>' +
+            (opts.allowOperationalActions && !sj.allDone ? '<th class="right" style="width:96px">Aksi</th>' : '') +
             '</tr></thead><tbody>';
 
           for (const ln of po.lines) {
-            const dCls = ln.variance === 0 ? 'va-diff-ok' : ln.variance < 0 ? 'va-diff-neg' : 'va-diff-pos';
-            const diffStr = (ln.variance > 0 ? '+' : '') + fmtNum(ln.variance);
+            const isIncompleteLine = ln.line.dataIncomplete === true || ln.expectedQty <= 0;
+            const statusTextShort = isIncompleteLine
+              ? 'Data Belum Lengkap'
+              : ln.receivedQty <= 0
+                ? 'Belum Diterima'
+                : ln.variance === 0
+                  ? 'Cocok'
+                  : ln.variance < 0
+                    ? 'Kurang ' + fmtNum(Math.abs(ln.variance))
+                    : 'Lebih ' + fmtNum(ln.variance);
+            const qtyLineFormula =
+              'Dokumen ' + (isIncompleteLine ? 'Belum diisi' : fmtNum(ln.expectedQty)) +
+              ' · Fisik ' + fmtNum(ln.receivedQty) +
+              ' · ' + statusTextShort;
+
             const receiptChips = ln.receipts.length
               ? '<div class="va-receipt-chips">' +
                 ln.receipts
@@ -592,38 +792,40 @@ function buildArrivalCardsHtml(
                       ' · ' +
                       esc(r.by || '-') +
                       (r.lok ? ' · ' + esc(r.lok) : '') +
-                      (r.exp ? ' · Exp ' + esc(r.exp) : '') +
                       '</span>'
                   )
                   .join('') +
                 '</div>'
-              : '<span class="muted" style="font-size:12px">Belum diterima</span>';
+              : '<span class="muted" style="font-size:12px">Belum ada barang masuk</span>';
+
+            const colSpanTotal =
+              3 + (appState.W.cur === 'gp1' ? 1 : 0) + (opts.allowOperationalActions && !sj.allDone ? 1 : 0);
 
             html +=
               '<tr>' +
-              '<td class="mono"><strong>' + esc(ln.line.sku) + '</strong>' + (ln.line.barcode ? '<div class="muted" style="font-size:11px">' + esc(ln.line.barcode) + '</div>' : '') + '</td>' +
               '<td><strong>' + esc(ln.line.nama || ln.line.sku) + '</strong>' +
-              (ln.line.productNote ? '<div style="white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px"><strong>Ket.</strong> ' + esc(ln.line.productNote) + '</div>' : '') +
-              (opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && ln.lineId ?
-                '<details style="margin-top:6px"><summary style="cursor:pointer">' + (ln.line.productNote ? 'Edit Keterangan' : '+ Keterangan') +
-                '</summary><textarea class="input" maxlength="500" rows="3" style="min-width:180px" aria-label="Keterangan produk ' + esc(ln.line.sku) + '" placeholder="Opsional, misalnya dus penyok">' + esc(ln.line.productNote || '') +
-                '</textarea><button type="button" class="btn btn-sm" data-note-line="' + esc(ln.lineId) + '">Simpan Keterangan</button></details>' : '') + '</td>' +
-              '<td class="right num">' + (ln.line.dataIncomplete || ln.expectedQty <= 0 ? '<span class="badge badge-warn">Belum diisi</span>' : '<strong>' + fmtNum(ln.expectedQty) + '</strong>') + '</td>' +
-              (appState.W.cur === 'gp1' ?
-                '<td class="right num">' + fmtNum(ln.receivedQty - (ln.line.gp1Packing?.qty || 0)) + '</td>' +
-                '<td>' +
-                (opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && !ln.line.gp1Packing?.done && ln.lineId
-                  ? '<div class="sj-pack-inline">' +
-                    '<input type="number" inputmode="numeric" min="0" step="1" class="input sj-pack-input" data-pack-input="' + esc(ln.lineId) + '" value="' + esc(ln.line.gp1Packing?.qty ?? '') + '" placeholder="0" aria-label="Packingan (PCS) ' + esc(ln.line.sku) + '" />' +
-                    '<button type="button" class="btn btn-sm btn-primary" data-pack-save="' + esc(ln.lineId) + '">Simpan</button>' +
-                    (ln.line.gp1Packing ? '<button type="button" class="btn btn-sm btn-danger" data-pack-remove="' + esc(ln.lineId) + '">Hapus</button>' : '') +
-                    '</div>'
-                  : '<strong>' + fmtNum(ln.line.gp1Packing?.qty || 0) + '</strong>') +
-                (ln.line.gp1Packing ? '<div class="muted" style="font-size:11px;margin-top:2px">' + esc(ln.line.gp1Packing.by + ' · ' + ln.line.gp1Packing.at) + '</div>' : '') +
-                '</td>' : '') +
-              '<td class="right num"><strong>' + fmtNum(ln.receivedQty) + '</strong></td>' +
-              '<td class="right num">' + (ln.line.dataIncomplete || ln.expectedQty <= 0 ? '<span class="muted">—</span>' : '<span class="' + dCls + '">' + diffStr + '</span>') + '</td>' +
-              '<td>' + (ln.line.dataIncomplete || ln.expectedQty <= 0 ? '<span class="badge badge-warn">Data Belum Lengkap</span>' : lineStatusBadge(ln.lineStatus, ln.allReceiptsDone, sj.forceCompleted || sj.sjCompleted)) + '</td>' +
+              '<div class="muted mono" style="font-size:11.5px">' + esc(ln.line.sku) + (ln.line.barcode ? ' · ' + esc(ln.line.barcode) : '') + '</div>' +
+              (ln.line.productNote ? '<div class="muted" style="font-size:12px;margin-top:4px">Catatan: ' + esc(ln.line.productNote) + '</div>' : '') +
+              '</td>' +
+              '<td>' +
+              '<div class="sj-line-summary"><span>' + esc(qtyLineFormula) + '</span>' +
+              lineStatusBadge(ln.lineStatus, ln.allReceiptsDone, sj.forceCompleted || sj.sjCompleted, ln.variance, isIncompleteLine) +
+              '</div>' +
+              (appState.W.cur === 'gp1'
+                ? '<div class="muted" style="font-size:11.5px;margin-top:3px">Rak Fisik ' + fmtNum(ln.receivedQty - (ln.line.gp1Packing?.qty || 0)) + ' + Packingan ' + fmtNum(ln.line.gp1Packing?.qty || 0) + '</div>'
+                : '') +
+              '</td>' +
+              (appState.W.cur === 'gp1'
+                ? '<td>' +
+                  (opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && !ln.line.gp1Packing?.done && ln.lineId
+                    ? '<div class="sj-pack-inline">' +
+                      '<input type="number" inputmode="numeric" min="0" step="1" class="input sj-pack-input" data-pack-input="' + esc(ln.lineId) + '" value="' + esc(ln.line.gp1Packing?.qty ?? '') + '" placeholder="0" aria-label="Packingan ' + esc(ln.line.sku) + '" />' +
+                      '<button type="button" class="btn btn-sm btn-primary" data-pack-save="' + esc(ln.lineId) + '">Simpan</button>' +
+                      (ln.line.gp1Packing ? '<button type="button" class="btn btn-sm btn-danger" data-pack-remove="' + esc(ln.lineId) + '">Hapus</button>' : '') +
+                      '</div>'
+                    : '<strong>' + fmtNum(ln.line.gp1Packing?.qty || 0) + '</strong>') +
+                  '</td>'
+                : '') +
               '<td>' + receiptChips +
               ((() => {
                 const sugs = opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && ln.lineId
@@ -633,13 +835,57 @@ function buildArrivalCardsHtml(
                 const totalSugQty = sugs.reduce((s, c) => s + Number(c.qty || 0), 0);
                 return (
                   '<div class="inline-alert info" style="margin:6px 0 4px;padding:6px 8px;font-size:11.5px">' +
-                  '<strong>Barang sudah tercatat di Barang Masuk</strong> (' + fmtNum(sugs.length) + ' transaksi, +' + fmtNum(totalSugQty) + ' PCS — ' + esc(sugs[0].matchHint) + '). Gunakan transaksi ini untuk menyelesaikan Surat Jalan?' +
+                  '<strong>Ada barang masuk belum terhubung</strong> (+' + fmtNum(totalSugQty) + ' PCS) ' +
+                  '<button type="button" class="btn btn-sm" style="margin-left:6px" data-pick-receipt="' + esc(ln.lineId) + '">Hubungkan</button>' +
                   '</div>'
                 );
               })()) +
-              (opts.allowOperationalActions && !sj.allDone && !sj.forceCompleted && !ln.allReceiptsDone && ln.lineId
-                ? '<div style="margin-top:4px"><button type="button" class="btn btn-sm" data-pick-receipt="' + esc(ln.lineId) + '">Hubungkan Barang Masuk</button></div>' : '') + '</td>' +
+              '</td>' +
+              (opts.allowOperationalActions && !sj.allDone
+                ? '<td class="right"><div class="sj-row-actions">' +
+                  '<button type="button" class="sj-icon-btn" data-edit-line-qty="' + esc(ln.lineId) + '" title="Ubah Qty Dokumen" aria-label="Ubah Qty Dokumen ' + esc(ln.line.sku) + '">' + pencilIconSvg() + '</button>' +
+                  '<button type="button" class="sj-icon-btn is-danger" data-delete-line="' + esc(ln.lineId) + '" title="Hapus baris" aria-label="Hapus baris ' + esc(ln.line.sku) + '">' + trashIconSvg() + '</button>' +
+                  '</div></td>'
+                : '') +
               '</tr>';
+
+            // Inline Edit Qty Dokumen Panel with Before -> After Preview (Fitur 2)
+            if (opts.allowOperationalActions && !sj.allDone && activeLineEditId && activeLineEditId === ln.lineId && opts.whData && opts.warehouseId) {
+              const prev = previewEditSuratJalanLineQty(opts.whData, opts.warehouseId, ln.lineId, ln.expectedQty);
+              const reqReason = prev ? prev.requiresReason : true;
+              html +=
+                '<tr><td colspan="' + colSpanTotal + '" style="padding:0;border-bottom:1.5px solid var(--accent-border)">' +
+                '<div class="sj-line-panel" id="sj-edit-qty-panel" style="margin:8px" data-edit-line-id="' + esc(ln.lineId) + '" data-edit-actual="' + esc(String(ln.receivedQty)) + '" data-edit-old-qty="' + esc(String(ln.expectedQty)) + '" data-edit-req-reason="' + (reqReason ? '1' : '0') + '">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">' +
+                '<div><strong style="font-size:14px">Ubah Qty Dokumen — ' + esc(ln.line.nama || ln.line.sku) + '</strong>' +
+                '<div class="muted" style="font-size:12px">Hanya mengubah Qty Dokumen Surat Jalan. Qty Fisik (' + fmtNum(ln.receivedQty) + ') dan saldo stok tidak berubah.</div></div>' +
+                '<button type="button" class="btn btn-sm" id="sj-eq-cancel">Batal</button>' +
+                '</div>' +
+                '<div class="form-grid">' +
+                '<div class="field"><span>Qty Dokumen Baru (kosong / 0 = Data Belum Lengkap)</span>' +
+                renderQtyStepperControl({ id: 'sj-eq-qty', dataAttr: 'data-eq-qty', value: ln.expectedQty > 0 ? ln.expectedQty : '', ariaLabel: 'Qty Dokumen baru', placeholder: 'Kosong' }) +
+                '<div class="sj-field-error" id="sj-eq-qty-err"></div></div>' +
+                '<label class="field">' + (reqReason ? 'Alasan Perubahan *' : 'Alasan Perubahan (opsional)') +
+                '<input class="input" id="sj-eq-reason" maxlength="500" placeholder="Contoh: Koreksi salah ketik dari kertas SJ (min. 5 karakter)" />' +
+                '<div class="sj-field-error" id="sj-eq-reason-err"></div></label>' +
+                '</div>' +
+                '<div class="sj-preview-grid" id="sj-eq-preview">' +
+                '<div><div class="sj-preview-col-label">Sebelum</div>' +
+                '<div>Qty Dokumen: <strong>' + (ln.expectedQty > 0 ? fmtNum(ln.expectedQty) : 'Belum diisi') + '</strong></div>' +
+                '<div>Selisih: <strong>' + (ln.expectedQty > 0 ? (ln.variance > 0 ? '+' : '') + fmtNum(ln.variance) : '—') + '</strong></div>' +
+                '<div>Status: <strong>' + esc(formatLineStatusIndonesian(ln.expectedQty, ln.receivedQty, false)) + '</strong></div></div>' +
+                '<div class="sj-preview-arrow">→</div>' +
+                '<div id="sj-eq-after"><div class="sj-preview-col-label">Sesudah</div>' +
+                '<div>Qty Dokumen: <strong>' + (ln.expectedQty > 0 ? fmtNum(ln.expectedQty) : 'Belum diisi') + '</strong></div>' +
+                '<div>Selisih: <strong>' + (ln.expectedQty > 0 ? (ln.variance > 0 ? '+' : '') + fmtNum(ln.variance) : '—') + '</strong></div>' +
+                '<div>Status: <strong>' + esc(formatLineStatusIndonesian(ln.expectedQty, ln.receivedQty, false)) + '</strong></div></div>' +
+                '</div>' +
+                '<div id="sj-eq-general-err" class="sj-field-error"></div>' +
+                '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;flex-wrap:wrap">' +
+                '<button type="button" class="btn" id="sj-eq-cancel-2">Batal</button>' +
+                '<button type="button" class="btn btn-primary" id="sj-eq-submit">Simpan Perubahan</button>' +
+                '</div></div></td></tr>';
+            }
           }
           html += '</tbody></table></div></div>';
         }
@@ -648,16 +894,30 @@ function buildArrivalCardsHtml(
 
       if (arr.unmatchedReceipts.length > 0) {
         html +=
-          '<div class="va-sj-block" style="margin-top:10px;border-color:var(--warn-border)">' +
-          '<div class="va-sj-head" style="background:var(--warn-bg)"><strong style="color:var(--warn-text)">Penerimaan Tambahan Di Luar Daftar Dokumen (' + fmtNum(arr.unmatchedReceipts.length) + ')</strong></div>' +
-          '<div class="table-wrap"><table><thead><tr><th>No. SJ</th><th>SKU</th><th>Nama Barang</th><th class="right">Qty Aktual</th><th>PIC &amp; Lokasi</th></tr></thead><tbody>' +
+          '<div class="va-sj-block" style="margin-top:10px;border-color:#fdba74">' +
+          '<div class="va-sj-head" style="background:#ffedd5"><strong style="color:#9a3412">Barang Masuk Tambahan Di Luar Daftar SJ (' + fmtNum(arr.unmatchedReceipts.length) + ')</strong></div>' +
+          '<div class="table-wrap"><table><thead><tr><th>No. SJ</th><th>Barang &amp; SKU</th><th class="right">Qty Fisik</th><th>PIC &amp; Lokasi</th></tr></thead><tbody>' +
           arr.unmatchedReceipts
             .map(
               (r) =>
-                '<tr><td class="mono">' + esc(r.sjNumber || r.noDoc || '-') + '</td><td class="mono">' + esc(r.sku || r.barcode || '-') + '</td><td>' + esc(r.nama || '-') + '</td><td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td><td>' + esc((r.by || '-') + (r.lok ? ' · ' + r.lok : '')) + '</td></tr>'
+                '<tr><td class="mono">' + esc(r.sjNumber || r.noDoc || '-') + '</td><td><strong>' + esc(r.nama || '-') + '</strong><div class="muted mono" style="font-size:11px">' + esc(r.sku || r.barcode || '-') + '</div></td><td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td><td>' + esc((r.by || '-') + (r.lok ? ' · ' + r.lok : '')) + '</td></tr>'
             )
             .join('') +
           '</tbody></table></div></div>';
+      }
+
+      // Sticky bottom summary + primary CTA on mobile for the expanded open arrival
+      if (opts.allowOperationalActions && !arrIsDone && arr.sjs.length > 0) {
+        const primarySj = arr.sjs.find((s) => !s.allDone) || arr.sjs[0];
+        html +=
+          '<div class="sj-sticky-bar">' +
+          '<div class="sj-line-summary">' + esc(arrLineSummary) + '</div>' +
+          '<div class="sj-done-cta-wrap">' +
+          '<button type="button" class="btn btn-primary" data-open-complete-sj="' + esc(primarySj.datedDocKey) + '" data-open-complete-arrival="' + esc(arr.arrivalKey) + '"' + (primarySj.canDoneAction ? '' : ' disabled') + '>Selesaikan Penerimaan</button>' +
+          (!primarySj.canDoneAction && primarySj.disableDoneReason
+            ? '<div class="sj-done-reason">' + esc(primarySj.disableDoneReason) + '</div>'
+            : '') +
+          '</div></div>';
       }
       html += '</div>';
     }
@@ -679,6 +939,14 @@ export function renderDocumentComparison(root, d, _legacy) {
   const isSuperAdmin = role === 'super_admin';
 
   const warehouse = appState.W.cur;
+  if (warehouse !== lastRenderedWarehouseId) {
+    lastRenderedWarehouseId = warehouse;
+    activeLineAddTarget = null;
+    activeLineEditId = '';
+    activeSjHistoryKey = '';
+    createWizardStep = 1;
+    wizardErrors = {};
+  }
   const warehouseName = getWhMeta(warehouse).nama;
   const master = filterActiveRecords(d.master);
   const register = filterActiveRecords(d.inboundRegister);
@@ -805,13 +1073,13 @@ export function renderDocumentComparison(root, d, _legacy) {
   const headerActions =
     suratJalanTab === 'aktif'
       ? '<button type="button" class="btn btn-primary btn-sm" id="va-toggle-create-btn">' +
-        (showCreateForm ? 'Tutup Form' : '+ Buat Kedatangan') +
+        (showCreateForm ? 'Tutup Form' : '+ Buat Surat Jalan') +
         '</button>'
-      : '<button type="button" class="btn btn-primary btn-sm" id="va-jump-create-btn">+ Buat Kedatangan</button>';
+      : '<button type="button" class="btn btn-primary btn-sm" id="va-jump-create-btn">+ Buat Surat Jalan</button>';
 
   let html = pageHeaderHtml(
     'Surat Jalan',
-    'Catat kedatangan mobil & dokumen SJ; sistem mencocokkan Barang Masuk Stockkeeper secara otomatis.',
+    'Catat kedatangan mobil dan dokumen Surat Jalan; sistem mencocokkan Barang Masuk secara otomatis.',
     headerActions
   );
 
@@ -905,15 +1173,15 @@ export function renderDocumentComparison(root, d, _legacy) {
   html +=
     '<div class="card">' +
     '<div class="toolbar">' +
-    '<div class="search-wrap" style="flex:1;min-width:220px"><input id="va-arr-search" type="search" class="input" placeholder="Cari Receiving ID, No. SJ, No. PO, SKU, plat, supplier…" value="' + esc(activeSearch) + '" /></div>' +
+    '<div class="search-wrap" style="flex:1;min-width:220px"><input id="va-arr-search" type="search" class="input" placeholder="Cari ID Kedatangan, No. SJ, No. PO, SKU, plat, supplier…" value="' + esc(activeSearch) + '" /></div>' +
     '<select id="va-arr-status" class="input filter-select" aria-label="Filter status aktif">' +
     '<option value="all"' + (activeStatusFilter === 'all' ? ' selected' : '') + '>Semua Aktif (' + fmtNum(activeArrivalsAll.length) + ')</option>' +
-    '<option value="SIAP_DONE"' + (activeStatusFilter === 'SIAP_DONE' ? ' selected' : '') + '>Siap DONE (' + fmtNum(kpiSiapDone) + ')</option>' +
-    '<option value="SIAP_DONE_SELISIH"' + (activeStatusFilter === 'SIAP_DONE_SELISIH' ? ' selected' : '') + '>Siap DONE dgn Selisih (' + fmtNum(kpiSiapDoneSelisih) + ')</option>' +
+    '<option value="SIAP_DONE"' + (activeStatusFilter === 'SIAP_DONE' ? ' selected' : '') + '>Cocok (' + fmtNum(kpiSiapDone) + ')</option>' +
+    '<option value="SIAP_DONE_SELISIH"' + (activeStatusFilter === 'SIAP_DONE_SELISIH' ? ' selected' : '') + '>Kurang / Lebih (' + fmtNum(kpiSiapDoneSelisih) + ')</option>' +
     '<option value="DATA_BELUM_LENGKAP"' + (activeStatusFilter === 'DATA_BELUM_LENGKAP' ? ' selected' : '') + '>Data Belum Lengkap (' + fmtNum(kpiDataBelumLengkap) + ')</option>' +
     '<option value="DRAFT_BARU"' + (activeStatusFilter === 'DRAFT_BARU' ? ' selected' : '') + '>Draft SJ Baru (' + fmtNum(kpiDraftBaru) + ')</option>' +
-    '<option value="PERLU_PEMERIKSAAN"' + (activeStatusFilter === 'PERLU_PEMERIKSAAN' ? ' selected' : '') + '>Perlu Pemeriksaan (' + fmtNum(kpiPeriksa) + ')</option>' +
-    '<option value="BELUM_LENGKAP"' + (activeStatusFilter === 'BELUM_LENGKAP' ? ' selected' : '') + '>Belum Lengkap (' + fmtNum(kpiBelumLengkap) + ')</option>' +
+    '<option value="PERLU_PEMERIKSAAN"' + (activeStatusFilter === 'PERLU_PEMERIKSAAN' ? ' selected' : '') + '>Perlu Diperiksa (' + fmtNum(kpiPeriksa) + ')</option>' +
+    '<option value="BELUM_LENGKAP"' + (activeStatusFilter === 'BELUM_LENGKAP' ? ' selected' : '') + '>Belum Diterima (' + fmtNum(kpiBelumLengkap) + ')</option>' +
     '<option value="MENUNGGU"' + (activeStatusFilter === 'MENUNGGU' ? ' selected' : '') + '>Menunggu</option>' +
     '<option value="PROSES"' + (activeStatusFilter === 'PROSES' ? ' selected' : '') + '>Proses</option>' +
     '</select>' +
@@ -924,14 +1192,18 @@ export function renderDocumentComparison(root, d, _legacy) {
     buildArrivalCardsHtml(filteredActive, {
       allowOperationalActions: true,
       isSuperAdmin,
-      emptyTitle: 'Tidak ada kedatangan aktif yang cocok',
-      emptyDesc: 'Klik "+ Buat Kedatangan" untuk mencatat Surat Jalan baru, atau buka tab Selesai / Riwayat.',
+      emptyTitle: 'Belum ada Surat Jalan aktif.',
+      emptyDesc: 'Belum ada Surat Jalan aktif yang cocok dengan filter ini.',
+      emptyCtaLabel: '+ Buat Surat Jalan',
+      emptyCtaId: 'va-empty-create-btn',
       suggestedByLineId,
+      whData: d,
+      warehouseId: warehouse,
     }) +
     '</div>';
 
   // Dedicated Panels:
-  // 1) "Barang Masuk Tanpa Surat Jalan" (NO_SJ_YET) with one-click Auto-Fill "+ Buat Kedatangan"
+  // 1) Inbox "Barang Masuk Tanpa SJ" (NO_SJ_YET) with 1-click "Buat SJ dari ini"
   // 2) "Panel Perlu Pemeriksaan Admin" for ambiguous matches & ignored receipts
   if (unregisteredPlates.length > 0 || ignoredReceipts.length > 0) {
     const filteredUnreg = unregisteredPlates.filter((up) => {
@@ -958,13 +1230,16 @@ export function renderDocumentComparison(root, d, _legacy) {
       const totalNoSjRows = noSjGroups.reduce((s, g) => s + g.totalLines, 0);
       const totalNoSjQty = noSjGroups.reduce((s, g) => s + g.totalQty, 0);
       html +=
-        '<div class="card" id="va-no-sj-panel" style="margin-top:14px;border-color:var(--accent-border)">' +
+        '<div class="card sj-inbox-card" id="va-no-sj-panel" style="margin-top:14px">' +
         '<div class="card-header">' +
-        '<div><h3 class="card-title">Barang Masuk Tanpa Surat Jalan</h3>' +
-        '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Transaksi Barang Masuk yang belum terhubung ke Surat Jalan. Klik <strong>+ Buat Kedatangan</strong> untuk mengisi tanggal, plat, SKU, nama barang, dan Qty aktual secara otomatis — Admin tinggal melengkapi Nomor SJ, PO, Supplier, dan Qty Dokumen SJ tanpa menambah stok ulang.</p></div>' +
+        '<div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+        '<h3 class="card-title" style="margin:0">Barang Masuk Tanpa SJ</h3>' +
+        '<span class="sj-inbox-badge" title="Jumlah transaksi belum punya Surat Jalan">' + fmtNum(totalNoSjRows) + '</span>' +
+        '</div>' +
+        '<p class="muted" style="margin:4px 0 0;font-size:12.5px">Barang fisik sudah masuk tetapi belum ada dokumen Surat Jalan. Klik <strong>Buat SJ dari ini</strong> untuk mengisi plat, tanggal, dan daftar barang otomatis tanpa menambah stok ulang.</p></div>' +
         '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
-        '<span class="badge badge-info">' + fmtNum(noSjGroups.length) + ' Kelompok · ' + fmtNum(totalNoSjRows) + ' Transaksi</span>' +
-        '<span class="va-pill is-po">' + fmtNum(totalNoSjQty) + ' PCS Aktual</span>' +
+        '<span class="va-pill">' + fmtNum(noSjGroups.length) + ' Mobil</span>' +
+        '<span class="va-pill is-po">' + fmtNum(totalNoSjQty) + ' PCS Fisik</span>' +
         '</div>' +
         '</div><div class="va-arrival-list">';
       for (const up of noSjGroups) {
@@ -973,40 +1248,43 @@ export function renderDocumentComparison(root, d, _legacy) {
           '<div class="va-sj-block"><div class="va-sj-head">' +
           '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
           '<span class="va-plate-badge">' + esc(up.vehiclePlate) + '</span>' +
-          '<span class="badge badge-warn">Belum Ada SJ</span>' +
+          '<span class="sj-st-badge sj-st-incomplete">Belum Ada SJ</span>' +
           '<span style="font-size:12.5px;color:var(--text-muted)">Tgl Masuk: <strong>' + esc(formatDateId(up.tgl)) + '</strong></span>' +
           '<span style="font-size:12.5px;color:var(--text-muted)">Supplier: <strong>' + esc(supLabel) + '</strong></span>' +
-          '<span class="va-pill">' + fmtNum(up.totalLines) + ' Transaksi</span>' +
-          '<span class="va-pill is-po">' + fmtNum(up.totalQty) + ' PCS Aktual</span>' +
+          '<span class="va-pill">' + fmtNum(up.totalLines) + ' Barang</span>' +
+          '<span class="va-pill is-po">' + fmtNum(up.totalQty) + ' PCS Fisik</span>' +
           (up.pics.length ? '<span class="muted" style="font-size:12px">PIC: ' + esc(up.pics.join(', ')) + '</span>' : '') +
           '</div>' +
-          '<button type="button" class="btn btn-primary btn-sm" data-va-autofill-group="' + esc(up.plateKey) + '">+ Buat Kedatangan</button>' +
+          '<button type="button" class="btn btn-primary btn-sm" data-va-autofill-group="' + esc(up.plateKey) + '">Buat SJ dari ini</button>' +
           '</div>' +
           '<div style="padding:8px 14px;font-size:12px;border-bottom:1px solid var(--border);background:var(--bg)">' +
           '<span>' + esc(up.reasonText) + '</span>' +
           (up.existingReceivingId
-            ? ' <span class="va-rcv-badge" title="Receiving ID eksisting akan digunakan ulang">' + esc(up.existingReceivingId) + '</span>'
+            ? ' <span class="va-rcv-badge" title="ID Kedatangan eksisting akan digunakan ulang">' + esc(up.existingReceivingId) + '</span>'
             : '') +
           '</div>' +
-          '<div class="table-wrap"><table><thead><tr><th>SKU &amp; Barcode</th><th>Nama Produk</th><th>Lokasi &amp; Exp</th><th>Supplier</th><th class="right">Qty Aktual</th><th>Status &amp; PIC</th><th class="right">Aksi</th></tr></thead><tbody>' +
+          '<div class="table-wrap"><table><thead><tr><th>Barang &amp; SKU</th><th>Lokasi &amp; Exp</th><th>Supplier</th><th class="right">Qty Fisik</th><th>PIC</th><th class="right">Aksi</th></tr></thead><tbody>' +
           up.rows
             .map((r) => {
               const isInv = String(r.reconciliationStatus || '').toLowerCase() === 'investigate';
               return (
-                '<tr><td class="mono"><strong>' + esc(r.sku || '-') + '</strong>' + (r.barcode ? '<div class="muted" style="font-size:11px">' + esc(r.barcode) + '</div>' : '') + '</td>' +
-                '<td><strong>' + esc(r.nama || '-') + '</strong>' +
-                (isInv ? '<div style="margin-top:3px"><span class="badge badge-warn">Perlu Investigasi</span>' + (r.reconciliationNote ? ' <span class="muted" style="font-size:11.5px">' + esc(r.reconciliationNote) + '</span>' : '') + '</div>' : '') +
+                '<tr><td><strong>' + esc(r.nama || '-') + '</strong>' +
+                '<div class="muted mono" style="font-size:11px">' + esc(r.sku || '-') + (r.barcode ? ' · ' + esc(r.barcode) : '') + '</div>' +
+                (isInv ? '<div style="margin-top:3px"><span class="sj-st-badge sj-st-review">Perlu Investigasi</span>' + (r.reconciliationNote ? ' <span class="muted" style="font-size:11.5px">' + esc(r.reconciliationNote) + '</span>' : '') + '</div>' : '') +
                 '</td>' +
                 '<td>' + esc(r.lok || '—') + (r.exp ? '<div class="muted num" style="font-size:11px">Exp ' + esc(r.exp) + '</div>' : '') + '</td>' +
                 '<td>' + esc(r.supplier || '—') + '</td>' +
                 '<td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td>' +
-                '<td><span class="badge badge-muted">Belum Ada SJ</span><div class="muted" style="font-size:11px;margin-top:2px">' + esc((r.by || '-') + (r.ket ? ' · ' + r.ket : '')) + '</div></td>' +
+                '<td class="muted" style="font-size:12px">' + esc((r.by || '-') + (r.ket ? ' · ' + r.ket : '')) + '</td>' +
                 '<td class="right" style="white-space:nowrap">' +
-                '<button type="button" class="btn btn-sm" data-link-receipt-to-sj="' + esc(r.id) + '">Hubungkan ke SJ</button> ' +
-                '<button type="button" class="btn btn-sm" data-review-detail="' + esc(r.id) + '">Detail</button> ' +
-                '<button type="button" class="btn btn-sm" data-review-investigate="' + esc(r.id) + '">' + (isInv ? 'Edit Catatan' : 'Investigasi') + '</button> ' +
-                '<button type="button" class="btn btn-sm" data-review-ignore="' + esc(r.id) + '">Abaikan</button>' +
-                '</td></tr>'
+                '<div style="display:inline-flex;align-items:center;gap:6px">' +
+                '<button type="button" class="btn btn-sm" data-link-receipt-to-sj="' + esc(r.id) + '">Hubungkan ke SJ</button>' +
+                '<details class="sj-more-menu"><summary class="sj-more-trigger" aria-label="Aksi lainnya">⋯</summary>' +
+                '<div class="sj-more-list">' +
+                '<button type="button" class="sj-more-item" data-review-detail="' + esc(r.id) + '"><span>Lihat Detail</span></button>' +
+                '<button type="button" class="sj-more-item is-warn" data-review-investigate="' + esc(r.id) + '"><span>' + (isInv ? 'Edit Catatan Investigasi' : 'Tandai Investigasi') + '</span></button>' +
+                '<button type="button" class="sj-more-item" data-review-ignore="' + esc(r.id) + '"><span>Abaikan dari Daftar SJ</span></button>' +
+                '</div></details></div></td></tr>'
               );
             })
             .join('') +
@@ -1105,8 +1383,8 @@ export function renderDocumentComparison(root, d, _legacy) {
     buildArrivalCardsHtml(filteredCompleted, {
       allowOperationalActions: false,
       isSuperAdmin,
-      emptyTitle: 'Belum ada Surat Jalan selesai yang cocok',
-      emptyDesc: 'Surat Jalan yang sudah selesai di-submit atau diselesaikan secara administratif akan tampil di tab ini.',
+      emptyTitle: 'Belum ada Surat Jalan selesai.',
+      emptyDesc: 'Belum ada Surat Jalan selesai yang cocok dengan filter ini.',
     }) +
     '</div></div>';
 
@@ -1582,6 +1860,8 @@ export function renderDocumentComparison(root, d, _legacy) {
   if (toggleCreateBtn) {
     toggleCreateBtn.onclick = () => {
       showCreateForm = !showCreateForm;
+      createWizardStep = 1;
+      wizardErrors = {};
       if (showCreateForm) autoFillState = null;
       if (!showCreateForm) builderState = createEmptyBuilderState();
       renderApp();
@@ -1591,12 +1871,416 @@ export function renderDocumentComparison(root, d, _legacy) {
   if (jumpCreateBtn) {
     jumpCreateBtn.onclick = () => {
       builderState = createEmptyBuilderState();
+      createWizardStep = 1;
+      wizardErrors = {};
       autoFillState = null;
       showCreateForm = true;
       suratJalanTab = 'aktif';
       renderApp();
     };
   }
+  const emptyCreateBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-empty-create-btn');
+  if (emptyCreateBtn) {
+    emptyCreateBtn.onclick = () => {
+      builderState = createEmptyBuilderState();
+      createWizardStep = 1;
+      wizardErrors = {};
+      autoFillState = null;
+      showCreateForm = true;
+      suratJalanTab = 'aktif';
+      renderApp();
+    };
+  }
+
+  // =========================================================================
+  // QTY STEPPER (- / +) HANDLERS (ALL STEPPERS: WIZARD, AUTO-FILL, ADD/EDIT)
+  // =========================================================================
+  (root as HTMLElement).querySelectorAll<HTMLElement>('[data-qty-stepper]').forEach((wrap) => {
+    const inp = wrap.querySelector<HTMLInputElement>('input');
+    const dec = wrap.querySelector<HTMLButtonElement>('[data-qty-dec]');
+    const inc = wrap.querySelector<HTMLButtonElement>('[data-qty-inc]');
+    if (!inp) return;
+    const stepBy = (delta: number) => {
+      const cur = Number(inp.value);
+      const base = Number.isFinite(cur) && cur > 0 ? Math.floor(cur) : 0;
+      const next = Math.max(0, base + delta);
+      inp.value = next > 0 ? String(next) : '';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.focus();
+    };
+    if (dec) dec.onclick = () => stepBy(-1);
+    if (inc) inc.onclick = () => stepBy(1);
+  });
+
+  // =========================================================================
+  // FITUR 1 & 2: TAMBAH BARANG, UBAH QTY DOKUMEN (LIVE PREVIEW), HAPUS BARIS & RIWAYAT
+  // =========================================================================
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-toggle-sj-history]').forEach((btn) => {
+    btn.onclick = () => {
+      const k = btn.dataset.toggleSjHistory || '';
+      activeSjHistoryKey = activeSjHistoryKey === k ? '' : k;
+      renderApp();
+    };
+  });
+
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-open-add-line]').forEach((btn) => {
+    btn.onclick = () => {
+      const docKey = btn.dataset.openAddLine || '';
+      const arrivalKey = btn.dataset.addLineArrival || '';
+      const sjNumber = btn.dataset.addLineSj || '';
+      const defaultPo = btn.dataset.addLinePo || sjNumber;
+      if (!docKey) return;
+      if (activeLineAddTarget && activeLineAddTarget.docKey === docKey && activeLineAddTarget.arrivalKey === arrivalKey) {
+        activeLineAddTarget = null;
+        renderApp();
+        return;
+      }
+      const sjRows = filterActiveRecords(curData().inboundRegister).filter(
+        (r) => datedKey(r) === docKey && (!arrivalKey || getArrivalGroupKey(r) === arrivalKey)
+      );
+      activeLineEditId = '';
+      activeLineAddTarget = {
+        warehouseId: warehouse,
+        docKey,
+        arrivalKey,
+        sjNumber,
+        defaultPo,
+        requiresReason: sjRequiresEditReason(sjRows),
+      };
+      renderApp();
+      setTimeout(() => {
+        const skuEl = document.getElementById('sj-al-sku') as HTMLInputElement | null;
+        skuEl?.focus();
+      }, 20);
+    };
+  });
+
+  const addLinePanel = (root as HTMLElement).querySelector<HTMLElement>('#sj-add-line-panel');
+  if (addLinePanel && activeLineAddTarget) {
+    const closeAddLine = () => {
+      activeLineAddTarget = null;
+      renderApp();
+    };
+    addLinePanel.querySelector<HTMLButtonElement>('#sj-add-line-cancel')?.addEventListener('click', closeAddLine);
+    addLinePanel.querySelector<HTMLButtonElement>('#sj-add-line-cancel-2')?.addEventListener('click', closeAddLine);
+    const submitAddBtn = addLinePanel.querySelector<HTMLButtonElement>('#sj-add-line-submit');
+    if (submitAddBtn) {
+      const addIdemKey = 'addln_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9);
+      submitAddBtn.onclick = async () => {
+        if (isMutatingLine || !activeLineAddTarget) return;
+        const poEl = addLinePanel.querySelector<HTMLInputElement>('#sj-al-po');
+        const skuEl = addLinePanel.querySelector<HTMLInputElement>('#sj-al-sku');
+        const qtyEl = addLinePanel.querySelector<HTMLInputElement>('#sj-al-qty');
+        const reasonEl = addLinePanel.querySelector<HTMLInputElement>('#sj-al-reason');
+        const poErr = addLinePanel.querySelector<HTMLElement>('#sj-al-po-err');
+        const skuErr = addLinePanel.querySelector<HTMLElement>('#sj-al-sku-err');
+        const qtyErr = addLinePanel.querySelector<HTMLElement>('#sj-al-qty-err');
+        const reasonErr = addLinePanel.querySelector<HTMLElement>('#sj-al-reason-err');
+        const genErr = addLinePanel.querySelector<HTMLElement>('#sj-al-general-err');
+
+        [poErr, skuErr, qtyErr, reasonErr, genErr].forEach((e) => { if (e) e.innerHTML = ''; });
+
+        const poVal = normalizeDocRef(poEl?.value || '');
+        const rawSkuVal = (skuEl?.value || '').trim();
+        const prod = resolveMasterProduct(rawSkuVal, master, masterByCode);
+        const qtyRaw = (qtyEl?.value || '').trim();
+        const reasonVal = (reasonEl?.value || '').trim();
+
+        let hasErr = false;
+        if (!poVal) {
+          if (poErr) poErr.textContent = 'Nomor PO wajib diisi.';
+          hasErr = true;
+        }
+        if (!rawSkuVal) {
+          if (skuErr) skuErr.textContent = 'Pilih nama produk, SKU, atau barcode terlebih dahulu.';
+          hasErr = true;
+        } else if (!prod) {
+          if (skuErr) skuErr.textContent = 'Produk tidak ditemukan di Master Barang.';
+          hasErr = true;
+        }
+        let parsedQty: number | null = null;
+        if (qtyRaw !== '') {
+          const n = Number(qtyRaw);
+          if (!/^\d+$/.test(qtyRaw) || !Number.isSafeInteger(n) || n < 0) {
+            if (qtyErr) qtyErr.textContent = 'Qty harus bilangan bulat 0 atau lebih.';
+            hasErr = true;
+          } else {
+            parsedQty = n;
+          }
+        }
+        if (activeLineAddTarget.requiresReason && reasonVal.length < 5) {
+          if (reasonErr) reasonErr.textContent = 'Alasan wajib diisi minimal 5 karakter.';
+          hasErr = true;
+        }
+        if (hasErr) return;
+
+        isMutatingLine = true;
+        submitAddBtn.disabled = true;
+        submitAddBtn.textContent = 'Menyimpan…';
+        const actorName = String(window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin');
+        try {
+          const resp = await fetch('/api/surat-jalan/lines/add', {
+            method: 'POST',
+            credentials: 'include',
+            headers: buildSuperAdminHeaders(true),
+            body: JSON.stringify({
+              warehouseId: warehouse,
+              docKey: activeLineAddTarget.docKey,
+              arrivalId: activeLineAddTarget.arrivalKey,
+              poNumber: poVal,
+              sku: prod ? normSku(prod.sku) : rawSkuVal,
+              barcode: prod ? normBarcode(prod.barcode) : '',
+              nama: prod ? String(prod.nama || '') : '',
+              docQty: parsedQty,
+              reason: reasonVal,
+              actorName,
+              idempotencyKey: addIdemKey,
+            }),
+          });
+          const json = await resp.json().catch(() => ({}));
+          if (!resp.ok || !json?.ok) {
+            if (resp.status === 409 && json?.code === 'DUPLICATE_PO_SKU' && json?.existingLineId) {
+              if (genErr) {
+                genErr.innerHTML =
+                  esc(String(json.error || 'Kombinasi PO dan SKU ini sudah ada di Surat Jalan ini.')) +
+                  ' <button type="button" class="btn btn-sm" id="sj-al-jump-edit" style="margin-left:6px">Ubah Qty baris ini</button>';
+                genErr.querySelector<HTMLButtonElement>('#sj-al-jump-edit')?.addEventListener('click', () => {
+                  activeLineAddTarget = null;
+                  activeLineEditId = String(json.existingLineId);
+                  renderApp();
+                });
+              }
+            } else if (genErr) {
+              genErr.textContent = String(json?.error || 'Gagal menambah barang (HTTP ' + resp.status + ').');
+            }
+            submitAddBtn.disabled = false;
+            submitAddBtn.textContent = 'Simpan Barang';
+            return;
+          }
+
+          activeLineAddTarget = null;
+          try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
+          renderApp();
+          showToast(
+            'Barang ' + String(json.sku || '') + ' ditambahkan ke SJ ' + String(json.sjNumber || '') + (json.dataIncomplete ? ' (Data Belum Lengkap).' : '.'),
+            'ok'
+          );
+          if (json.supplierConflictWarning) {
+            showToast(String(json.supplierConflictWarning), 'warn');
+          }
+        } catch {
+          if (genErr) genErr.textContent = 'Gangguan koneksi saat menghubungi server. Coba lagi.';
+          submitAddBtn.disabled = false;
+          submitAddBtn.textContent = 'Simpan Barang';
+        } finally {
+          isMutatingLine = false;
+        }
+      };
+    }
+  }
+
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-edit-line-qty]').forEach((btn) => {
+    btn.onclick = () => {
+      const lid = btn.dataset.editLineQty || '';
+      if (!lid) return;
+      activeLineAddTarget = null;
+      activeLineEditId = activeLineEditId === lid ? '' : lid;
+      renderApp();
+      setTimeout(() => {
+        const qEl = document.getElementById('sj-eq-qty') as HTMLInputElement | null;
+        qEl?.focus();
+        qEl?.select();
+      }, 20);
+    };
+  });
+
+  const editQtyPanel = (root as HTMLElement).querySelector<HTMLElement>('#sj-edit-qty-panel');
+  if (editQtyPanel) {
+    const lineId = editQtyPanel.dataset.editLineId || '';
+    const actualQty = Number(editQtyPanel.dataset.editActual || 0);
+    const reqReason = editQtyPanel.dataset.editReqReason === '1';
+    const qtyEl = editQtyPanel.querySelector<HTMLInputElement>('#sj-eq-qty');
+    const reasonEl = editQtyPanel.querySelector<HTMLInputElement>('#sj-eq-reason');
+    const afterBox = editQtyPanel.querySelector<HTMLElement>('#sj-eq-after');
+    const qtyErr = editQtyPanel.querySelector<HTMLElement>('#sj-eq-qty-err');
+    const reasonErr = editQtyPanel.querySelector<HTMLElement>('#sj-eq-reason-err');
+    const genErr = editQtyPanel.querySelector<HTMLElement>('#sj-eq-general-err');
+    const submitEditBtn = editQtyPanel.querySelector<HTMLButtonElement>('#sj-eq-submit');
+
+    const closeEditQty = () => {
+      activeLineEditId = '';
+      renderApp();
+    };
+    editQtyPanel.querySelector<HTMLButtonElement>('#sj-eq-cancel')?.addEventListener('click', closeEditQty);
+    editQtyPanel.querySelector<HTMLButtonElement>('#sj-eq-cancel-2')?.addEventListener('click', closeEditQty);
+
+    const refreshEditPreview = () => {
+      if (!qtyEl || !afterBox) return;
+      if (qtyErr) qtyErr.textContent = '';
+      const raw = qtyEl.value.trim();
+      let nextQty = 0;
+      if (raw !== '') {
+        const n = Number(raw);
+        if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < 0) {
+          if (qtyErr) qtyErr.textContent = 'Qty Dokumen harus bilangan bulat (kosong atau ≥ 1).';
+          return;
+        }
+        nextQty = n;
+      }
+      const nextDiff = actualQty - nextQty;
+      const nextStatus = formatLineStatusIndonesian(nextQty, actualQty, false);
+      afterBox.innerHTML =
+        '<div class="sj-preview-col-label">Sesudah</div>' +
+        '<div>Qty Dokumen: <strong>' + (nextQty > 0 ? fmtNum(nextQty) : 'Belum diisi') + '</strong></div>' +
+        '<div>Selisih: <strong>' + (nextQty > 0 ? (nextDiff > 0 ? '+' : '') + fmtNum(nextDiff) : '—') + '</strong></div>' +
+        '<div>Status: <strong>' + esc(nextStatus) + '</strong></div>';
+    };
+    qtyEl?.addEventListener('input', refreshEditPreview);
+
+    if (submitEditBtn) {
+      const editIdemKey = 'edqty_' + lineId + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+      submitEditBtn.onclick = async () => {
+        if (isMutatingLine || !lineId) return;
+        if (qtyErr) qtyErr.textContent = '';
+        if (reasonErr) reasonErr.textContent = '';
+        if (genErr) genErr.textContent = '';
+
+        const raw = (qtyEl?.value || '').trim();
+        let nextQty: number | null = null;
+        let hasErr = false;
+        if (raw !== '') {
+          const n = Number(raw);
+          if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < 0) {
+            if (qtyErr) qtyErr.textContent = 'Qty Dokumen harus bilangan bulat 0 atau lebih.';
+            hasErr = true;
+          } else {
+            nextQty = n;
+          }
+        }
+        const reasonVal = (reasonEl?.value || '').trim();
+        if (reqReason && reasonVal.length < 5) {
+          if (reasonErr) reasonErr.textContent = 'Alasan perubahan wajib diisi minimal 5 karakter.';
+          hasErr = true;
+        }
+        if (hasErr) return;
+
+        isMutatingLine = true;
+        submitEditBtn.disabled = true;
+        submitEditBtn.textContent = 'Menyimpan…';
+        const actorName = String(window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin');
+        try {
+          const resp = await fetch('/api/surat-jalan/lines/edit-qty', {
+            method: 'POST',
+            credentials: 'include',
+            headers: buildSuperAdminHeaders(true),
+            body: JSON.stringify({
+              warehouseId: warehouse,
+              lineId,
+              newDocQty: nextQty,
+              reason: reasonVal,
+              actorName,
+              idempotencyKey: editIdemKey,
+            }),
+          });
+          const json = await resp.json().catch(() => ({}));
+          if (!resp.ok || !json?.ok) {
+            if (genErr) genErr.textContent = String(json?.error || 'Gagal menyimpan Qty Dokumen (HTTP ' + resp.status + ').');
+            submitEditBtn.disabled = false;
+            submitEditBtn.textContent = 'Simpan Perubahan';
+            return;
+          }
+          activeLineEditId = '';
+          try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
+          renderApp();
+          showToast(
+            'Qty Dokumen ' + String(json.sku || '') + ' diperbarui (' + fmtNum(Number(json.oldQty || 0)) + ' → ' + (Number(json.newQty || 0) > 0 ? fmtNum(Number(json.newQty)) : 'Belum diisi') + '). Stok tidak berubah.',
+            'ok'
+          );
+        } catch {
+          if (genErr) genErr.textContent = 'Gangguan koneksi saat menghubungi server. Coba lagi.';
+          submitEditBtn.disabled = false;
+          submitEditBtn.textContent = 'Simpan Perubahan';
+        } finally {
+          isMutatingLine = false;
+        }
+      };
+    }
+  }
+
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-delete-line]').forEach((btn) => {
+    btn.onclick = () => {
+      const lid = btn.dataset.deleteLine || '';
+      if (!lid) return;
+      const dataNow = curData();
+      const activeRegNow = filterActiveRecords(dataNow.inboundRegister);
+      const row = activeRegNow.find((r) => String(r.id) === lid);
+      if (!row) {
+        showToast('Baris barang sudah berubah. Muat ulang daftar.', 'warn');
+        return;
+      }
+      const dk = datedKey(row);
+      const arrKey = getArrivalGroupKey(row);
+      const sjRows = activeRegNow.filter((r) => datedKey(r) === dk && getArrivalGroupKey(r) === arrKey);
+      const reqReason = sjRequiresEditReason(sjRows);
+      const delIdemKey = 'delln_' + lid + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+
+      openInlineFormPanel({
+        anchor: btn,
+        fallbackContainer: root,
+        groupScope: btn.closest<HTMLElement>('.va-sj-block') || root,
+        panelKey: 'delete-sj-line-' + lid,
+        mode: 'table-row',
+        tone: 'danger',
+        danger: true,
+        title: 'Hapus Baris Barang dari Surat Jalan',
+        subtitle: 'Baris ini akan dihapus dari daftar Surat Jalan tanpa menghapus data fisik.',
+        metaItems: [
+          { label: 'No. SJ', value: String(row.sjNumber || row.noDoc || '-'), mono: true },
+          { label: 'PO', value: String(row.poNumber || row.po_delivery_number || '-'), mono: true },
+          { label: 'Produk', value: String(row.nama || row.sku || '-') },
+          { label: 'Qty Dokumen', value: Number(row.qty || 0) > 0 ? fmtNum(Number(row.qty)) + ' PCS' : 'Belum diisi', mono: true },
+        ],
+        impact: 'Saldo stok gudang tidak berubah. Jika ada Barang Masuk yang terhubung ke baris ini, barang tersebut otomatis dilepas dan kembali ke panel Barang Masuk Tanpa SJ.',
+        impactTone: 'warn',
+        fieldLabel: reqReason ? 'Alasan Penghapusan (wajib, min. 5 karakter) *' : 'Alasan Penghapusan (opsional)',
+        fieldType: 'textarea',
+        placeholder: 'Contoh: Barang batal dikirim supplier / salah input PO…',
+        required: reqReason,
+        minLength: reqReason ? 5 : 0,
+        maxLength: 500,
+        confirmLabel: 'Hapus Baris',
+        onSubmit: async (reasonVal) => {
+          const actorName = String(window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin');
+          const resp = await fetch('/api/surat-jalan/lines/delete', {
+            method: 'POST',
+            credentials: 'include',
+            headers: buildSuperAdminHeaders(true),
+            body: JSON.stringify({
+              warehouseId: warehouse,
+              lineId: lid,
+              reason: reasonVal,
+              actorName,
+              idempotencyKey: delIdemKey,
+            }),
+          });
+          const json = await resp.json().catch(() => ({}));
+          if (!resp.ok || !json?.ok) {
+            throw new Error(String(json?.error || 'Gagal menghapus baris (HTTP ' + resp.status + ').'));
+          }
+          if (activeLineEditId === lid) activeLineEditId = '';
+          try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
+          renderApp();
+          const unlinked = Array.isArray(json.unlinkedReceiptIds) ? json.unlinkedReceiptIds.length : 0;
+          showToast(
+            'Baris ' + String(json.sku || '') + ' dihapus.' +
+              (unlinked > 0 ? ' ' + fmtNum(unlinked) + ' Barang Masuk dikembalikan ke panel Barang Masuk Tanpa SJ.' : '') +
+              ' Stok tidak berubah.',
+            'ok'
+          );
+        },
+      });
+    };
+  });
 
   // =========================================================================
   // NORMAL OPERATIONAL SUBMIT DONE (SCOPED BY RECEIVING ID / ARRIVAL KEY)
@@ -2013,6 +2697,7 @@ export function renderDocumentComparison(root, d, _legacy) {
           }
           try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
           showToast('Transaksi Barang Masuk dihubungkan tanpa menambah stok.', 'ok');
+          if (json.supplierConflictWarning) showToast(String(json.supplierConflictWarning), 'warn');
           setLoading();
           const refreshed = await loadPreview();
           if (refreshed) renderInspectionModal(refreshed);
@@ -2484,6 +3169,8 @@ export function renderDocumentComparison(root, d, _legacy) {
       const arr = arrivals.find((a) => a.arrivalKey === (btn.dataset.vaEditArrival || ''));
       if (!arr) return;
       builderState = buildStateFromArrival(arr);
+      createWizardStep = 1;
+      wizardErrors = {};
       showCreateForm = true;
       suratJalanTab = 'aktif';
       renderApp();
@@ -3099,7 +3786,7 @@ export function renderDocumentComparison(root, d, _legacy) {
 }
 
 // =========================================================================
-// SIMPLIFIED 2-STEP VEHICLE ARRIVAL & SURAT JALAN FORM
+// 3-STEP CREATE / EDIT SURAT JALAN WIZARD (SIMPLIFIED FOR ADMIN & MOBILE)
 // =========================================================================
 function renderSimplifiedCreateFormHtml(
   state: BuilderState,
@@ -3128,7 +3815,7 @@ function renderSimplifiedCreateFormHtml(
       const poRef = normalizeDocRef(po.poNumber);
       for (const it of po.items) {
         skuCount++;
-        const resolved = masterByCode.get(normSku(it.sku)) || masterByCode.get(normBarcode(it.barcode || it.sku));
+        const resolved = resolveMasterProduct(it.sku || it.barcode || '', master, masterByCode);
         if (it.sku && !resolved) invalidSkuCount++;
         const q = Number(it.qty || 0);
         if (q > 0) qtyTotal += q;
@@ -3143,19 +3830,37 @@ function renderSimplifiedCreateFormHtml(
   const plateRef = normalizeVehiclePlate(state.vehiclePlate);
   const repeatCheck = inspectRepeatedSjMatches(state, existingRegister, existingReceipts);
   const displayReceivingId = state.receivingId || state.arrivalId || generateReceivingId(state.tgl);
+  const step = createWizardStep;
+
+  const errHtml = (key: string) =>
+    wizardErrors[key] ? '<div class="sj-field-error">' + esc(wizardErrors[key]) + '</div>' : '<div class="sj-field-error"></div>';
 
   let html =
-    '<div class="card" id="va-builder-root" style="margin-bottom:16px;border-color:var(--accent-border)">' +
+    '<div class="card" id="va-builder-root" style="margin-bottom:16px;border:1.5px solid var(--accent-border)">' +
     '<div class="card-header">' +
     '<div><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
     '<h2 class="card-title" style="margin:0">' +
-    (state.editingArrivalKey ? 'Edit Kedatangan (' + esc(state.vehiclePlate) + ')' : 'Buat Kedatangan & Surat Jalan') +
+    (state.editingArrivalKey ? 'Ubah Info Kedatangan (' + esc(state.vehiclePlate) + ')' : 'Buat Surat Jalan Baru') +
     '</h2>' +
-    '<span class="va-rcv-badge" title="Receiving ID unik otomatis">' + esc(displayReceivingId) + '</span>' +
+    '<span class="va-rcv-badge" title="ID unik kedatangan mobil">' + esc(displayReceivingId) + '</span>' +
     '<span class="va-pill">' + esc(warehouseName) + '</span>' +
     '</div>' +
-    '<p class="muted" style="margin:4px 0 0;font-size:12.5px">Isi plat mobil, supplier, nomor SJ, PO, SKU, dan Qty dokumen. Satu kedatangan dapat memuat beberapa SJ &amp; PO.</p></div>' +
+    '<p class="muted" style="margin:4px 0 0;font-size:12.5px">Ikuti 3 langkah singkat: isi info mobil &amp; nomor SJ, masukkan daftar barang, lalu cek ringkasan sebelum menyimpan.</p></div>' +
     '<button type="button" class="btn btn-sm" id="va-cancel-edit-builder">Tutup</button>' +
+    '</div>';
+
+  // 3-STEP PROGRESS STEPPER
+  html +=
+    '<div class="sj-stepper" role="tablist" aria-label="Langkah buat Surat Jalan">' +
+    '<button type="button" class="sj-step' + (step === 1 ? ' is-active' : ' is-done') + '" data-w-step="1">' +
+    '<span class="sj-step-num">' + (step > 1 ? '✓' : '1') + '</span>' +
+    '<span>1. Info Dasar</span></button>' +
+    '<button type="button" class="sj-step' + (step === 2 ? ' is-active' : step > 2 ? ' is-done' : '') + '" data-w-step="2">' +
+    '<span class="sj-step-num">' + (step > 2 ? '✓' : '2') + '</span>' +
+    '<span>2. Daftar Barang (' + fmtNum(skuCount) + ')</span></button>' +
+    '<button type="button" class="sj-step' + (step === 3 ? ' is-active' : '') + '" data-w-step="3">' +
+    '<span class="sj-step-num">3</span>' +
+    '<span>3. Ringkasan &amp; Simpan</span></button>' +
     '</div>';
 
   if (state.lockedSjNumbers.length > 0) {
@@ -3165,126 +3870,257 @@ function renderSimplifiedCreateFormHtml(
       '</strong></div>';
   }
 
-  // STEP 1 — ESSENTIAL ARRIVAL INFO
-  html +=
-    '<div class="sj-form-section">' +
-    '<div class="sj-form-section-title">1. Informasi Kedatangan Mobil</div>' +
-    '<div class="form-grid">' +
-    '<label class="field">Tanggal *<input class="input" id="va-b-tgl" type="date" value="' + esc(state.tgl || todayISO()) + '" required /></label>' +
-    '<label class="field">Plat Mobil *<input class="input mono" id="va-b-plate" list="sj-plates" autocapitalize="characters" maxlength="64" placeholder="Mis. B 1234 ABC" value="' + esc(state.vehiclePlate) + '" required /></label>' +
-    '<label class="field">Supplier *<input class="input" id="va-b-supplier" list="sj-suppliers" maxlength="128" placeholder="Pilih atau ketik supplier" value="' + esc(state.supplier) + '" required /></label>' +
-    '<label class="field">Admin *<input class="input" id="va-b-admin" maxlength="120" value="' + esc(state.adminName) + '" required /></label>' +
-    '<label class="field">Pengemudi (opsional)<input class="input" id="va-b-driver" maxlength="128" placeholder="Opsional" value="' + esc(state.driverName) + '" /></label>' +
-    '<label class="field">Catatan (opsional)<input class="input" id="va-b-ket" maxlength="500" placeholder="Opsional" value="' + esc(state.ket || '') + '" /></label>' +
-    '</div>' +
-    (repeatCheck.plateHistoryCount > 0 && repeatCheck.lastPlateArrival && !state.editingArrivalKey
-      ? '<div class="inline-alert info" style="margin:10px 0 0;font-size:12.5px">ℹ Plat <strong>' + esc(plateRef) + '</strong> pernah datang ' + fmtNum(repeatCheck.plateHistoryCount) + 'x sebelumnya (terakhir: ' + esc(repeatCheck.lastPlateArrival.receivingId) + ', ' + esc(formatDateId(repeatCheck.lastPlateArrival.tgl)) + '). Akan disimpan terpisah dengan ID <strong>' + esc(displayReceivingId) + '</strong>.</div>'
-      : '') +
-    '</div>';
-
-  // STEP 2 — MULTI-SJ / MULTI-PO / MULTI-SKU
-  html += '<div class="sj-form-section"><div class="sj-form-section-title">2. Dokumen Surat Jalan, PO &amp; Barang</div>';
-
-  state.sjs.forEach((sj, si) => {
+  // ================= STEP 1: INFO DASAR =================
+  if (step === 1) {
     html +=
-      '<div class="va-builder-sj" data-b-sj="' + si + '">' +
-      '<div class="va-builder-sj-head">' +
-      '<div style="display:flex;flex-wrap:wrap;gap:10px;flex:1;min-width:220px">' +
-      '<label class="field" style="flex:1;min-width:190px;margin:0">No. Surat Jalan' + (state.sjs.length > 1 ? ' #' + (si + 1) : '') + ' *<input class="input mono" data-b-sj-no="' + si + '" maxlength="128" placeholder="Mis. SJ-2026-001" value="' + esc(sj.sjNumber) + '" required /></label>' +
-      '<label class="field" style="flex:1;min-width:170px;margin:0">Supplier Khusus SJ (opsional)<input class="input" list="sj-suppliers" data-b-sj-sup="' + si + '" maxlength="128" placeholder="Default: ' + esc(state.supplier || 'Supplier di atas') + '" value="' + esc(sj.supplier || '') + '" /></label>' +
-      '</div>' +
-      '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-      '<button type="button" class="btn btn-sm" data-b-add-po="' + si + '">+ Tambah PO</button>' +
-      (state.sjs.length > 1 ? '<button type="button" class="btn btn-sm btn-danger" data-b-del-sj="' + si + '">Hapus SJ</button>' : '') +
-      '</div></div>';
+      '<div class="sj-form-section">' +
+      '<div class="sj-form-section-title">Informasi Kedatangan &amp; Nomor Surat Jalan</div>' +
+      '<div class="form-grid">' +
+      '<label class="field">Tanggal *<input class="input" id="va-b-tgl" type="date" value="' + esc(state.tgl || todayISO()) + '" required />' + errHtml('tgl') + '</label>' +
+      '<label class="field">Plat Mobil *<input class="input mono" id="va-b-plate" list="sj-plates" autocapitalize="characters" maxlength="64" placeholder="Mis. B 1234 ABC" value="' + esc(state.vehiclePlate) + '" required />' + errHtml('plate') + '</label>' +
+      '<label class="field">Supplier *<input class="input" id="va-b-supplier" list="sj-suppliers" maxlength="128" placeholder="Pilih atau ketik supplier" value="' + esc(state.supplier) + '" required />' + errHtml('supplier') + '</label>' +
+      '<label class="field">Nama Admin *<input class="input" id="va-b-admin" maxlength="120" value="' + esc(state.adminName) + '" required />' + errHtml('admin') + '</label>' +
+      '<label class="field">Pengemudi (opsional)<input class="input" id="va-b-driver" maxlength="128" placeholder="Opsional" value="' + esc(state.driverName) + '" /></label>' +
+      '<label class="field">Catatan (opsional)<input class="input" id="va-b-ket" maxlength="500" placeholder="Opsional" value="' + esc(state.ket || '') + '" /></label>' +
+      '</div>';
 
-    sj.pos.forEach((po, pi) => {
+    // SJ number(s) inside this arrival
+    html += '<div style="margin-top:12px;display:flex;flex-direction:column;gap:10px">';
+    state.sjs.forEach((sj, si) => {
       html +=
-        '<div class="va-builder-po" data-b-po="' + si + ':' + pi + '">' +
-        '<div class="va-builder-po-head">' +
-        '<label class="field" style="flex:1;max-width:320px;margin:0">No. PO' + (sj.pos.length > 1 ? ' #' + (pi + 1) : '') + ' *<input class="input mono" list="sj-pos" data-b-po-no="' + si + ':' + pi + '" maxlength="128" placeholder="Mis. PO-1001" value="' + esc(po.poNumber) + '" required /></label>' +
-        '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-        '<button type="button" class="btn btn-sm" data-b-add-item="' + si + ':' + pi + '">+ Tambah SKU</button>' +
-        (sj.pos.length > 1 ? '<button type="button" class="btn btn-sm btn-danger" data-b-del-po="' + si + ':' + pi + '">Hapus PO</button>' : '') +
-        '</div></div>' +
-        '<div class="table-wrap"><table><thead><tr>' +
-        '<th style="min-width:170px">SKU / Barcode *</th>' +
-        '<th style="min-width:200px">Nama Barang</th>' +
-        '<th style="width:115px">Qty SJ *</th>' +
-        '<th style="min-width:160px">Catatan (opsional)</th>' +
-        '<th style="width:50px" class="right"></th>' +
-        '</tr></thead><tbody>';
-
-      po.items.forEach((it, ii) => {
-        const qn = Number(it.qty || 0);
-        const resolved = resolveMasterProduct(it.sku || it.barcode || '', master, masterByCode);
-        const nameCell =
-          it.sku && !resolved
-            ? '<span style="color:var(--err);font-size:11.5px">Produk tidak ditemukan di Master</span>'
-            : resolved
-              ? '<strong>' + esc(resolved.nama) + '</strong>' + (resolved.sku ? '<div class="muted mono" style="font-size:11px">' + esc(resolved.sku + (resolved.barcode ? ' · ' + resolved.barcode : '')) + '</div>' : '')
-              : '<span class="muted" style="font-size:12px">Ketik nama produk, SKU, atau barcode</span>';
-
-        html +=
-          '<tr>' +
-          '<td><input class="input" list="sj-products-bc" data-b-item-sku="' + si + ':' + pi + ':' + ii + '" placeholder="Nama produk / SKU / Barcode…" value="' + esc(it.sku || it.barcode || '') + '" /></td>' +
-          '<td data-b-item-name="' + si + ':' + pi + ':' + ii + '">' + nameCell + '</td>' +
-          '<td><input class="input num" type="number" min="1" step="1" data-b-item-qty="' + si + ':' + pi + ':' + ii + '" placeholder="0" value="' + (qn > 0 ? esc(String(qn)) : '') + '" /></td>' +
-          '<td><input class="input" type="text" maxlength="500" aria-label="Keterangan produk" placeholder="Opsional" data-b-note="' + si + ':' + pi + ':' + ii + '" value="' + esc(it.productNote || '') + '" /></td>' +
-          '<td class="right">' +
-          (po.items.length > 1 ? '<button type="button" class="btn btn-sm btn-danger" data-b-del-item="' + si + ':' + pi + ':' + ii + '" title="Hapus baris">×</button>' : '') +
-          '</td></tr>';
-      });
-      html += '</tbody></table></div></div>';
+        '<div class="va-builder-sj" data-b-sj="' + si + '" style="margin-bottom:0">' +
+        '<div class="va-builder-sj-head" style="border-bottom:none;margin-bottom:0;padding-bottom:0">' +
+        '<div style="display:flex;flex-wrap:wrap;gap:10px;flex:1;min-width:220px">' +
+        '<label class="field" style="flex:1;min-width:200px;margin:0">Nomor Surat Jalan' + (state.sjs.length > 1 ? ' #' + (si + 1) : '') + ' *' +
+        '<input class="input mono" data-b-sj-no="' + si + '" maxlength="128" placeholder="Mis. SJ-2026-001" value="' + esc(sj.sjNumber) + '" required />' +
+        errHtml('sj:' + si) +
+        '</label>' +
+        '<label class="field" style="flex:1;min-width:170px;margin:0">Supplier Khusus SJ (opsional)' +
+        '<input class="input" list="sj-suppliers" data-b-sj-sup="' + si + '" maxlength="128" placeholder="Ikuti: ' + esc(state.supplier || 'Supplier di atas') + '" value="' + esc(sj.supplier || '') + '" />' +
+        '</label>' +
+        '</div>' +
+        (state.sjs.length > 1
+          ? '<button type="button" class="btn btn-sm btn-danger" data-b-del-sj="' + si + '">Hapus SJ</button>'
+          : '') +
+        '</div></div>';
     });
-    html += '</div>';
-  });
-  html += '</div>';
+    html +=
+      '<div><button type="button" class="btn btn-sm" id="va-b-add-sj">+ Tambah Nomor SJ di Mobil Ini</button></div>' +
+      '</div>';
 
-  // Only show validation/duplication alerts when actually needed (no visual noise!)
-  const alertParts: string[] = [];
-  if (invalidSkuCount > 0) {
-    alertParts.push('<div class="inline-alert warn" style="margin:0 0 8px;font-size:12.5px">✕ ' + fmtNum(invalidSkuCount) + ' SKU belum terdaftar di Master Barang.</div>');
-  }
-  if (dupInsideDraft) {
-    alertParts.push('<div class="inline-alert warn" style="margin:0 0 8px;font-size:12.5px">✕ Terdapat duplikat nomor SJ atau SKU di dalam form kedatangan ini.</div>');
-  }
-  if (repeatCheck.repeatedSjMatches.length) {
-    for (const m of repeatCheck.repeatedSjMatches.slice(0, 4)) {
-      alertParts.push(
-        '<div class="inline-alert ' +
-        (m.classification === 'EXACT_DUPLICATE_CANDIDATE' ? 'warn' : 'info') +
-        '" style="margin:0 0 8px;font-size:12px">' +
-        esc(m.message) +
-        '</div>'
-      );
+    if (repeatCheck.plateHistoryCount > 0 && repeatCheck.lastPlateArrival && !state.editingArrivalKey) {
+      html +=
+        '<div class="inline-alert info" style="margin:10px 0 0;font-size:12.5px">ℹ Mobil <strong>' +
+        esc(plateRef) +
+        '</strong> pernah datang ' +
+        fmtNum(repeatCheck.plateHistoryCount) +
+        'x sebelumnya (terakhir ' +
+        esc(formatDateId(repeatCheck.lastPlateArrival.tgl)) +
+        '). Data baru ini tetap disimpan sebagai kedatangan terpisah (' +
+        esc(displayReceivingId) +
+        ').</div>';
     }
-  }
-  if (alertParts.length) {
-    html += '<div style="margin-bottom:8px">' + alertParts.join('') + '</div>';
+    html += '</div>';
+
+    // Sticky footer Step 1: 1 secondary ("Batal") + 1 primary ("Lanjut ke Daftar Barang")
+    html +=
+      '<div class="sj-sticky-bar">' +
+      '<button type="button" class="btn" id="va-w-cancel">Batal</button>' +
+      '<button type="button" class="btn btn-primary" id="va-w-next-2">Lanjut ke Daftar Barang →</button>' +
+      '</div>';
+
+    // Excel import neatly collapsed at bottom of Step 1
+    html +=
+      '<details style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)"><summary class="btn btn-sm">Impor Surat Jalan dari Excel / CSV</summary>' +
+      '<p class="muted" style="margin:8px 0;font-size:12.5px">Satu baris per No. Dokumen, tanggal SJ, dan SKU. Isi Nama Admin di kolom terakhir.</p>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+      '<button type="button" class="btn btn-sm" id="sj-bulk-template">Download Template Excel</button>' +
+      '<input type="file" accept=".xlsx,.csv" id="sj-bulk-file" aria-label="File Impor Surat Jalan" />' +
+      '<button type="button" class="btn btn-primary btn-sm" id="sj-bulk-save" disabled>Simpan Impor</button>' +
+      '</div><p id="sj-bulk-result" role="status"></p><div class="table-wrap" id="sj-bulk-preview"></div></details>';
   }
 
-  // FOOTER & SUBMISSION
-  html +=
-    '<div class="va-builder-footer">' +
-    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-    '<button type="button" class="btn btn-sm" id="va-b-add-sj">+ Tambah SJ</button>' +
-    '<span class="muted" id="va-b-live-summary" style="font-size:12.5px">Total: <strong>' + fmtNum(state.sjs.length) + ' SJ</strong> · <strong>' + fmtNum(poCount) + ' PO</strong> · <strong>' + fmtNum(skuCount) + ' SKU</strong> · <strong>' + fmtNum(qtyTotal) + ' PCS</strong></span>' +
-    '</div>' +
-    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-    '<button type="button" class="btn" id="va-b-reset">Reset</button>' +
-    '<button type="button" class="btn btn-primary" id="va-b-save">' + (state.editingArrivalKey ? 'Simpan Perubahan' : 'Simpan Kedatangan') + '</button>' +
-    '</div></div>';
+  // ================= STEP 2: DAFTAR BARANG =================
+  if (step === 2) {
+    html +=
+      '<div class="sj-form-section">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
+      '<div class="sj-form-section-title" style="margin:0">Daftar Barang per Surat Jalan &amp; PO</div>' +
+      '<span class="muted" style="font-size:12.5px">Mobil <strong class="mono">' + esc(state.vehiclePlate || '—') + '</strong> · ' + esc(state.supplier || '—') + ' · ' + esc(formatDateId(state.tgl)) + '</span>' +
+      '</div>';
 
-  // Keep optional Excel upload neatly tucked in a collapsible disclosure
-  html +=
-    '<details style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)"><summary class="btn btn-sm">Impor Surat Jalan dari Excel / CSV</summary>' +
-    '<p class="muted" style="margin:8px 0;font-size:12.5px">Satu baris per No. Dokumen, tanggal SJ, dan SKU. Isi Nama Admin di kolom terakhir.</p>' +
-    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-    '<button type="button" class="btn btn-sm" id="sj-bulk-template">Download Template Excel</button>' +
-    '<input type="file" accept=".xlsx,.csv" id="sj-bulk-file" aria-label="File Impor Surat Jalan" />' +
-    '<button type="button" class="btn btn-primary btn-sm" id="sj-bulk-save" disabled>Simpan Impor</button>' +
-    '</div><p id="sj-bulk-result" role="status"></p><div class="table-wrap" id="sj-bulk-preview"></div></details>';
+    state.sjs.forEach((sj, si) => {
+      html +=
+        '<div class="va-builder-sj" data-b-sj="' + si + '">' +
+        '<div class="va-builder-sj-head">' +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
+        '<span class="va-pill is-sj">SJ: ' + esc(sj.sjNumber || '#' + (si + 1)) + '</span>' +
+        '<span class="muted" style="font-size:12px">Supplier: <strong>' + esc(sj.supplier || state.supplier || '—') + '</strong></span>' +
+        '</div>' +
+        '<button type="button" class="btn btn-sm" data-b-add-po="' + si + '">+ Tambah PO</button>' +
+        '</div>';
+
+      sj.pos.forEach((po, pi) => {
+        html +=
+          '<div class="va-builder-po" data-b-po="' + si + ':' + pi + '">' +
+          '<div class="va-builder-po-head">' +
+          '<label class="field" style="flex:1;max-width:340px;margin:0">Nomor PO' + (sj.pos.length > 1 ? ' #' + (pi + 1) : '') + ' *' +
+          '<input class="input mono" list="sj-pos" data-b-po-no="' + si + ':' + pi + '" maxlength="128" placeholder="Mis. PO-1001" value="' + esc(po.poNumber) + '" required />' +
+          errHtml('po:' + si + ':' + pi) +
+          '</label>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+          '<button type="button" class="btn btn-sm" data-b-add-item="' + si + ':' + pi + '">+ Tambah Barang</button>' +
+          (sj.pos.length > 1 ? '<button type="button" class="btn btn-sm btn-danger" data-b-del-po="' + si + ':' + pi + '">Hapus PO</button>' : '') +
+          '</div></div>' +
+          '<div class="table-wrap"><table><thead><tr>' +
+          '<th style="min-width:190px">Cari Produk (Nama / SKU / Barcode) *</th>' +
+          '<th style="min-width:190px">Produk Terpilih</th>' +
+          '<th style="min-width:185px">Qty Dokumen *</th>' +
+          '<th style="min-width:150px">Catatan (opsional)</th>' +
+          '<th style="width:52px" class="right"></th>' +
+          '</tr></thead><tbody>';
+
+        po.items.forEach((it, ii) => {
+          const qn = Number(it.qty || 0);
+          const resolved = resolveMasterProduct(it.sku || it.barcode || '', master, masterByCode);
+          const itemKey = `${si}:${pi}:${ii}`;
+          const nameCell =
+            it.sku && !resolved
+              ? '<span style="color:#b91c1c;font-size:12px;font-weight:600">Produk tidak ditemukan di Master</span>'
+              : resolved
+                ? '<strong>' + esc(resolved.nama) + '</strong>' + (resolved.sku ? '<div class="muted mono" style="font-size:11px">' + esc(resolved.sku + (resolved.barcode ? ' · ' + resolved.barcode : '')) + '</div>' : '')
+                : '<span class="muted" style="font-size:12px">Ketik nama produk atau SKU</span>';
+
+          html +=
+            '<tr>' +
+            '<td><input class="input" list="sj-products-bc" data-b-item-sku="' + itemKey + '" placeholder="Ketik nama produk / SKU…" value="' + esc(it.sku || it.barcode || '') + '" />' +
+            errHtml('sku:' + itemKey) + '</td>' +
+            '<td data-b-item-name="' + itemKey + '">' + nameCell + '</td>' +
+            '<td>' +
+            renderQtyStepperControl({
+              dataAttr: 'data-b-item-qty="' + itemKey + '"',
+              value: qn > 0 ? qn : '',
+              ariaLabel: 'Qty Dokumen baris ' + (ii + 1),
+              placeholder: '0',
+            }) +
+            errHtml('qty:' + itemKey) + '</td>' +
+            '<td><input class="input" type="text" maxlength="500" aria-label="Catatan barang" placeholder="Opsional" data-b-note="' + itemKey + '" value="' + esc(it.productNote || '') + '" /></td>' +
+            '<td class="right">' +
+            (po.items.length > 1
+              ? '<button type="button" class="sj-icon-btn is-danger" data-b-del-item="' + itemKey + '" title="Hapus baris" aria-label="Hapus baris">' + trashIconSvg() + '</button>'
+              : '') +
+            '</td></tr>';
+        });
+        html += '</tbody></table></div></div>';
+      });
+      html += '</div>';
+    });
+
+    if (invalidSkuCount > 0) {
+      html += '<div class="inline-alert warn" style="margin:8px 0 0;font-size:12.5px">' + fmtNum(invalidSkuCount) + ' produk belum ditemukan di Master Barang.</div>';
+    }
+    if (dupInsideDraft) {
+      html += '<div class="inline-alert warn" style="margin:8px 0 0;font-size:12.5px">Ada nomor SJ atau kombinasi PO + SKU yang ganda di form ini.</div>';
+    }
+    html += '</div>';
+
+    // Sticky footer Step 2: 1 secondary ("Kembali") + 1 primary ("Lanjut ke Ringkasan")
+    html +=
+      '<div class="sj-sticky-bar">' +
+      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+      '<button type="button" class="btn" id="va-w-prev-1">← Kembali</button>' +
+      '<span class="muted" id="va-b-live-summary" style="font-size:12.5px">Total: <strong>' + fmtNum(state.sjs.length) + ' SJ</strong> · <strong>' + fmtNum(poCount) + ' PO</strong> · <strong>' + fmtNum(skuCount) + ' Barang</strong> · <strong>' + fmtNum(qtyTotal) + ' PCS</strong></span>' +
+      '</div>' +
+      '<button type="button" class="btn btn-primary" id="va-w-next-3">Lanjut ke Ringkasan →</button>' +
+      '</div>';
+  }
+
+  // ================= STEP 3: RINGKASAN & SIMPAN =================
+  if (step === 3) {
+    // Check if matching physical Barang Masuk already exist on same plat + tanggal for instant preview!
+    const normPlateCur = normalizeVehiclePlate(state.vehiclePlate).replace(/[^A-Z0-9]/g, '');
+    const physicalBySku = new Map<string, number>();
+    for (const r of existingReceipts) {
+      if (!r || r.deleted_at || r.inboundLineId || r.stockRemoval || isMasukAncanthoDone(r)) continue;
+      if (parseDate(r.tgl) !== state.tgl) continue;
+      const rp = normalizeVehiclePlate(r.vehicle_plate_number || r.noPlat || '').replace(/[^A-Z0-9]/g, '');
+      if (normPlateCur && rp && rp !== normPlateCur) continue;
+      const sk = normSku(r.sku || r.barcode);
+      if (sk) physicalBySku.set(sk, (physicalBySku.get(sk) || 0) + Number(r.qty || 0));
+    }
+
+    html +=
+      '<div class="sj-form-section">' +
+      '<div class="sj-form-section-title">Ringkasan Surat Jalan Sebelum Disimpan</div>' +
+      '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;padding:10px 12px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);margin-bottom:12px;font-size:13px">' +
+      '<span>ID Kedatangan: <strong class="mono">' + esc(displayReceivingId) + '</strong></span>' +
+      '<span>Tanggal: <strong>' + esc(formatDateId(state.tgl)) + '</strong></span>' +
+      '<span>Plat Mobil: <strong class="mono">' + esc(state.vehiclePlate || '—') + '</strong></span>' +
+      '<span>Supplier: <strong>' + esc(state.supplier || '—') + '</strong></span>' +
+      '<span>Admin: <strong>' + esc(state.adminName || '—') + '</strong></span>' +
+      (state.driverName ? '<span>Pengemudi: <strong>' + esc(state.driverName) + '</strong></span>' : '') +
+      '</div>';
+
+    for (const sj of state.sjs) {
+      html +=
+        '<div class="va-sj-block" style="margin-bottom:10px">' +
+        '<div class="va-sj-head">' +
+        '<span class="va-pill is-sj">SJ: ' + esc(sj.sjNumber) + '</span>' +
+        '<span class="muted" style="font-size:12px">Supplier: <strong>' + esc(sj.supplier || state.supplier || '—') + '</strong></span>' +
+        '</div>' +
+        '<div class="table-wrap"><table><thead><tr><th>PO</th><th>Barang &amp; SKU</th><th>Pratinjau Status</th></tr></thead><tbody>';
+      for (const po of sj.pos) {
+        for (const it of po.items) {
+          const resolved = resolveMasterProduct(it.sku || it.barcode || '', master, masterByCode);
+          const skuCode = resolved ? normSku(resolved.sku) : normSku(it.sku);
+          const namaText = resolved ? String(resolved.nama) : String(it.nama || it.sku);
+          const docQ = Number(it.qty || 0);
+          const physQ = physicalBySku.get(skuCode) || 0;
+          const stLabel = formatLineStatusIndonesian(docQ, physQ, false);
+          const cat =
+            docQ <= 0
+              ? 'DATA_BELUM_LENGKAP'
+              : physQ <= 0
+                ? 'BELUM_LENGKAP'
+                : physQ === docQ
+                  ? 'COCOK'
+                  : physQ < docQ
+                    ? 'KURANG'
+                    : 'LEBIH';
+          html +=
+            '<tr><td class="mono">' + esc(po.poNumber) + '</td>' +
+            '<td><strong>' + esc(namaText) + '</strong><div class="muted mono" style="font-size:11px">' + esc(skuCode) + '</div></td>' +
+            '<td><div class="sj-line-summary"><span>Dokumen ' + fmtNum(docQ) + ' · Fisik ' + fmtNum(physQ) + '</span>' +
+            renderPlainStatusBadge(cat, stLabel) + '</div></td></tr>';
+        }
+      }
+      html += '</tbody></table></div></div>';
+    }
+
+    if (repeatCheck.repeatedSjMatches.length) {
+      for (const m of repeatCheck.repeatedSjMatches.slice(0, 4)) {
+        html +=
+          '<div class="inline-alert ' +
+          (m.classification === 'EXACT_DUPLICATE_CANDIDATE' ? 'warn' : 'info') +
+          '" style="margin:8px 0 0;font-size:12px">' +
+          esc(m.message) +
+          '</div>';
+      }
+    }
+    html +=
+      '<div class="inline-alert info" style="margin:10px 0 0;font-size:12.5px">Menyimpan Surat Jalan tidak mengubah saldo stok gudang. Dokumen tetap berstatus aktif sampai Anda menekan <strong>Selesaikan Penerimaan</strong>.</div>' +
+      '</div>';
+
+    // Sticky footer Step 3: 1 secondary ("Kembali") + 1 primary ("Simpan Surat Jalan")
+    html +=
+      '<div class="sj-sticky-bar">' +
+      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+      '<button type="button" class="btn" id="va-w-prev-2">← Kembali</button>' +
+      '<span class="muted" style="font-size:12.5px">Total: <strong>' + fmtNum(state.sjs.length) + ' SJ</strong> · <strong>' + fmtNum(skuCount) + ' Barang</strong> · <strong>' + fmtNum(qtyTotal) + ' PCS</strong></span>' +
+      '</div>' +
+      '<button type="button" class="btn btn-primary" id="va-b-save">' + (state.editingArrivalKey ? 'Simpan Perubahan' : 'Simpan Surat Jalan') + '</button>' +
+      '</div>';
+  }
 
   html += '</div>';
   return html;
@@ -3342,6 +4178,58 @@ function bindCreateFormHandlers(
     });
   }
 
+  function validateStep1(): boolean {
+    if (!builderState) return false;
+    const errs: Record<string, string> = {};
+    if (!builderState.tgl) errs['tgl'] = 'Tanggal wajib diisi.';
+    if (!normalizeVehiclePlate(builderState.vehiclePlate)) errs['plate'] = 'Plat mobil wajib diisi.';
+    if (!normalizeSupplierName(builderState.supplier)) errs['supplier'] = 'Supplier wajib diisi.';
+    if (!builderState.adminName.trim()) errs['admin'] = 'Nama Admin wajib diisi.';
+    const seenSj = new Set<string>();
+    builderState.sjs.forEach((sj, si) => {
+      const ref = normalizeDocRef(sj.sjNumber);
+      if (!ref) errs['sj:' + si] = 'Nomor Surat Jalan wajib diisi.';
+      else if (seenSj.has(ref)) errs['sj:' + si] = 'Nomor SJ ini sama dengan SJ lain di atas.';
+      else seenSj.add(ref);
+    });
+    wizardErrors = errs;
+    return Object.keys(errs).length === 0;
+  }
+
+  function validateStep2(): boolean {
+    if (!builderState) return false;
+    const errs: Record<string, string> = {};
+    builderState.sjs.forEach((sj, si) => {
+      const seenPo = new Set<string>();
+      sj.pos.forEach((po, pi) => {
+        const poRef = normalizeDocRef(po.poNumber);
+        if (!poRef) errs['po:' + si + ':' + pi] = 'Nomor PO wajib diisi.';
+        else if (seenPo.has(poRef)) errs['po:' + si + ':' + pi] = 'Nomor PO ganda pada SJ ini.';
+        else seenPo.add(poRef);
+        const seenSku = new Set<string>();
+        po.items.forEach((it, ii) => {
+          const itemKey = `${si}:${pi}:${ii}`;
+          const prod = resolveMasterProduct(it.sku || it.barcode || '', master, masterByCode);
+          if (!String(it.sku || '').trim()) {
+            errs['sku:' + itemKey] = 'Pilih barang terlebih dahulu.';
+          } else if (!prod) {
+            errs['sku:' + itemKey] = 'Produk tidak ditemukan di Master Barang.';
+          } else {
+            const skuNorm = normSku(prod.sku);
+            if (seenSku.has(skuNorm)) errs['sku:' + itemKey] = 'SKU ini sudah ada di PO yang sama.';
+            else seenSku.add(skuNorm);
+          }
+          const qn = Number(it.qty || 0);
+          if (!Number.isSafeInteger(qn) || qn < 1) {
+            errs['qty:' + itemKey] = 'Isi Qty Dokumen minimal 1.';
+          }
+        });
+      });
+    });
+    wizardErrors = errs;
+    return Object.keys(errs).length === 0;
+  }
+
   function updateBuilderLiveSummary() {
     let qtyCnt = 0;
     let skuCnt = 0;
@@ -3351,13 +4239,73 @@ function bindCreateFormHandlers(
       if (Number.isFinite(v) && v > 0) qtyCnt += Math.floor(v);
     });
     const poCnt = root.querySelectorAll('[data-b-po]').length;
-    const sjCnt = root.querySelectorAll('[data-b-sj]').length;
+    const sjCnt = builderState?.sjs.length || 1;
     const sumEl = root.querySelector('#va-b-live-summary');
     if (sumEl) {
       sumEl.innerHTML =
-        'Ringkasan: <strong>' + fmtNum(sjCnt) + ' SJ</strong> · <strong>' + fmtNum(poCnt) + ' PO</strong> · <strong>' + fmtNum(skuCnt) + ' SKU</strong> · <strong>' + fmtNum(qtyCnt) + ' PCS</strong>';
+        'Total: <strong>' + fmtNum(sjCnt) + ' SJ</strong> · <strong>' + fmtNum(poCnt) + ' PO</strong> · <strong>' + fmtNum(skuCnt) + ' Barang</strong> · <strong>' + fmtNum(qtyCnt) + ' PCS</strong>';
     }
   }
+
+  // Stepper click navigation
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-w-step]').forEach((btn) => {
+    btn.onclick = () => {
+      const targetStep = Number(btn.dataset.wStep || 1) as 1 | 2 | 3;
+      syncBuilderFromDom();
+      if (targetStep === 1) {
+        wizardErrors = {};
+        createWizardStep = 1;
+        renderApp();
+        return;
+      }
+      if (!validateStep1()) {
+        createWizardStep = 1;
+        renderApp();
+        return;
+      }
+      if (targetStep === 3 && !validateStep2()) {
+        createWizardStep = 2;
+        renderApp();
+        return;
+      }
+      wizardErrors = {};
+      createWizardStep = targetStep;
+      renderApp();
+    };
+  });
+
+  (root as HTMLElement).querySelector<HTMLButtonElement>('#va-w-next-2')?.addEventListener('click', () => {
+    syncBuilderFromDom();
+    if (!validateStep1()) { renderApp(); return; }
+    wizardErrors = {};
+    createWizardStep = 2;
+    renderApp();
+  });
+  (root as HTMLElement).querySelector<HTMLButtonElement>('#va-w-prev-1')?.addEventListener('click', () => {
+    syncBuilderFromDom();
+    wizardErrors = {};
+    createWizardStep = 1;
+    renderApp();
+  });
+  (root as HTMLElement).querySelector<HTMLButtonElement>('#va-w-next-3')?.addEventListener('click', () => {
+    syncBuilderFromDom();
+    if (!validateStep2()) { renderApp(); return; }
+    wizardErrors = {};
+    createWizardStep = 3;
+    renderApp();
+  });
+  (root as HTMLElement).querySelector<HTMLButtonElement>('#va-w-prev-2')?.addEventListener('click', () => {
+    wizardErrors = {};
+    createWizardStep = 2;
+    renderApp();
+  });
+  (root as HTMLElement).querySelector<HTMLButtonElement>('#va-w-cancel')?.addEventListener('click', () => {
+    builderState = createEmptyBuilderState();
+    createWizardStep = 1;
+    wizardErrors = {};
+    showCreateForm = false;
+    renderApp();
+  });
 
   (root as HTMLElement).querySelectorAll<HTMLInputElement>('[data-b-item-sku]').forEach((inp) => {
     const refreshItemName = () => {
@@ -3366,9 +4314,9 @@ function bindCreateFormHandlers(
       const prod = resolveMasterProduct(raw, master, masterByCode);
       const cell = root.querySelector('[data-b-item-name="' + key + '"]');
       if (cell) {
-        if (!raw) cell.innerHTML = '<span class="muted" style="font-size:12px">Ketik nama produk, SKU, atau barcode</span>';
+        if (!raw) cell.innerHTML = '<span class="muted" style="font-size:12px">Ketik nama produk atau SKU</span>';
         else if (prod) cell.innerHTML = '<strong>' + esc(prod.nama) + '</strong>' + (prod.sku ? '<div class="muted mono" style="font-size:11px">' + esc(prod.sku + (prod.barcode ? ' · ' + prod.barcode : '')) + '</div>' : '');
-        else cell.innerHTML = '<span style="color:var(--err);font-size:11.5px">Produk tidak ditemukan di Master</span>';
+        else cell.innerHTML = '<span style="color:#b91c1c;font-size:12px;font-weight:600">Produk tidak ditemukan di Master</span>';
       }
     };
     inp.addEventListener('input', refreshItemName);
@@ -3431,13 +4379,15 @@ function bindCreateFormHandlers(
     };
   });
 
-  const resetBuilderBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-b-reset');
-  if (resetBuilderBtn) {
-    resetBuilderBtn.onclick = () => { builderState = createEmptyBuilderState(); renderApp(); };
-  }
   const cancelEditBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-cancel-edit-builder');
   if (cancelEditBtn) {
-    cancelEditBtn.onclick = () => { builderState = createEmptyBuilderState(); showCreateForm = false; renderApp(); };
+    cancelEditBtn.onclick = () => {
+      builderState = createEmptyBuilderState();
+      createWizardStep = 1;
+      wizardErrors = {};
+      showCreateForm = false;
+      renderApp();
+    };
   }
 
   // Auto-fill last known driver & supplier when a returning vehicle plate is entered (saves re-typing!)
@@ -3558,23 +4508,24 @@ function bindCreateFormHandlers(
           writeWarehouseData(warehouse, latestData);
           expandedArrivalKeys.add(savedKey);
           builderState = createEmptyBuilderState();
+          createWizardStep = 1;
+          wizardErrors = {};
           showCreateForm = false;
           suratJalanTab = 'aktif';
           renderApp();
-          showToast((isEditing ? 'Perubahan kedatangan ' : 'Kedatangan ') + savedKey + ' (' + savedPlate + ') tersimpan (' + fmtNum(res.summary.totalQty) + ' PCS)', 'ok');
+          showToast((isEditing ? 'Perubahan kedatangan ' : 'Surat Jalan ') + savedKey + ' (' + savedPlate + ') tersimpan (' + fmtNum(res.summary.totalQty) + ' PCS)', 'ok');
         } finally {
           isSavingArrival = false;
         }
       };
 
-      // Check for identical SJ + PO + SKU + Qty overlap with a prior arrival -> warn & ask confirmation instead of blind reject/merge!
       const repeatCheck = inspectRepeatedSjMatches(draftPayload, existingReg, data.masuk, data.master);
       if (!isEditing && repeatCheck.hasExactDuplicateWarning) {
         const dupListHtml = repeatCheck.repeatedSjMatches
           .filter((m) => m.classification === 'EXACT_DUPLICATE_CANDIDATE')
           .map(
             (m) =>
-              '<li><strong>SJ ' + esc(m.sjNumber) + '</strong> pernah dicatat pada kedatangan <strong class="mono">' + esc(m.previousReceivingId) + '</strong> (' + esc(formatDateId(m.previousTgl)) + ', Plat ' + esc(m.previousPlate) + ', PO: ' + esc(m.previousPoNumbers.join(', ')) + ', Qty SJ ' + fmtNum(m.previousTotalQty) + ', Diterima ' + fmtNum(m.previousReceivedQty) + ', Status: ' + esc(m.previousStatusLabel) + ').</li>'
+              '<li><strong>SJ ' + esc(m.sjNumber) + '</strong> pernah dicatat pada kedatangan <strong class="mono">' + esc(m.previousReceivingId) + '</strong> (' + esc(formatDateId(m.previousTgl)) + ', Plat ' + esc(m.previousPlate) + ', PO: ' + esc(m.previousPoNumbers.join(', ')) + ', Qty Dokumen ' + fmtNum(m.previousTotalQty) + ', Fisik ' + fmtNum(m.previousReceivedQty) + ', Status: ' + esc(m.previousStatusLabel) + ').</li>'
           )
           .join('');
         void confirmActionModal({
@@ -3906,6 +4857,7 @@ function openReceiptPicker(warehouse: string, lineId: string, triggerBtn?: HTMLE
       try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
       renderApp();
       showToast('Barang Masuk dihubungkan ke SJ ' + target.sjNumber + ' tanpa menambah stok.', 'ok');
+      if (json.supplierConflictWarning) showToast(String(json.supplierConflictWarning), 'warn');
     } catch {
       errEl.textContent = 'Gangguan koneksi saat menghubungi server. Coba lagi.';
       busy = false;
@@ -4000,7 +4952,7 @@ function openTargetLinePickerForReceipt(warehouse: string, receiptId: string, tr
     '</div>' +
     (targetLines.length === 0
       ? '<div class="inline-alert info" style="margin:0 0 10px">Belum ada kedatangan aktif dengan SKU <strong>' + esc(rSku) + '</strong> yang cocok. Buat kedatangan baru terlebih dahulu.</div>'
-      : '<div class="table-wrap" style="max-height:260px"><table><thead><tr><th>Pilih</th><th>Receiving ID &amp; Plat</th><th>Tgl</th><th>No. SJ &amp; PO</th><th class="right">Qty SJ</th><th class="right">Aktual</th><th class="right">Setelah Dihubungkan</th></tr></thead><tbody>' +
+      : '<div class="table-wrap" style="max-height:260px"><table><thead><tr><th>Pilih</th><th>ID Kedatangan &amp; Plat</th><th>Tgl</th><th>No. SJ &amp; PO</th><th class="right">Qty Dokumen</th><th class="right">Qty Fisik</th><th class="right">Setelah Dihubungkan</th></tr></thead><tbody>' +
         targetLines
           .map((t, idx) => {
             const afterQty = t.receivedQty + Number(receipt.qty || 0);
@@ -4117,6 +5069,7 @@ function openTargetLinePickerForReceipt(warehouse: string, receiptId: string, tr
         try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
         renderApp();
         showToast('Barang Masuk dihubungkan ke SJ ' + chosen.sjNumber + ' tanpa menambah stok.', 'ok');
+        if (json.supplierConflictWarning) showToast(String(json.supplierConflictWarning), 'warn');
       } catch {
         statusEl.textContent = 'Gangguan koneksi saat menghubungi server. Coba lagi.';
         busy = false;
@@ -4153,66 +5106,52 @@ function renderAutoFillArrivalPanelHtml(state: AutoFillFormState, warehouseName:
     '<div class="card" id="va-autofill-root" style="margin-bottom:16px;border:1.5px solid var(--accent-border)">' +
     '<div class="card-header">' +
     '<div><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
-    '<h2 class="card-title" style="margin:0">Buat Kedatangan dari Barang Masuk (Auto-Fill)</h2>' +
-    '<span class="va-rcv-badge" title="' + (state.preview.reusedReceivingId ? 'Menggunakan Receiving ID eksisting' : 'Receiving ID unik otomatis') + '">' + esc(state.preview.receivingId) + '</span>' +
-    '<span class="badge badge-info">' + (state.preview.reusedReceivingId ? 'Receiving ID Lama' : 'Receiving ID Otomatis') + '</span>' +
+    '<h2 class="card-title" style="margin:0">Buat Surat Jalan dari Barang Masuk</h2>' +
+    '<span class="va-rcv-badge" title="ID Kedatangan unik">' + esc(state.preview.receivingId) + '</span>' +
     '<span class="va-pill">' + esc(warehouseName) + '</span>' +
     '</div>' +
-    '<p class="muted" style="margin:4px 0 0;font-size:12.5px">Tanggal, plat mobil, SKU, nama produk, dan Qty Aktual sudah terisi otomatis dari database Barang Masuk. Admin tinggal melengkapi informasi dokumen SJ tanpa input ulang produk.</p></div>' +
+    '<p class="muted" style="margin:4px 0 0;font-size:12.5px">Tanggal, plat mobil, daftar barang, dan Qty Fisik sudah terisi otomatis. Anda tinggal melengkapi nomor SJ, PO, supplier, dan Qty Dokumen.</p></div>' +
     '<button type="button" class="btn btn-sm" id="va-af-close-top">Tutup</button>' +
     '</div>';
 
-  // Transaction count & stock safety banner
   html +=
     '<div class="inline-alert info" style="margin:0 0 12px;font-size:12.5px">' +
-    '<strong>' + fmtNum(state.preview.totalReceipts) + ' transaksi Barang Masuk</strong> (' +
-    fmtNum(state.lines.length) + ' SKU · <strong>' + fmtNum(totalActual) + ' PCS Aktual</strong>) akan dihubungkan otomatis ke kedatangan ini. ' +
-    'Stok <strong>tidak bertambah ulang</strong>, tidak ada Barang Masuk baru yang dibuat, dan dokumen <strong>tetap belum DONE</strong> sampai Anda memeriksa dan menekan DONE sendiri.' +
+    '<strong>' + fmtNum(state.preview.totalReceipts) + ' catatan Barang Masuk</strong> (' +
+    fmtNum(state.lines.length) + ' barang · <strong>' + fmtNum(totalActual) + ' PCS Fisik</strong>) akan langsung terhubung ke Surat Jalan ini. ' +
+    'Saldo stok <strong>tidak berubah</strong> dan Surat Jalan tidak otomatis Selesai.' +
     '</div>';
 
-  // Live missing fields indicator
   html +=
     '<div id="va-af-missing-wrap" class="inline-alert ' + (missing.length ? 'warn' : 'ok') + '" style="margin:0 0 12px;font-size:12.5px">' +
     (missing.length
-      ? '<strong>Data yang masih perlu dilengkapi:</strong> ' + esc(missing.join(' · '))
-      : '<strong>Seluruh data dokumen sudah lengkap</strong> — siap disimpan lalu diperiksa sebelum DONE.') +
+      ? '<strong>Data yang perlu dilengkapi:</strong> ' + esc(missing.join(' · '))
+      : '<strong>Data dokumen lengkap</strong> — siap disimpan lalu diperiksa sebelum Selesai.') +
     '</div>';
 
-  // Section 1: Informasi Kedatangan (Auto-filled)
   html +=
     '<div class="sj-form-section">' +
-    '<div class="sj-form-section-title">1. Informasi Kedatangan (Terisi Otomatis)</div>' +
+    '<div class="sj-form-section-title">1. Informasi Kedatangan &amp; Dokumen</div>' +
     '<div class="form-grid">' +
-    '<label class="field">Tanggal Kedatangan *<input class="input" id="va-af-tgl" type="date" value="' + esc(state.tgl) + '" required /></label>' +
-    '<label class="field">Plat Mobil *<input class="input mono" id="va-af-plate" list="sj-plates" autocapitalize="characters" maxlength="64" placeholder="Mis. B 1234 ABC" value="' + esc(state.vehiclePlate) + '" required /></label>' +
-    '<label class="field">Supplier ' + (state.preview.supplierAutoFilled ? '<span class="badge badge-ok" style="font-size:10px;margin-left:4px">Otomatis</span>' : '*') + '<input class="input" id="va-af-supplier" list="sj-suppliers" maxlength="128" placeholder="Pilih atau ketik supplier" value="' + esc(state.supplier) + '" /></label>' +
-    '<label class="field">Admin *<input class="input" id="va-af-admin" maxlength="120" value="' + esc(state.adminName) + '" required /></label>' +
+    '<label class="field">Tanggal Kedatangan *<input class="input" id="va-af-tgl" type="date" value="' + esc(state.tgl) + '" required /><div class="sj-field-error" id="va-af-tgl-err"></div></label>' +
+    '<label class="field">Plat Mobil *<input class="input mono" id="va-af-plate" list="sj-plates" autocapitalize="characters" maxlength="64" placeholder="Mis. B 1234 ABC" value="' + esc(state.vehiclePlate) + '" required /><div class="sj-field-error" id="va-af-plate-err"></div></label>' +
+    '<label class="field">Supplier ' + (state.preview.supplierAutoFilled ? '<span class="sj-st-badge sj-st-ok" style="font-size:10px;padding:1px 6px;margin-left:4px">Otomatis</span>' : '*') + '<input class="input" id="va-af-supplier" list="sj-suppliers" maxlength="128" placeholder="Pilih atau ketik supplier" value="' + esc(state.supplier) + '" /><div class="sj-field-error" id="va-af-sup-err"></div></label>' +
+    '<label class="field">Nomor Surat Jalan *<input class="input mono" id="va-af-sj" maxlength="128" placeholder="Masukkan No. Surat Jalan fisik…" value="' + esc(state.sjNumber) + '" required /><div class="sj-field-error" id="va-af-sj-err"></div></label>' +
+    '<label class="field">Nomor PO *<input class="input mono" id="va-af-po" list="sj-pos" maxlength="128" placeholder="Masukkan No. PO (boleh kosong untuk Draft)" value="' + esc(state.poNumber) + '" /><div class="sj-field-error" id="va-af-po-err"></div></label>' +
+    '<label class="field">Nama Admin *<input class="input" id="va-af-admin" maxlength="120" value="' + esc(state.adminName) + '" required /></label>' +
     '<label class="field">Pengemudi (opsional)<input class="input" id="va-af-driver" maxlength="128" placeholder="Opsional" value="' + esc(state.driverName) + '" /></label>' +
-    '<label class="field">Catatan Kedatangan (opsional)<input class="input" id="va-af-ket" maxlength="500" placeholder="Opsional" value="' + esc(state.ket) + '" /></label>' +
+    '<label class="field">Catatan (opsional)<input class="input" id="va-af-ket" maxlength="500" placeholder="Opsional" value="' + esc(state.ket) + '" /></label>' +
     '</div></div>';
 
-  // Section 2: Lengkapi Informasi Dokumen SJ & PO
   html +=
     '<div class="sj-form-section">' +
-    '<div class="sj-form-section-title">2. Lengkapi Dokumen Surat Jalan &amp; PO</div>' +
-    '<div class="form-grid">' +
-    '<label class="field">Nomor Surat Jalan *<input class="input mono" id="va-af-sj" maxlength="128" placeholder="Masukkan No. Surat Jalan fisik…" value="' + esc(state.sjNumber) + '" required /></label>' +
-    '<label class="field">Nomor PO *<input class="input mono" id="va-af-po" list="sj-pos" maxlength="128" placeholder="Masukkan No. PO (opsional untuk Draft)" value="' + esc(state.poNumber) + '" /></label>' +
-    '</div></div>';
-
-  // Section 3: Daftar Produk Auto-Fill (Strict Qty Aktual vs Qty Dokumen SJ separation!)
-  html +=
-    '<div class="sj-form-section">' +
-    '<div class="sj-form-section-title">3. Daftar Produk Kedatangan (Otomatis dari Barang Masuk — ' + fmtNum(state.lines.length) + ' SKU)</div>' +
-    '<p class="muted" style="margin:0 0 10px;font-size:12px"><strong>Aturan Qty:</strong> Kolom <em>Qty Aktual</em> berasal dari Barang Masuk fisik dan <strong>bukan</strong> Qty Dokumen SJ. Isi <em>Qty Dokumen SJ</em> sesuai dokumen fisik, atau biarkan kosong untuk menandai sebagai <strong>Belum Diverifikasi (Data Belum Lengkap)</strong>.</p>' +
+    '<div class="sj-form-section-title">2. Daftar Barang (' + fmtNum(state.lines.length) + ' Produk)</div>' +
+    '<p class="muted" style="margin:0 0 10px;font-size:12px">Qty Fisik di bawah berasal dari Barang Masuk dan <strong>tidak disalin otomatis</strong> ke Qty Dokumen. Isi Qty Dokumen sesuai kertas SJ, atau kosongkan sementara (status menjadi Data Belum Lengkap).</p>' +
     '<div class="table-wrap"><table><thead><tr>' +
-    '<th style="width:40px">No</th>' +
-    '<th>SKU &amp; Barcode</th>' +
-    '<th>Nama Produk</th>' +
-    '<th>Lokasi &amp; Sumber</th>' +
-    '<th class="right">Qty Aktual (Barang Masuk)</th>' +
-    '<th style="width:145px">Qty Dokumen SJ</th>' +
-    '<th class="right">Selisih</th>' +
+    '<th>Barang &amp; SKU</th>' +
+    '<th>Lokasi</th>' +
+    '<th class="right">Qty Fisik</th>' +
+    '<th style="min-width:185px">Qty Dokumen SJ</th>' +
+    '<th>Status</th>' +
     '<th style="min-width:140px">Catatan (opsional)</th>' +
     '</tr></thead><tbody>';
 
@@ -4221,38 +5160,44 @@ function renderAutoFillArrivalPanelHtml(state: AutoFillFormState, warehouseName:
     const diff = ln.actualQty - dq;
     const diffHtml =
       dq <= 0
-        ? '<span class="badge badge-warn">Belum diverifikasi</span>'
+        ? renderPlainStatusBadge('DATA_BELUM_LENGKAP', 'Data Belum Lengkap')
         : diff === 0
-          ? '<span class="va-diff-ok">0 · Cocok</span>'
-          : '<span class="' + (diff < 0 ? 'va-diff-neg' : 'va-diff-pos') + '">' + (diff > 0 ? '+' : '') + fmtNum(diff) + '</span>';
+          ? renderPlainStatusBadge('COCOK', 'Cocok')
+          : diff < 0
+            ? renderPlainStatusBadge('KURANG', 'Kurang ' + fmtNum(Math.abs(diff)))
+            : renderPlainStatusBadge('LEBIH', 'Lebih ' + fmtNum(diff));
 
     html +=
       '<tr>' +
-      '<td class="num">' + (idx + 1) + '</td>' +
-      '<td class="mono"><strong>' + esc(ln.sku) + '</strong>' + (ln.barcode ? '<div class="muted" style="font-size:11px">' + esc(ln.barcode) + '</div>' : '') + '</td>' +
-      '<td><strong>' + esc(ln.nama) + '</strong></td>' +
-      '<td>' + esc(ln.locations.join(', ') || '—') + '<div class="muted" style="font-size:11px">' + fmtNum(ln.receiptCount) + ' transaksi Barang Masuk</div></td>' +
+      '<td><strong>' + esc(ln.nama) + '</strong><div class="muted mono" style="font-size:11px">' + esc(ln.sku) + (ln.barcode ? ' · ' + esc(ln.barcode) : '') + '</div></td>' +
+      '<td>' + esc(ln.locations.join(', ') || '—') + '<div class="muted" style="font-size:11px">' + fmtNum(ln.receiptCount) + ' catatan masuk</div></td>' +
       '<td class="right num"><strong>' + fmtNum(ln.actualQty) + '</strong> <span class="muted" style="font-size:11px">PCS</span></td>' +
-      '<td><input type="number" inputmode="numeric" min="0" step="1" class="input num" data-af-doc-qty="' + idx + '" placeholder="Belum diisi" value="' + (dq > 0 ? esc(String(dq)) : '') + '" aria-label="Qty Dokumen SJ untuk ' + esc(ln.sku) + '" /></td>' +
-      '<td class="right num" data-af-diff="' + idx + '">' + diffHtml + '</td>' +
+      '<td>' +
+      renderQtyStepperControl({
+        dataAttr: 'data-af-doc-qty="' + idx + '"',
+        value: dq > 0 ? dq : '',
+        ariaLabel: 'Qty Dokumen SJ untuk ' + ln.sku,
+        placeholder: 'Kosong',
+      }) +
+      '</td>' +
+      '<td data-af-diff="' + idx + '">' + diffHtml + '</td>' +
       '<td><input type="text" class="input" maxlength="500" data-af-note="' + idx + '" placeholder="Opsional" value="' + esc(ln.productNote || '') + '" aria-label="Catatan ' + esc(ln.sku) + '" /></td>' +
       '</tr>';
   });
 
   html +=
     '</tbody></table></div></div>' +
-    '<div id="va-af-status" class="muted" role="status" style="margin:0 0 8px;font-size:12.5px;color:var(--err)"></div>' +
-    '<div class="va-builder-footer">' +
+    '<div id="va-af-status" class="sj-field-error" role="alert" style="margin:0 0 8px"></div>' +
+    '<div class="sj-sticky-bar">' +
     '<div id="va-af-summary" class="muted" style="font-size:12.5px">' +
-    '<strong>' + fmtNum(state.preview.totalReceipts) + ' Transaksi</strong> · <strong>' + fmtNum(state.lines.length) + ' SKU</strong> · ' +
-    'Total Aktual: <strong>' + fmtNum(totalActual) + ' PCS</strong> · ' +
-    'Total Qty SJ: <strong>' + (totalDoc > 0 ? fmtNum(totalDoc) + ' PCS' : 'Belum diisi') + '</strong>' +
-    (unverifiedCount > 0 ? ' · <span style="color:var(--warn-text)">' + fmtNum(unverifiedCount) + ' SKU belum diverifikasi</span>' : '') +
+    '<strong>' + fmtNum(state.lines.length) + ' Barang</strong> · ' +
+    'Fisik: <strong>' + fmtNum(totalActual) + ' PCS</strong> · ' +
+    'Dokumen: <strong>' + (totalDoc > 0 ? fmtNum(totalDoc) + ' PCS' : 'Belum diisi') + '</strong>' +
+    (unverifiedCount > 0 ? ' · <span style="color:#9a3412">' + fmtNum(unverifiedCount) + ' belum diisi</span>' : '') +
     '</div>' +
     '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-    '<button type="button" class="btn" id="va-af-cancel">Batal</button>' +
     '<button type="button" class="btn" id="va-af-save-draft">Simpan Draft</button>' +
-    '<button type="button" class="btn btn-primary" id="va-af-save-create">Buat Kedatangan</button>' +
+    '<button type="button" class="btn btn-primary" id="va-af-save-create">Simpan Surat Jalan</button>' +
     '</div></div></div>';
 
   return html;
@@ -4273,10 +5218,21 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
   const missingWrap = panel.querySelector<HTMLElement>('#va-af-missing-wrap');
   const summaryEl = panel.querySelector<HTMLElement>('#va-af-summary');
   const statusEl = panel.querySelector<HTMLElement>('#va-af-status');
-  const cancelBtn = panel.querySelector<HTMLButtonElement>('#va-af-cancel');
   const closeTopBtn = panel.querySelector<HTMLButtonElement>('#va-af-close-top');
   const draftBtn = panel.querySelector<HTMLButtonElement>('#va-af-save-draft');
   const createBtn = panel.querySelector<HTMLButtonElement>('#va-af-save-create');
+  const errEls = {
+    tgl: panel.querySelector<HTMLElement>('#va-af-tgl-err'),
+    plate: panel.querySelector<HTMLElement>('#va-af-plate-err'),
+    sup: panel.querySelector<HTMLElement>('#va-af-sup-err'),
+    sj: panel.querySelector<HTMLElement>('#va-af-sj-err'),
+    po: panel.querySelector<HTMLElement>('#va-af-po-err'),
+  };
+
+  function clearFieldErrors() {
+    Object.values(errEls).forEach((e) => { if (e) e.textContent = ''; });
+    if (statusEl) statusEl.textContent = '';
+  }
 
   function syncFromDom() {
     if (!autoFillState) return;
@@ -4306,13 +5262,14 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
 
   function updateLiveFeedback() {
     if (!autoFillState) return;
+    clearFieldErrors();
     syncFromDom();
     const missing = computeAutoFillMissingSummary(autoFillState);
     if (missingWrap) {
       missingWrap.className = 'inline-alert ' + (missing.length ? 'warn' : 'ok');
       missingWrap.innerHTML = missing.length
-        ? '<strong>Data yang masih perlu dilengkapi:</strong> ' + esc(missing.join(' · '))
-        : '<strong>Seluruh data dokumen sudah lengkap</strong> — siap disimpan lalu diperiksa sebelum DONE.';
+        ? '<strong>Data yang perlu dilengkapi:</strong> ' + esc(missing.join(' · '))
+        : '<strong>Data dokumen lengkap</strong> — siap disimpan lalu diperiksa sebelum Selesai.';
     }
     let totalActual = 0;
     let totalDoc = 0;
@@ -4327,18 +5284,20 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
         const diff = ln.actualQty - dq;
         cell.innerHTML =
           dq <= 0
-            ? '<span class="badge badge-warn">Belum diverifikasi</span>'
+            ? renderPlainStatusBadge('DATA_BELUM_LENGKAP', 'Data Belum Lengkap')
             : diff === 0
-              ? '<span class="va-diff-ok">0 · Cocok</span>'
-              : '<span class="' + (diff < 0 ? 'va-diff-neg' : 'va-diff-pos') + '">' + (diff > 0 ? '+' : '') + fmtNum(diff) + '</span>';
+              ? renderPlainStatusBadge('COCOK', 'Cocok')
+              : diff < 0
+                ? renderPlainStatusBadge('KURANG', 'Kurang ' + fmtNum(Math.abs(diff)))
+                : renderPlainStatusBadge('LEBIH', 'Lebih ' + fmtNum(diff));
       }
     });
     if (summaryEl) {
       summaryEl.innerHTML =
-        '<strong>' + fmtNum(autoFillState.preview.totalReceipts) + ' Transaksi</strong> · <strong>' + fmtNum(autoFillState.lines.length) + ' SKU</strong> · ' +
-        'Total Aktual: <strong>' + fmtNum(totalActual) + ' PCS</strong> · ' +
-        'Total Qty SJ: <strong>' + (totalDoc > 0 ? fmtNum(totalDoc) + ' PCS' : 'Belum diisi') + '</strong>' +
-        (unverifiedCount > 0 ? ' · <span style="color:var(--warn-text)">' + fmtNum(unverifiedCount) + ' SKU belum diverifikasi</span>' : '');
+        '<strong>' + fmtNum(autoFillState.lines.length) + ' Barang</strong> · ' +
+        'Fisik: <strong>' + fmtNum(totalActual) + ' PCS</strong> · ' +
+        'Dokumen: <strong>' + (totalDoc > 0 ? fmtNum(totalDoc) + ' PCS' : 'Belum diisi') + '</strong>' +
+        (unverifiedCount > 0 ? ' · <span style="color:#9a3412">' + fmtNum(unverifiedCount) + ' belum diisi</span>' : '');
     }
   }
 
@@ -4353,53 +5312,52 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
     autoFillState = null;
     renderApp();
   };
-  if (cancelBtn) cancelBtn.onclick = closeAutoFill;
   if (closeTopBtn) closeTopBtn.onclick = closeAutoFill;
 
   const submitAutoFill = async (mode: 'draft' | 'create', confirmDuplicateOverride = false) => {
     if (isSavingAutoFill || !autoFillState || warehouse !== appState.W.cur) return;
+    clearFieldErrors();
     syncFromDom();
-    if (statusEl) statusEl.textContent = '';
 
+    let firstBad: HTMLInputElement | null = null;
     if (!autoFillState.tgl) {
-      if (statusEl) statusEl.textContent = 'Tanggal kedatangan wajib diisi.';
-      tglEl?.focus();
-      return;
+      if (errEls.tgl) errEls.tgl.textContent = 'Tanggal kedatangan wajib diisi.';
+      firstBad = firstBad || tglEl;
     }
     if (!autoFillState.sjNumber) {
-      if (statusEl) statusEl.textContent = 'Nomor Surat Jalan wajib diisi.';
-      sjEl?.focus();
-      return;
+      if (errEls.sj) errEls.sj.textContent = 'Nomor Surat Jalan wajib diisi.';
+      firstBad = firstBad || sjEl;
     }
     if (mode === 'create') {
       if (!autoFillState.vehiclePlate) {
-        if (statusEl) statusEl.textContent = 'Plat Mobil wajib diisi (atau gunakan Simpan Draft).';
-        plateEl?.focus();
-        return;
+        if (errEls.plate) errEls.plate.textContent = 'Plat mobil wajib diisi (atau klik Simpan Draft).';
+        firstBad = firstBad || plateEl;
       }
       if (!autoFillState.supplier) {
-        if (statusEl) statusEl.textContent = 'Supplier wajib diisi (atau gunakan Simpan Draft).';
-        supEl?.focus();
-        return;
+        if (errEls.sup) errEls.sup.textContent = 'Supplier wajib diisi (atau klik Simpan Draft).';
+        firstBad = firstBad || supEl;
       }
       if (!autoFillState.poNumber) {
-        if (statusEl) statusEl.textContent = 'Nomor PO wajib diisi (atau gunakan Simpan Draft).';
-        poEl?.focus();
-        return;
+        if (errEls.po) errEls.po.textContent = 'Nomor PO wajib diisi (atau klik Simpan Draft).';
+        firstBad = firstBad || poEl;
       }
+    }
+    if (firstBad) {
+      firstBad.focus();
+      return;
     }
 
     const unverifiedCount = autoFillState.lines.filter((ln) => !(Number(ln.docQty || 0) > 0)).length;
     if (mode === 'create' && unverifiedCount > 0 && !confirmDuplicateOverride) {
       void confirmActionModal({
-        title: 'Qty Dokumen SJ Belum Lengkap',
+        title: 'Qty Dokumen Belum Diisi Semua',
         message:
-          '<p style="margin:0">Sebanyak <strong>' + fmtNum(unverifiedCount) + ' SKU</strong> belum diisi Qty Dokumen SJ. ' +
-          'Sistem <strong>tidak</strong> menyalin Qty Aktual Barang Masuk menjadi Qty Dokumen SJ.</p>',
+          '<p style="margin:0">Ada <strong>' + fmtNum(unverifiedCount) + ' barang</strong> yang Qty Dokumen-nya masih kosong. ' +
+          'Sistem <strong>tidak</strong> menyalin Qty Fisik menjadi Qty Dokumen.</p>',
         isHtml: true,
-        impact: 'Dokumen akan disimpan dengan status Data Belum Lengkap (belum diverifikasi), seluruh Barang Masuk tetap dihubungkan otomatis, stok tidak berubah, dan tombol DONE tetap dikunci sampai Qty Dokumen dilengkapi.',
+        impact: 'Surat Jalan disimpan dengan status Data Belum Lengkap, seluruh Barang Masuk tetap terhubung, stok tidak berubah, dan tombol Selesaikan Penerimaan dikunci sampai Qty Dokumen dilengkapi.',
         impactTone: 'warn',
-        confirmLabel: 'Simpan & Hubungkan Barang Masuk',
+        confirmLabel: 'Simpan Surat Jalan',
         onConfirm: () => {
           void executeAutoFillRequest(mode, false);
         },
@@ -4416,7 +5374,7 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
     if (draftBtn) draftBtn.disabled = true;
     if (createBtn) {
       createBtn.disabled = true;
-      createBtn.textContent = mode === 'draft' ? 'Menyimpan Draft…' : 'Menyimpan Kedatangan…';
+      createBtn.textContent = mode === 'draft' ? 'Menyimpan Draft…' : 'Menyimpan Surat Jalan…';
     }
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -4473,20 +5431,20 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
         if (draftBtn) draftBtn.disabled = false;
         if (createBtn) {
           createBtn.disabled = false;
-          createBtn.textContent = 'Buat Kedatangan';
+          createBtn.textContent = 'Simpan Surat Jalan';
         }
         const conflictListHtml = (json.conflicts as CreateArrivalFromReceiptsConflict[])
           .map((c) => '<li>' + esc(c.message) + '</li>')
           .join('');
         void confirmActionModal({
-          title: 'Peringatan Potensi Bentrok / Duplikasi SJ',
+          title: 'Peringatan Potensi Duplikasi Surat Jalan',
           message:
             '<p style="margin:0">Sistem mendeteksi kemungkinan dokumen yang sama pada kedatangan sebelumnya:</p>' +
             '<ul style="margin:8px 0 0 18px;font-size:13px">' + conflictListHtml + '</ul>',
           isHtml: true,
-          impact: 'Pastikan transaksi Barang Masuk ini memang berasal dari kedatangan terpisah. Stok tidak akan berubah dan dokumen tidak akan di-DONE otomatis.',
+          impact: 'Pastikan barang masuk ini berasal dari kedatangan terpisah. Stok tidak akan berubah dan dokumen tidak otomatis Selesai.',
           impactTone: 'warn',
-          confirmLabel: 'Ya, Tetap Buat Kedatangan Terpisah',
+          confirmLabel: 'Ya, Simpan Terpisah',
           onConfirm: () => {
             void executeAutoFillRequest(mode, true);
           },
@@ -4496,9 +5454,9 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
 
       if (!resp.ok || !json?.ok) {
         if (statusEl) {
-          statusEl.textContent = String(json?.error || 'Gagal menyimpan kedatangan (HTTP ' + resp.status + ').');
+          statusEl.textContent = String(json?.error || 'Gagal menyimpan Surat Jalan (HTTP ' + resp.status + ').');
         }
-        showToast(String(json?.error || 'Gagal menyimpan kedatangan.'), 'warn');
+        showToast(String(json?.error || 'Gagal menyimpan Surat Jalan.'), 'warn');
         return;
       }
 
@@ -4516,18 +5474,18 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
       }
       renderApp();
       showToast(
-        'Kedatangan ' + createdArrId + ' tersimpan (' + statusText + ' · ' + fmtNum(linkedCount) + ' Barang Masuk terhubung, stok tetap, belum DONE).',
+        'Surat Jalan ' + createdArrId + ' tersimpan (' + statusText + ' · ' + fmtNum(linkedCount) + ' Barang Masuk terhubung, stok tetap).',
         'ok'
       );
     } catch {
       if (statusEl) statusEl.textContent = 'Gangguan koneksi saat menghubungi server. Coba lagi.';
-      showToast('Gangguan koneksi saat menyimpan kedatangan.', 'warn');
+      showToast('Gangguan koneksi saat menyimpan Surat Jalan.', 'warn');
     } finally {
       isSavingAutoFill = false;
       if (draftBtn) draftBtn.disabled = false;
       if (createBtn) {
         createBtn.disabled = false;
-        createBtn.textContent = 'Buat Kedatangan';
+        createBtn.textContent = 'Simpan Surat Jalan';
       }
     }
   };

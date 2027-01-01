@@ -18,6 +18,11 @@ import {
   type VarianceReasonCategory,
 } from '../src/app/core/suratJalanCompletion.js';
 import { executeCreateArrivalFromReceipts } from '../src/app/core/suratJalanCreateFromReceipts.js';
+import {
+  executeAddLineToSuratJalan,
+  executeDeleteSuratJalanLine,
+  executeEditSuratJalanLineQty,
+} from '../src/app/core/suratJalanLineMutations.js';
 import {recordDevice,deviceReport} from './_deviceHealth.js';
 import { streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
@@ -4481,6 +4486,9 @@ export function createApp(options?: CreateAppOptions) {
   const linkReceiptIdemCache = new Map<string, Record<string, unknown>>();
   const receiptReviewIdemCache = new Map<string, Record<string, unknown>>();
   const createFromReceiptsIdemCache = new Map<string, Record<string, unknown>>();
+  const addLineSjIdemCache = new Map<string, Record<string, unknown>>();
+  const editLineQtySjIdemCache = new Map<string, Record<string, unknown>>();
+  const deleteLineSjIdemCache = new Map<string, Record<string, unknown>>();
 
   const bulkKlopSubmitSchema = z.object({
     warehouseId: z.string().trim().min(1).max(64).default('gp1'),
@@ -4579,6 +4587,35 @@ export function createApp(options?: CreateAppOptions) {
     confirmDuplicateOverride: z.boolean().optional().default(false),
     idempotencyKey: z.string().trim().min(8).max(120),
   });
+  const addSjLineSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    docKey: z.string().trim().min(1).max(256),
+    arrivalId: z.string().trim().max(128).optional().default(''),
+    poNumber: z.string().trim().min(1).max(128),
+    sku: z.string().trim().min(1).max(128),
+    barcode: z.string().trim().max(128).optional().default(''),
+    nama: z.string().trim().max(256).optional().default(''),
+    docQty: z.number().int().min(0).nullable().optional(),
+    productNote: z.string().trim().max(500).optional().default(''),
+    reason: z.string().trim().max(500).optional().default(''),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+  const editSjLineQtySchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    lineId: z.string().trim().min(1).max(120),
+    newDocQty: z.number().int().min(0).nullable(),
+    reason: z.string().trim().max(500).optional().default(''),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+  const deleteSjLineSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    lineId: z.string().trim().min(1).max(120),
+    reason: z.string().trim().max(500).optional().default(''),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
 
   async function runAtomicSuratJalanMutation(
     res: Response,
@@ -4591,7 +4628,7 @@ export function createApp(options?: CreateAppOptions) {
     mutateWarehouse: (
       nextWh: Record<string, unknown>
     ) =>
-      | { ok: false; status: number; error: string; blockers?: unknown; conflicts?: unknown }
+      | { ok: false; status: number; error: string; blockers?: unknown; conflicts?: unknown; code?: string; existingLineId?: string }
       | { ok: true; idempotentReplay?: boolean; [k: string]: unknown }
   ): Promise<void> {
     const cached = idemCache.get(idemCacheKey);
@@ -4625,6 +4662,8 @@ export function createApp(options?: CreateAppOptions) {
           error: outcome.error,
           blockers: outcome.blockers,
           conflicts: outcome.conflicts,
+          code: outcome.code,
+          existingLineId: outcome.existingLineId,
         };
       }
       if (outcome.idempotentReplay) {
@@ -4689,6 +4728,8 @@ export function createApp(options?: CreateAppOptions) {
             error: outcome.error,
             ...(outcome.blockers ? { blockers: outcome.blockers } : {}),
             ...(outcome.conflicts ? { conflicts: outcome.conflicts } : {}),
+            ...(outcome.code ? { code: outcome.code } : {}),
+            ...(outcome.existingLineId ? { existingLineId: outcome.existingLineId } : {}),
           });
           return;
         }
@@ -4697,7 +4738,7 @@ export function createApp(options?: CreateAppOptions) {
           return;
         }
         let committedBody = outcome.responseBody;
-        let validationError: { status: number; error: string; blockers?: unknown; conflicts?: unknown } | undefined;
+        let validationError: { status: number; error: string; blockers?: unknown; conflicts?: unknown; code?: string; existingLineId?: string } | undefined;
         const cas = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
           'sgp:warehouse:state',
           'sgp:warehouse:deltas',
@@ -4711,6 +4752,8 @@ export function createApp(options?: CreateAppOptions) {
                 error: lockedOutcome.error,
                 blockers: lockedOutcome.blockers,
                 conflicts: lockedOutcome.conflicts,
+                code: lockedOutcome.code,
+                existingLineId: lockedOutcome.existingLineId,
               };
               return { conflict: true };
             }
@@ -4728,6 +4771,8 @@ export function createApp(options?: CreateAppOptions) {
             error: validationError.error,
             ...(validationError.blockers ? { blockers: validationError.blockers } : {}),
             ...(validationError.conflicts ? { conflicts: validationError.conflicts } : {}),
+            ...(validationError.code ? { code: validationError.code } : {}),
+            ...(validationError.existingLineId ? { existingLineId: validationError.existingLineId } : {}),
           });
           return;
         }
@@ -4771,6 +4816,8 @@ export function createApp(options?: CreateAppOptions) {
             error: outcome.error,
             ...(outcome.blockers ? { blockers: outcome.blockers } : {}),
             ...(outcome.conflicts ? { conflicts: outcome.conflicts } : {}),
+            ...(outcome.code ? { code: outcome.code } : {}),
+            ...(outcome.existingLineId ? { existingLineId: outcome.existingLineId } : {}),
           },
         };
       }
@@ -4876,6 +4923,124 @@ export function createApp(options?: CreateAppOptions) {
               reasonCategory: (reasonCategory || '') as VarianceReasonCategory | '',
               reason,
               confirmVariance,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      // === ADMIN & SUPER ADMIN: FITUR 1 & 2 — TAMBAH BARANG, EDIT QTY DOKUMEN, HAPUS BARIS ===
+      if (req.method === 'POST' && req.path === '/lines/add') {
+        const parsed = addSjLineSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Data tambah barang ke Surat Jalan tidak valid.' });
+          return;
+        }
+        const {
+          warehouseId,
+          docKey,
+          arrivalId,
+          poNumber,
+          sku,
+          barcode,
+          nama,
+          docQty,
+          productNote,
+          reason,
+          actorName,
+          idempotencyKey,
+        } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          addLineSjIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'menambah barang ke Surat Jalan',
+          (nextWh) =>
+            executeAddLineToSuratJalan(nextWh, warehouseId, {
+              docKey,
+              arrivalId: arrivalId || undefined,
+              poNumber,
+              sku,
+              barcode,
+              nama,
+              docQty: docQty === undefined ? null : docQty,
+              productNote,
+              reason,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && req.path === '/lines/edit-qty') {
+        const parsed = editSjLineQtySchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Data ubah Qty Dokumen tidak valid.' });
+          return;
+        }
+        const { warehouseId, lineId, newDocQty, reason, actorName, idempotencyKey } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          editLineQtySjIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'mengubah Qty Dokumen',
+          (nextWh) =>
+            executeEditSuratJalanLineQty(nextWh, warehouseId, {
+              lineId,
+              newDocQty,
+              reason,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && req.path === '/lines/delete') {
+        const parsed = deleteSjLineSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Data hapus baris Surat Jalan tidak valid.' });
+          return;
+        }
+        const { warehouseId, lineId, reason, actorName, idempotencyKey } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          deleteLineSjIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'menghapus baris Surat Jalan',
+          (nextWh) =>
+            executeDeleteSuratJalanLine(nextWh, warehouseId, {
+              lineId,
+              reason,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
               idempotencyKey,
               nowWib,
               nowMs,

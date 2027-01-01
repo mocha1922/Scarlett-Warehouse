@@ -12,6 +12,19 @@ import {
   stampUpdateMetadata,
 } from './auditTimestamp.ts';
 
+export interface SuratJalanLineHistoryEntry {
+  at: string;
+  by: string;
+  email?: string;
+  role?: 'admin' | 'super_admin';
+  action: 'ADD_LINE' | 'EDIT_QTY' | 'DELETE_LINE';
+  poNumber: string;
+  sku: string;
+  oldQty: number | null;
+  newQty: number | null;
+  reason?: string;
+}
+
 export interface SuratJalanRecord {
   id: string;
   arrivalId?: string;
@@ -67,6 +80,7 @@ export interface SuratJalanRecord {
   dataIncomplete?: boolean;
   missingFields?: string[];
   draftSourceNote?: string;
+  lineHistory?: SuratJalanLineHistoryEntry[];
 }
 
 export interface SuratJalanInputPayload {
@@ -362,6 +376,9 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
       ? { missingFields: src.missingFields.map((f: unknown) => String(f)).filter(Boolean) }
       : {}),
     ...(src.draftSourceNote ? { draftSourceNote: String(src.draftSourceNote).trim().slice(0, 500) } : {}),
+    ...(Array.isArray(src.lineHistory) && src.lineHistory.length
+      ? { lineHistory: src.lineHistory.filter((h: unknown) => Boolean(h && typeof h === 'object')) }
+      : {}),
   };
 }
 

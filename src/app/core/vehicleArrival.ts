@@ -8,6 +8,7 @@ import {
   normalizeVehiclePlate,
   plateCompareKey,
   validateSuratJalanHeader,
+  type SuratJalanLineHistoryEntry,
   type SuratJalanRecord,
 } from './suratJalan.ts';
 import { normBarcode, normLoc, normSku, parseDate, parseExpDate, uid } from '../utils/format.ts';
@@ -130,6 +131,12 @@ export interface VehicleArrivalSjGroup {
   readinessCategory: SjReadinessCategory;
   readinessLabel: string;
   readinessBadgeCls: string;
+  canDoneAction: boolean;
+  disableDoneReason: string;
+  supplierConflict: boolean;
+  lastUpdatedBy: string;
+  lastUpdatedAt: string;
+  recentHistory: SuratJalanLineHistoryEntry[];
   pos: VehicleArrivalPoGroup[];
 }
 
@@ -580,6 +587,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
     const rid = String(r?.id || '');
     if (rid && usedReceiptIds.has(rid)) continue;
     if (isMasukAncanthoDone(r)) continue;
+    if (String(r?.reconciliationStatus ?? '').toLowerCase() === 'unlinked') continue;
     const rPlateKey = plateCompareKey(r?.vehicle_plate_number || r?.noPlat || '');
     const skuKey = normSku(r?.sku || r?.barcode);
     if (!rPlateKey || !skuKey) continue;
@@ -881,7 +889,45 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         sjStatusCounts.menunggu++;
       }
 
-      const sjAmbiguous = (ambiguousCountByArrival.get(arrivalKey) || 0) > 0;
+      const sjAmbiguousCount = ambiguousCountByArrival.get(arrivalKey) || 0;
+      const sjAmbiguous = sjAmbiguousCount > 0;
+      const incompleteLineCount = sjEntries.filter((e) => e.line.dataIncomplete === true || Number(e.line.qty || 0) <= 0).length;
+
+      let sjDisableDoneReason = '';
+      if (!effectiveAllDone) {
+        if (sjDataIncomplete) {
+          sjDisableDoneReason =
+            incompleteLineCount > 0
+              ? incompleteLineCount + ' baris belum punya Qty Dokumen'
+              : 'Data dokumen belum lengkap';
+        } else if (sjAmbiguous) {
+          sjDisableDoneReason = sjAmbiguousCount + ' barang masuk perlu diperiksa dulu';
+        } else if (supplierConflict) {
+          sjDisableDoneReason = 'Supplier bentrok antar dokumen dan barang masuk';
+        } else if (sjReceived <= 0 && unmatchedForSj.length === 0) {
+          sjDisableDoneReason = 'Belum ada barang fisik yang diterima';
+        }
+      }
+      const sjCanDoneAction = !effectiveAllDone && !sjDisableDoneReason;
+
+      let lastUpdatedAt = '';
+      let lastUpdatedBy = '';
+      const sjHistoryList: SuratJalanLineHistoryEntry[] = [];
+      for (const e of sjEntries) {
+        const ts = String(e.line.updated_at || e.line.created_at || e.line.tx_at || '').trim();
+        const actor = String(e.line.updated_by || e.line.created_by || '').trim();
+        if (ts && (!lastUpdatedAt || ts > lastUpdatedAt)) {
+          lastUpdatedAt = ts;
+          if (actor) lastUpdatedBy = actor;
+        } else if (!lastUpdatedBy && actor) {
+          lastUpdatedBy = actor;
+        }
+        if (Array.isArray(e.line.lineHistory)) {
+          for (const h of e.line.lineHistory) sjHistoryList.push(h);
+        }
+      }
+      sjHistoryList.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+
       let sjReadinessCategory: SjReadinessCategory;
       let sjReadinessLabel: string;
       let sjReadinessBadgeCls: string;
@@ -892,22 +938,26 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       } else if (sjDataIncomplete) {
         sjReadinessCategory = 'DATA_BELUM_LENGKAP';
         sjReadinessLabel = 'Data Belum Lengkap';
-        sjReadinessBadgeCls = 'badge-warn';
+        sjReadinessBadgeCls = 'badge-muted';
       } else if (sjAmbiguous || supplierConflict || unmatchedForSj.length > 0) {
         sjReadinessCategory = 'PERLU_PEMERIKSAAN';
-        sjReadinessLabel = 'Perlu Pemeriksaan';
-        sjReadinessBadgeCls = 'badge-err';
+        sjReadinessLabel = 'Perlu Diperiksa';
+        sjReadinessBadgeCls = 'badge-warn';
       } else if (sjReceived <= 0) {
         sjReadinessCategory = 'BELUM_LENGKAP';
-        sjReadinessLabel = 'Belum Lengkap';
+        sjReadinessLabel = 'Belum Diterima';
         sjReadinessBadgeCls = 'badge-muted';
       } else if (matched) {
         sjReadinessCategory = 'SIAP_DONE';
-        sjReadinessLabel = 'Siap DONE';
+        sjReadinessLabel = 'Cocok';
         sjReadinessBadgeCls = 'badge-ok';
+      } else if (sjReceived < sjExpected) {
+        sjReadinessCategory = 'SIAP_DONE_SELISIH';
+        sjReadinessLabel = 'Kurang ' + (sjExpected - sjReceived);
+        sjReadinessBadgeCls = 'badge-warn';
       } else {
         sjReadinessCategory = 'SIAP_DONE_SELISIH';
-        sjReadinessLabel = 'Siap DONE dengan Selisih';
+        sjReadinessLabel = 'Lebih ' + (sjReceived - sjExpected);
         sjReadinessBadgeCls = 'badge-info';
       }
 
@@ -990,6 +1040,12 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         readinessCategory: sjReadinessCategory,
         readinessLabel: sjReadinessLabel,
         readinessBadgeCls: sjReadinessBadgeCls,
+        canDoneAction: sjCanDoneAction,
+        disableDoneReason: sjDisableDoneReason,
+        supplierConflict,
+        lastUpdatedBy,
+        lastUpdatedAt,
+        recentHistory: sjHistoryList.slice(0, 20),
         pos,
       });
     }
@@ -1585,11 +1641,16 @@ export function buildUnregisteredPlateRecaps(
     const recDocKey = resolveReceiptKey(row);
     const skuKey = normSku(row?.sku || row?.barcode);
 
+    const isExplicitlyUnlinked = String(row.reconciliationStatus || '').toLowerCase() === 'unlinked';
     let reviewKind: UnregisteredReviewKind = 'NO_SJ_YET';
-    let reasonText = 'Belum ada dokumen Surat Jalan untuk plat & tanggal ini.';
+    let reasonText = isExplicitlyUnlinked
+      ? 'Tautan dilepas karena baris Surat Jalan dihapus — hubungkan ke SJ lain atau buat SJ baru.'
+      : 'Belum ada dokumen Surat Jalan untuk plat & tanggal ini.';
     let candidateArrivals: VehicleArrivalSummary[] = [];
 
-    if (recDocKey) {
+    if (isExplicitlyUnlinked) {
+      // Always display explicitly unlinked receipts inside "Barang Masuk Tanpa SJ"
+    } else if (recDocKey) {
       const docCands = openArrivalsByDocKey.get(recDocKey) || [];
       if (docCands.length > 1) {
         reviewKind = 'AMBIGUOUS_MATCH';

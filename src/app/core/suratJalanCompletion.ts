@@ -208,6 +208,7 @@ export type LinkReceiptResult =
       receivingId: string;
       linkedIds: string[];
       linkedQty: number;
+      supplierConflictWarning?: string;
       stockChanged: false;
       newReceiptsCreated: 0;
     }
@@ -653,6 +654,7 @@ export function analyzeWarehouseSuratJalan(
     const rid = String(m.id ?? '');
     if (rid && usedReceiptIds.has(rid)) continue;
     if (isReceiptDone(m)) continue; // Already closed outside SJ — never auto-pull into a new arrival
+    if (String(m.reconciliationStatus ?? '').toLowerCase() === 'unlinked') continue; // Explicitly unlinked from deleted SJ line — stays in "Barang Masuk Tanpa SJ" until linked/recreated
     const rPlate = normPlate(m.vehicle_plate_number || m.noPlat || '');
     const rPlateKey = plateCompareKey(rPlate);
     const skuKey = normSku(m.sku || m.barcode);
@@ -997,34 +999,38 @@ export function inspectSuratJalanForCompletion(
     });
   }
   if (!alreadyClosed && dataIncomplete) {
+    const incompleteLineCount = targetSlots.filter((s) => s.row.dataIncomplete === true || s.expectedQty <= 0).length;
     blockers.push({
       code: 'DATA_BELUM_LENGKAP',
-      message: `Data dokumen Surat Jalan belum lengkap (${missingFields.join(', ') || 'Qty Dokumen SJ'}). Qty fisik tidak otomatis disalin menjadi Qty dokumen.`,
-      actionHint: 'Klik Edit Kedatangan untuk melengkapi Qty Dokumen SJ (dan data header yang kosong) terlebih dahulu sebelum DONE.',
+      message:
+        incompleteLineCount > 0
+          ? `${incompleteLineCount} baris belum punya Qty Dokumen.`
+          : `Data dokumen Surat Jalan belum lengkap (${missingFields.join(', ') || 'Qty Dokumen SJ'}).`,
+      actionHint: 'Isi Qty Dokumen pada baris yang belum lengkap terlebih dahulu sebelum menyelesaikan penerimaan.',
     });
   }
   if (!alreadyClosed && ambiguousReceipts.length > 0) {
     blockers.push({
       code: 'AMBIGUOUS_RECEIPTS',
-      message: `Masih ada ${ambiguousReceipts.length} transaksi Barang Masuk ambigu yang cocok ke lebih dari 1 tujuan.`,
-      actionHint: 'Buka Panel Perlu Pemeriksaan di tab Aktif lalu hubungkan atau abaikan transaksi tersebut terlebih dahulu.',
+      message: `${ambiguousReceipts.length} barang masuk perlu diperiksa dulu karena cocok ke lebih dari 1 dokumen.`,
+      actionHint: 'Buka bagian Perlu Diperiksa lalu hubungkan atau abaikan transaksi tersebut terlebih dahulu.',
     });
   }
   if (!alreadyClosed && supplierConflict) {
     blockers.push({
       code: 'SUPPLIER_MISMATCH',
-      message: `Supplier tidak sesuai antar dokumen & transaksi (${[...supplierSet].join(' vs ')}).`,
-      actionHint: 'Samakan nama supplier pada dokumen SJ / Barang Masuk, atau minta Super Admin menggunakan Selesaikan Administratif.',
+      message: `Supplier bentrok (${[...supplierSet].join(' vs ')}).`,
+      actionHint: 'Samakan nama supplier pada dokumen / barang masuk, atau minta Super Admin memakai Selesaikan Administratif.',
     });
   }
   if (!alreadyClosed && !dataIncomplete && qtyAktual <= 0 && unmatchedExtraReceipts.length === 0) {
     blockers.push({
       code: 'ALL_UNRECEIVED',
-      message: 'Belum ada satu pun barang yang tercatat diterima untuk Surat Jalan ini (Qty Aktual = 0).',
+      message: 'Belum ada barang fisik yang diterima.',
       actionHint:
         suggestedReceipts.length > 0
-          ? `Ditemukan ${suggestedReceipts.length} Barang Masuk dengan SKU sama yang belum tertaut — hubungkan transaksi yang benar terlebih dahulu.`
-          : 'Biarkan tetap Aktif jika barang masih ditunggu, atau minta Super Admin menutup via Selesaikan Administratif jika pengiriman dibatalkan.',
+          ? `Ditemukan ${suggestedReceipts.length} barang masuk dengan SKU sama yang belum terhubung — hubungkan transaksi yang benar terlebih dahulu.`
+          : 'Tunggu input Barang Masuk dari Stockkeeper, atau minta Super Admin menutup via Selesaikan Administratif jika kiriman batal.',
     });
   }
 
@@ -1470,6 +1476,8 @@ export function executeLinkReceiptToLine(
   let linkedQty = 0;
 
   const beforeList: Record<string, unknown>[] = [];
+  const targetSup = normSup(targetSlot.row.supplier);
+  const mismatchedSuppliers = new Set<string>();
   for (const rec of targetRows) {
     beforeList.push({
       id: rec.id,
@@ -1478,6 +1486,10 @@ export function executeLinkReceiptToLine(
       noDoc: rec.noDoc || '',
       reconciliationStatus: rec.reconciliationStatus || '',
     });
+    const recSup = normSup(rec.supplier);
+    if (targetSup && recSup && recSup !== targetSup) {
+      mismatchedSuppliers.add(recSup);
+    }
     rec.inboundLineId = targetSlot.lineId;
     if (arrivalIdVal) rec.arrivalId = arrivalIdVal;
     rec.sjNumber = targetSlot.sjNumber;
@@ -1490,6 +1502,10 @@ export function executeLinkReceiptToLine(
     rec.updated_by = actorName;
     linkedQty += Number(rec.qty || 0);
   }
+  const supplierConflictWarning =
+    mismatchedSuppliers.size > 0
+      ? `Peringatan: Supplier barang masuk (${[...mismatchedSuppliers].join(', ')}) berbeda dengan supplier Surat Jalan (${targetSup}). Supplier tidak diubah otomatis — status ditandai Supplier bentrok dan Selesaikan Penerimaan diblokir sampai diperiksa.`
+      : undefined;
 
   assertStockInvariance(whData, beforeCount, beforeTotalQty, 'Hubungkan Barang Masuk');
 
@@ -1505,7 +1521,9 @@ export function executeLinkReceiptToLine(
     actor_role: opts.actorRole,
     timestamp_wib: opts.nowWib,
     created_at: opts.nowWib,
-    summary: `Hubungkan ${uniqueIds.length} transaksi Barang Masuk (+${linkedQty} PCS ${targetSlot.skuKey}) ke ${receivingId} / SJ ${targetSlot.sjNumber} (PO ${targetSlot.poNumber}) tanpa menambah stok`,
+    summary:
+      `Hubungkan ${uniqueIds.length} transaksi Barang Masuk (+${linkedQty} PCS ${targetSlot.skuKey}) ke ${receivingId} / SJ ${targetSlot.sjNumber} (PO ${targetSlot.poNumber}) tanpa menambah stok` +
+      (supplierConflictWarning ? ' · PERINGATAN SUPPLIER BENTROK' : ''),
     before: beforeList,
     after: {
       idempotencyKey: opts.idempotencyKey,
@@ -1516,6 +1534,7 @@ export function executeLinkReceiptToLine(
       sku: targetSlot.skuKey,
       linkedIds: uniqueIds,
       linkedQty,
+      ...(supplierConflictWarning ? { supplierConflictWarning } : {}),
       stockChanged: false,
       newReceiptsCreated: 0,
     },
@@ -1530,6 +1549,7 @@ export function executeLinkReceiptToLine(
     receivingId,
     linkedIds: uniqueIds,
     linkedQty,
+    ...(supplierConflictWarning ? { supplierConflictWarning } : {}),
     stockChanged: false,
     newReceiptsCreated: 0,
   };

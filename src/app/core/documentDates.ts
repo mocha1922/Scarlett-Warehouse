@@ -14,14 +14,20 @@ export function label(key: string) {
 }
 
 // Keep cross-day receipts for unique numbers. Never guess between two dated SJ.
+// Explicitly linked receipts (inboundLineId) always resolve directly to their linked SJ line.
 export function receiptKeyFor(register: any[]) {
   const single = new Map<string,string>();
+  const byLineId = new Map<string,string>();
   for (const row of register) {
+    if (!row || row.deleted_at) continue;
     const number = documentNumber(row);
     const key = datedKey(row);
+    if (row.id && key) byLineId.set(String(row.id), key);
     single.set(number, single.has(number) && single.get(number) !== key ? '' : key);
   }
   return (row: any) => {
+    const lid = String(row?.inboundLineId || '').trim();
+    if (lid && byLineId.has(lid)) return byLineId.get(lid)!;
     const number = documentNumber(row);
     if (row.ancanthoDone && row.sjApprovalDocument === number && row.sjApprovalDate)
       return datedKey({noDoc:number, tgl:row.sjApprovalDate});

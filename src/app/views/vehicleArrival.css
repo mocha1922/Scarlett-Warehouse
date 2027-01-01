@@ -21,6 +21,28 @@
   box-shadow: var(--shadow-xs);
 }
 
+.va-kpi-btn {
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.va-kpi-btn:hover {
+  border-color: var(--border-strong);
+}
+
+.va-kpi-btn.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.va-sj-block.is-ambiguous {
+  border-color: var(--warn-border);
+}
+
 .va-kpi-label {
   font-size: 11.5px;
   font-weight: 600;

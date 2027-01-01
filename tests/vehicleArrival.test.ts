@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { datedKey, receiptKeyFor } from '../src/app/core/documentDates.ts';
 import {
   buildArrivalReceivingEntry,
   buildUnregisteredPlateRecaps,
@@ -453,4 +454,143 @@ test('Same-day repeated plate/SJ with identical details triggers EXACT_DUPLICATE
   // Remains cleanly visible in unregistered recap instead of silently corrupting arrival #1
   const unreg = buildUnregisteredPlateRecaps([...arr1.records, ...arr2.records], [plateOnlyReceipt]);
   assert.equal(unreg.length, 1);
+  assert.equal(unreg[0].reviewKind, 'AMBIGUOUS_MATCH');
+  assert.equal(unreg[0].candidateArrivalIds.length, 2);
+  // Both arrivals are flagged PERLU_PEMERIKSAAN for Admin review
+  assert.equal(combined[0].simpleStatus, 'PERLU_PEMERIKSAAN');
+  assert.equal(combined[1].simpleStatus, 'PERLU_PEMERIKSAAN');
+  assert.equal(combined[0].ambiguousCount, 1);
+  assert.equal(combined[1].ambiguousCount, 1);
+});
+
+test('Simplified 4-status mapping and strict no-guess when plate-only receipt SKU matches multiple SJs inside 1 arrival', () => {
+  const arr = validateVehicleArrivalDraft(
+    {
+      tgl: '2026-12-28',
+      vehiclePlate: 'B 8888 MNO',
+      driverName: 'Yudi',
+      supplier: 'OPTO LUMBUNG SEJAHTERA',
+      adminName: 'Admin Rina',
+      sjs: [
+        { sjNumber: 'SJ-MULTI-A', pos: [{ poNumber: 'PO-A1', items: [{ sku: 'SCR-001', qty: 40 }] }] },
+        { sjNumber: 'SJ-MULTI-B', pos: [{ poNumber: 'PO-B1', items: [{ sku: 'SCR-001', qty: 60 }] }] },
+      ],
+    },
+    MASTER,
+    [],
+    []
+  );
+  assert.equal(arr.ok, true);
+  if (!arr.ok) return;
+
+  // Before any receipt -> MENUNGGU
+  const initial = buildVehicleArrivals(arr.records, []);
+  assert.equal(initial[0].simpleStatus, 'MENUNGGU');
+  assert.equal(initial[0].simpleStatusLabel, 'Menunggu');
+
+  // Plate-only receipt for SCR-001 -> matches BOTH SJ-MULTI-A and SJ-MULTI-B -> MUST NOT GUESS!
+  const ambigReceipt: any = {
+    id: 'm_multi_sj_1',
+    noDoc: '',
+    vehicle_plate_number: 'B 8888 MNO',
+    noPlat: 'B 8888 MNO',
+    tgl: '2026-12-28',
+    sku: 'SCR-001',
+    nama: 'Scarlett Body Lotion Jolly',
+    qty: 40,
+    by: 'Agung',
+    ancanthoDone: false,
+  };
+  const afterAmbig = buildVehicleArrivals(arr.records, [ambigReceipt]);
+  assert.equal(afterAmbig[0].totalReceivedQty, 0);
+  assert.equal(afterAmbig[0].simpleStatus, 'PERLU_PEMERIKSAAN');
+  assert.equal(afterAmbig[0].simpleStatusLabel, 'Perlu Pemeriksaan');
+  assert.equal(afterAmbig[0].ambiguousCount, 1);
+
+  const reviewList = buildUnregisteredPlateRecaps(arr.records, [ambigReceipt]);
+  assert.equal(reviewList.length, 1);
+  assert.equal(reviewList[0].reviewKind, 'AMBIGUOUS_MATCH');
+  assert.match(reviewList[0].reasonText, /SJ-MULTI-A/);
+  assert.match(reviewList[0].reasonText, /SJ-MULTI-B/);
+
+  // Once Admin links the existing receipt explicitly to SJ-MULTI-A (no new stock row created!) -> PROSES, ambiguity cleared!
+  const linkedReceipt = {
+    ...ambigReceipt,
+    inboundLineId: arr.records[0].id,
+    arrivalId: arr.arrivalId,
+    sjNumber: 'SJ-MULTI-A',
+    noDoc: 'SJ-MULTI-A',
+    poNumber: 'PO-A1',
+    po_delivery_number: 'PO-A1',
+  };
+  const afterLink = buildVehicleArrivals(arr.records, [linkedReceipt]);
+  assert.equal(afterLink[0].ambiguousCount, 0);
+  assert.equal(afterLink[0].simpleStatus, 'PROSES');
+  assert.equal(afterLink[0].simpleStatusLabel, 'Proses');
+  assert.equal(afterLink[0].sjs[0].totalReceivedQty, 40);
+  assert.equal(afterLink[0].sjs[0].canSubmitDone, true);
+  assert.equal(afterLink[0].sjs[1].totalReceivedQty, 0);
+  assert.equal(buildUnregisteredPlateRecaps(arr.records, [linkedReceipt]).length, 0);
+});
+
+test('Explicitly linked cross-day receipt resolves cleanly via receiptKeyFor even when SJ number is reused across dates', () => {
+  const regOld = { id: 'line_old', noDoc: 'SJ-REUSE-1', sjNumber: 'SJ-REUSE-1', tgl: '2026-12-20', sku: 'SCR-001', qty: 50 };
+  const regNew = { id: 'line_new', noDoc: 'SJ-REUSE-1', sjNumber: 'SJ-REUSE-1', tgl: '2026-12-26', sku: 'SCR-001', qty: 50 };
+  const resolve = receiptKeyFor([regOld, regNew]);
+
+  // Unlinked receipt on Dec 27 does NOT guess between Dec 20 and Dec 26
+  const unlinked = { id: 'm_u1', noDoc: 'SJ-REUSE-1', tgl: '2026-12-27', sku: 'SCR-001', qty: 50 };
+  assert.equal(resolve(unlinked), datedKey({ noDoc: 'SJ-REUSE-1', tgl: '2026-12-27' }));
+
+  // Explicitly linked receipt (inboundLineId = 'line_new') resolves directly to Dec 26 SJ!
+  const linked = { ...unlinked, inboundLineId: 'line_new' };
+  assert.equal(resolve(linked), datedKey(regNew));
+});
+
+test('Single receipt covering 2 POs within the same SJ allocates cleanly across both POs after doc linkage (Pass 2)', () => {
+  const draftRes = validateVehicleArrivalDraft(
+    {
+      tgl: '2026-12-29',
+      vehiclePlate: 'B 4321 JKL',
+      driverName: 'Budi',
+      supplier: 'OPTO LUMBUNG SEJAHTERA',
+      adminName: 'Admin Rina',
+      sjs: [
+        {
+          sjNumber: 'SJ-SPLIT-1',
+          pos: [
+            { poNumber: 'PO-S1', items: [{ sku: 'SCR-001', qty: 50 }] },
+            { poNumber: 'PO-S2', items: [{ sku: 'SCR-001', qty: 20 }] },
+          ],
+        },
+      ],
+    },
+    MASTER,
+    [],
+    []
+  );
+  assert.equal(draftRes.ok, true);
+  if (!draftRes.ok) return;
+
+  // Approved receipt with noDoc = SJ-SPLIT-1 (no single poNumber/inboundLineId) covering both POs (50 + 20 = 70)
+  const doneReceipt = {
+    id: 'm_split_done',
+    arrivalId: draftRes.arrivalId,
+    noDoc: 'SJ-SPLIT-1',
+    sjNumber: 'SJ-SPLIT-1',
+    tgl: '2026-12-29',
+    sku: 'SCR-001',
+    nama: 'Scarlett Body Lotion Jolly',
+    qty: 70,
+    by: 'Agung',
+    ancanthoDone: true,
+    sjApprovalDocument: 'SJ-SPLIT-1',
+    sjApprovalDate: '2026-12-29',
+  };
+  const arrivals = buildVehicleArrivals(draftRes.records, [doneReceipt]);
+  assert.equal(arrivals[0].status, 'SELESAI');
+  assert.equal(arrivals[0].simpleStatus, 'SELESAI');
+  assert.equal(arrivals[0].sjs[0].pos[0].totalReceivedQty, 50);
+  assert.equal(arrivals[0].sjs[0].pos[1].totalReceivedQty, 20);
+  assert.equal(arrivals[0].totalVariance, 0);
 });

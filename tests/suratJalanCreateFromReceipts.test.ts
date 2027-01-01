@@ -257,6 +257,7 @@ test('Anti-duplication guards: blocks double-linked receipts, duplicate Receivin
         sku: 'SKU-X',
         nama: 'Produk X',
         qty: 100,
+        sjCompleted: true,
       },
     ],
     suppliers: [],

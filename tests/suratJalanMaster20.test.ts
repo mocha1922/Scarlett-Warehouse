@@ -39,14 +39,36 @@ function makeWh(inboundRegister: any[], masuk: any[]) {
 }
 
 test('Scenarios 1-3: Normal 100% DONE, Shortage 70/100 DONE with reason, Overage 120/100 DONE with reason (zero stock change)', () => {
+  const mkReg = (id: string, rcv: string, sj: string) => ({
+    id,
+    arrivalId: rcv,
+    receivingId: rcv,
+    sjNumber: sj,
+    noDoc: sj,
+    poNumber: 'PO-001',
+    po_delivery_number: 'PO-001',
+    tgl: '2027-01-02',
+    supplier: 'SUPPLIER A',
+    vehicle_plate_number: 'B 1234 ABC',
+    sku: 'SKU-A',
+    nama: 'Scarlett Body Lotion Jolly',
+    qty: 100,
+  });
+  const mkMasuk = (id: string, qty: number) => ({
+    id,
+    tgl: '2027-01-02',
+    vehicle_plate_number: 'B 1234 ABC',
+    noDoc: '',
+    sku: 'SKU-A',
+    nama: 'Scarlett Body Lotion Jolly',
+    qty,
+    lok: 'A01',
+    by: 'Agung',
+    ancanthoDone: false,
+  });
+
   // === SCENARIO 1: SJ diterima 100% ===
-  const reg1 = [
-    { id: 'r1', arrivalId: 'RCV-20270102-00001', receivingId: 'RCV-20270102-00001', sjNumber: 'SJ-001', noDoc: 'SJ-001', poNumber: 'PO-001', po_delivery_number: 'PO-001', tgl: '2027-01-02', supplier: 'SUPPLIER A', vehicle_plate_number: 'B 1234 ABC', sku: 'SKU-A', nama: 'Scarlett Body Lotion Jolly', qty: 100 },
-  ];
-  const m1 = [
-    { id: 'm1', tgl: '2027-01-02', vehicle_plate_number: 'B 1234 ABC', noDoc: '', sku: 'SKU-A', nama: 'Scarlett Body Lotion Jolly', qty: 100, lok: 'A01', by: 'Agung', ancanthoDone: false },
-  ];
-  const wh1 = makeWh(reg1, m1);
+  const wh1 = makeWh([mkReg('r1', 'RCV-20270102-00001', 'SJ-001')], [mkMasuk('m1', 100)]);
   const dk1 = datedKey({ noDoc: 'SJ-001', tgl: '2027-01-02' });
   const insp1 = inspectSuratJalanForCompletion(wh1, 'gp1', dk1, 'RCV-20270102-00001')!;
   assert.equal(insp1.canComplete, true);
@@ -75,9 +97,7 @@ test('Scenarios 1-3: Normal 100% DONE, Shortage 70/100 DONE with reason, Overage
   assert.equal(buildVehicleArrivals(wh1.inboundRegister, wh1.masuk)[0].simpleStatus, 'SELESAI');
 
   // === SCENARIO 2: Barang diterima 70 dari 100 ===
-  const reg2 = [{ ...reg1[0], id: 'r2', arrivalId: 'RCV-20270102-00002', receivingId: 'RCV-20270102-00002', sjNumber: 'SJ-002', noDoc: 'SJ-002' }];
-  const m2 = [{ ...m1[0], id: 'm2', qty: 70, ancanthoDone: false }];
-  const wh2 = makeWh(reg2, m2);
+  const wh2 = makeWh([mkReg('r2', 'RCV-20270102-00002', 'SJ-002')], [mkMasuk('m2', 70)]);
   const dk2 = datedKey({ noDoc: 'SJ-002', tgl: '2027-01-02' });
   const insp2 = inspectSuratJalanForCompletion(wh2, 'gp1', dk2, 'RCV-20270102-00002')!;
   assert.equal(insp2.canComplete, true);
@@ -121,9 +141,7 @@ test('Scenarios 1-3: Normal 100% DONE, Shortage 70/100 DONE with reason, Overage
   assert.equal(arr2.hasVarianceCompleted, true);
 
   // === SCENARIO 3: Barang diterima 120 dari 100 ===
-  const reg3 = [{ ...reg1[0], id: 'r3', arrivalId: 'RCV-20270102-00003', receivingId: 'RCV-20270102-00003', sjNumber: 'SJ-003', noDoc: 'SJ-003' }];
-  const m3 = [{ ...m1[0], id: 'm3', qty: 120, ancanthoDone: false }];
-  const wh3 = makeWh(reg3, m3);
+  const wh3 = makeWh([mkReg('r3', 'RCV-20270102-00003', 'SJ-003')], [mkMasuk('m3', 120)]);
   const dk3 = datedKey({ noDoc: 'SJ-003', tgl: '2027-01-02' });
   const insp3 = inspectSuratJalanForCompletion(wh3, 'gp1', dk3, 'RCV-20270102-00003')!;
   assert.equal(insp3.canComplete, true);

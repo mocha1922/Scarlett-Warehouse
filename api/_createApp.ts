@@ -17,6 +17,7 @@ import {
   inspectSuratJalanForCompletion,
   type VarianceReasonCategory,
 } from '../src/app/core/suratJalanCompletion.js';
+import { executeCreateArrivalFromReceipts } from '../src/app/core/suratJalanCreateFromReceipts.js';
 import {recordDevice,deviceReport} from './_deviceHealth.js';
 import { streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
@@ -4479,6 +4480,7 @@ export function createApp(options?: CreateAppOptions) {
   const completeSjIdemCache = new Map<string, Record<string, unknown>>();
   const linkReceiptIdemCache = new Map<string, Record<string, unknown>>();
   const receiptReviewIdemCache = new Map<string, Record<string, unknown>>();
+  const createFromReceiptsIdemCache = new Map<string, Record<string, unknown>>();
 
   const bulkKlopSubmitSchema = z.object({
     warehouseId: z.string().trim().min(1).max(64).default('gp1'),
@@ -4533,6 +4535,50 @@ export function createApp(options?: CreateAppOptions) {
     actorName: z.string().trim().max(120).optional().default(''),
     idempotencyKey: z.string().trim().min(8).max(120),
   });
+  const createFromReceiptsSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    mode: z.enum(['draft', 'create']).default('create'),
+    receivingId: z.string().trim().max(128).optional().default(''),
+    arrivalTime: z.string().trim().max(128).optional().default(''),
+    tgl: z.string().trim().min(8).max(32),
+    vehiclePlate: z.string().trim().max(64).optional().default(''),
+    driverName: z.string().trim().max(128).optional().default(''),
+    supplier: z.string().trim().max(128).optional().default(''),
+    ket: z.string().trim().max(500).optional().default(''),
+    sjs: z
+      .array(
+        z.object({
+          sjNumber: z.string().trim().max(128),
+          supplier: z.string().trim().max(128).optional().default(''),
+          pos: z
+            .array(
+              z.object({
+                poNumber: z.string().trim().max(128).optional().default(''),
+                items: z
+                  .array(
+                    z.object({
+                      sku: z.string().trim().min(1).max(128),
+                      barcode: z.string().trim().max(128).optional().default(''),
+                      nama: z.string().trim().max(256).optional().default(''),
+                      docQty: z.number().int().min(0).optional().default(0),
+                      productNote: z.string().trim().max(500).optional().default(''),
+                      receiptIds: z.array(z.string().trim().min(1).max(120)).max(200),
+                    })
+                  )
+                  .min(1)
+                  .max(300),
+              })
+            )
+            .min(1)
+            .max(50),
+        })
+      )
+      .min(1)
+      .max(20),
+    actorName: z.string().trim().max(120).optional().default(''),
+    confirmDuplicateOverride: z.boolean().optional().default(false),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
 
   async function runAtomicSuratJalanMutation(
     res: Response,
@@ -4545,7 +4591,7 @@ export function createApp(options?: CreateAppOptions) {
     mutateWarehouse: (
       nextWh: Record<string, unknown>
     ) =>
-      | { ok: false; status: number; error: string; blockers?: unknown }
+      | { ok: false; status: number; error: string; blockers?: unknown; conflicts?: unknown }
       | { ok: true; idempotentReplay?: boolean; [k: string]: unknown }
   ): Promise<void> {
     const cached = idemCache.get(idemCacheKey);
@@ -4562,6 +4608,7 @@ export function createApp(options?: CreateAppOptions) {
       }
       const nextWh: Record<string, unknown> = {
         ...prevWh,
+        suppliers: Array.isArray(prevWh.suppliers) ? [...prevWh.suppliers] : [],
         inboundRegister: (Array.isArray(prevWh.inboundRegister) ? prevWh.inboundRegister : []).map((row) =>
           isPlainObject(row) ? { ...row } : row
         ),
@@ -4572,7 +4619,13 @@ export function createApp(options?: CreateAppOptions) {
       };
       const outcome = mutateWarehouse(nextWh);
       if (outcome.ok === false) {
-        return { ok: false as const, status: outcome.status, error: outcome.error, blockers: outcome.blockers };
+        return {
+          ok: false as const,
+          status: outcome.status,
+          error: outcome.error,
+          blockers: outcome.blockers,
+          conflicts: outcome.conflicts,
+        };
       }
       if (outcome.idempotentReplay) {
         return {
@@ -4632,7 +4685,11 @@ export function createApp(options?: CreateAppOptions) {
         const currentState = await readSharedWarehouseState(true);
         const outcome = prepareOnState(currentState);
         if (!outcome.ok) {
-          res.status(outcome.status).json({ error: outcome.error, ...(outcome.blockers ? { blockers: outcome.blockers } : {}) });
+          res.status(outcome.status).json({
+            error: outcome.error,
+            ...(outcome.blockers ? { blockers: outcome.blockers } : {}),
+            ...(outcome.conflicts ? { conflicts: outcome.conflicts } : {}),
+          });
           return;
         }
         if (outcome.noop) {
@@ -4640,7 +4697,7 @@ export function createApp(options?: CreateAppOptions) {
           return;
         }
         let committedBody = outcome.responseBody;
-        let validationError: { status: number; error: string; blockers?: unknown } | undefined;
+        let validationError: { status: number; error: string; blockers?: unknown; conflicts?: unknown } | undefined;
         const cas = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
           'sgp:warehouse:state',
           'sgp:warehouse:deltas',
@@ -4649,7 +4706,12 @@ export function createApp(options?: CreateAppOptions) {
           (lockedRaw) => {
             const lockedOutcome = prepareOnState(sanitizeWarehouseState(lockedRaw));
             if (lockedOutcome.ok === false) {
-              validationError = { status: lockedOutcome.status, error: lockedOutcome.error, blockers: lockedOutcome.blockers };
+              validationError = {
+                status: lockedOutcome.status,
+                error: lockedOutcome.error,
+                blockers: lockedOutcome.blockers,
+                conflicts: lockedOutcome.conflicts,
+              };
               return { conflict: true };
             }
             committedBody = lockedOutcome.responseBody;
@@ -4665,6 +4727,7 @@ export function createApp(options?: CreateAppOptions) {
           res.status(validationError.status).json({
             error: validationError.error,
             ...(validationError.blockers ? { blockers: validationError.blockers } : {}),
+            ...(validationError.conflicts ? { conflicts: validationError.conflicts } : {}),
           });
           return;
         }
@@ -4704,7 +4767,11 @@ export function createApp(options?: CreateAppOptions) {
       if (!outcome.ok) {
         return {
           status: outcome.status,
-          body: { error: outcome.error, ...(outcome.blockers ? { blockers: outcome.blockers } : {}) },
+          body: {
+            error: outcome.error,
+            ...(outcome.blockers ? { blockers: outcome.blockers } : {}),
+            ...(outcome.conflicts ? { conflicts: outcome.conflicts } : {}),
+          },
         };
       }
       if (outcome.noop) return { status: 200, body: outcome.responseBody };
@@ -4809,6 +4876,61 @@ export function createApp(options?: CreateAppOptions) {
               reasonCategory: (reasonCategory || '') as VarianceReasonCategory | '',
               reason,
               confirmVariance,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      // === ADMIN & SUPER ADMIN: AUTO-FILL BUAT KEDATANGAN DARI BARANG MASUK TANPA SJ ===
+      if (req.method === 'POST' && req.path === '/create-from-receipts') {
+        const parsed = createFromReceiptsSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Payload Buat Kedatangan dari Barang Masuk tidak valid.' });
+          return;
+        }
+        const {
+          warehouseId,
+          mode,
+          receivingId,
+          arrivalTime,
+          tgl,
+          vehiclePlate,
+          driverName,
+          supplier,
+          ket,
+          sjs,
+          actorName,
+          confirmDuplicateOverride,
+          idempotencyKey,
+        } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          createFromReceiptsIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'membuat kedatangan dari Barang Masuk',
+          (nextWh) =>
+            executeCreateArrivalFromReceipts(nextWh, warehouseId, {
+              mode,
+              receivingId: receivingId || undefined,
+              arrivalTime: arrivalTime || undefined,
+              tgl,
+              vehiclePlate,
+              driverName,
+              supplier,
+              ket,
+              sjs,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
+              confirmDuplicateOverride,
               idempotencyKey,
               nowWib,
               nowMs,

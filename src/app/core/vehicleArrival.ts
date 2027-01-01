@@ -1520,6 +1520,9 @@ export interface UnregisteredPlateRecap {
   totalLines: number;
   totalQty: number;
   pics: string[];
+  suppliers: string[];
+  locations: string[];
+  existingReceivingId: string;
   rows: any[];
   reviewKind: UnregisteredReviewKind;
   reasonText: string;
@@ -1668,6 +1671,9 @@ export function buildUnregisteredPlateRecaps(
       totalLines: 0,
       totalQty: 0,
       pics: [],
+      suppliers: [],
+      locations: [],
+      existingReceivingId: '',
       rows: [],
       reviewKind,
       reasonText,
@@ -1679,6 +1685,14 @@ export function buildUnregisteredPlateRecaps(
     grp.totalQty += Number(row.qty || 0);
     const pic = String(row.by || row.created_by || '').trim();
     if (pic && !grp.pics.includes(pic)) grp.pics.push(pic);
+    const sup = normalizeSupplierName(row.supplier);
+    if (sup && !grp.suppliers.includes(sup)) grp.suppliers.push(sup);
+    const lok = String(row.lok || '').trim();
+    if (lok && !grp.locations.includes(lok)) grp.locations.push(lok);
+    const rowRcv = String(row.receivingId || row.arrivalId || '').trim();
+    if (rowRcv && !grp.existingReceivingId && !builtArrivals.some((a) => a.arrivalKey === rowRcv)) {
+      grp.existingReceivingId = rowRcv;
+    }
     groups.set(plateKey, grp);
   }
 

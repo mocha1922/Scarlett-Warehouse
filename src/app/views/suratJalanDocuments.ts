@@ -47,6 +47,12 @@ import {
   type SuratJalanCompletionInspection,
   type VarianceReasonCategory,
 } from '../core/suratJalanCompletion.ts';
+import {
+  buildAutoFillArrivalFromReceipts,
+  type AutoFillArrivalPreview,
+  type AutoFillProductLine,
+  type CreateArrivalFromReceiptsConflict,
+} from '../core/suratJalanCreateFromReceipts.ts';
 import { curData, getWhMeta, pullSharedWarehouseState, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
 import {
@@ -127,6 +133,23 @@ interface BuilderState extends VehicleArrivalDraftInput {
 
 let builderState: BuilderState | null = null;
 let isSavingArrival = false;
+
+interface AutoFillFormState {
+  warehouseId: string;
+  preview: AutoFillArrivalPreview;
+  tgl: string;
+  vehiclePlate: string;
+  supplier: string;
+  driverName: string;
+  ket: string;
+  sjNumber: string;
+  poNumber: string;
+  adminName: string;
+  lines: AutoFillProductLine[];
+}
+
+let autoFillState: AutoFillFormState | null = null;
+let isSavingAutoFill = false;
 
 function createEmptyBuilderState(): BuilderState {
   const signedInUser = window.__sgpCloud?.getUser?.();
@@ -838,6 +861,14 @@ export function renderDocumentComparison(root, d, _legacy) {
   // =========================================================================
   html += '<div data-sj-panel="aktif"' + (suratJalanTab !== 'aktif' ? ' hidden' : '') + '>';
 
+  if (autoFillState && autoFillState.warehouseId !== warehouse) {
+    autoFillState = null;
+  }
+
+  if (autoFillState) {
+    html += renderAutoFillArrivalPanelHtml(autoFillState, warehouseName);
+  }
+
   if (showCreateForm) {
     html += renderSimplifiedCreateFormHtml(builderState, warehouseName, master, masterByCode, register, receipts);
   }
@@ -899,43 +930,113 @@ export function renderDocumentComparison(root, d, _legacy) {
     }) +
     '</div>';
 
-  // Panel Perlu Pemeriksaan Admin: unlinked & ambiguous Stockkeeper receipts with 4 clear actions (Hubungkan, Detail, Investigasi, Abaikan)
+  // Dedicated Panels:
+  // 1) "Barang Masuk Tanpa Surat Jalan" (NO_SJ_YET) with one-click Auto-Fill "+ Buat Kedatangan"
+  // 2) "Panel Perlu Pemeriksaan Admin" for ambiguous matches & ignored receipts
   if (unregisteredPlates.length > 0 || ignoredReceipts.length > 0) {
     const filteredUnreg = unregisteredPlates.filter((up) => {
       if (activeDateFrom && up.tgl < activeDateFrom) return false;
       if (activeDateTo && up.tgl > activeDateTo) return false;
       if (!activeSearch.trim()) return true;
-      return [up.vehiclePlate, up.tgl, up.pics.join(' '), up.candidateLabels.join(' '), ...up.rows.flatMap((r) => [r.sku, r.barcode, r.nama])]
+      return [
+        up.vehiclePlate,
+        up.tgl,
+        up.pics.join(' '),
+        (up.suppliers || []).join(' '),
+        (up.locations || []).join(' '),
+        up.candidateLabels.join(' '),
+        ...up.rows.flatMap((r) => [r.sku, r.barcode, r.nama, r.lok, r.supplier]),
+      ]
         .join(' ')
         .toLowerCase()
         .includes(activeSearch.trim().toLowerCase());
     });
-    if (filteredUnreg.length > 0 || ignoredReceipts.length > 0) {
-      const hasAnyAmbiguous = filteredUnreg.some((u) => u.reviewKind === 'AMBIGUOUS_MATCH');
+    const noSjGroups = filteredUnreg.filter((u) => u.reviewKind === 'NO_SJ_YET');
+    const ambiguousGroups = filteredUnreg.filter((u) => u.reviewKind === 'AMBIGUOUS_MATCH');
+
+    if (noSjGroups.length > 0) {
+      const totalNoSjRows = noSjGroups.reduce((s, g) => s + g.totalLines, 0);
+      const totalNoSjQty = noSjGroups.reduce((s, g) => s + g.totalQty, 0);
+      html +=
+        '<div class="card" id="va-no-sj-panel" style="margin-top:14px;border-color:var(--accent-border)">' +
+        '<div class="card-header">' +
+        '<div><h3 class="card-title">Barang Masuk Tanpa Surat Jalan</h3>' +
+        '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Transaksi Barang Masuk yang belum terhubung ke Surat Jalan. Klik <strong>+ Buat Kedatangan</strong> untuk mengisi tanggal, plat, SKU, nama barang, dan Qty aktual secara otomatis — Admin tinggal melengkapi Nomor SJ, PO, Supplier, dan Qty Dokumen SJ tanpa menambah stok ulang.</p></div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
+        '<span class="badge badge-info">' + fmtNum(noSjGroups.length) + ' Kelompok · ' + fmtNum(totalNoSjRows) + ' Transaksi</span>' +
+        '<span class="va-pill is-po">' + fmtNum(totalNoSjQty) + ' PCS Aktual</span>' +
+        '</div>' +
+        '</div><div class="va-arrival-list">';
+      for (const up of noSjGroups) {
+        const supLabel = up.suppliers && up.suppliers.length ? up.suppliers.join(', ') : 'Belum tersedia';
+        html +=
+          '<div class="va-sj-block"><div class="va-sj-head">' +
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
+          '<span class="va-plate-badge">' + esc(up.vehiclePlate) + '</span>' +
+          '<span class="badge badge-warn">Belum Ada SJ</span>' +
+          '<span style="font-size:12.5px;color:var(--text-muted)">Tgl Masuk: <strong>' + esc(formatDateId(up.tgl)) + '</strong></span>' +
+          '<span style="font-size:12.5px;color:var(--text-muted)">Supplier: <strong>' + esc(supLabel) + '</strong></span>' +
+          '<span class="va-pill">' + fmtNum(up.totalLines) + ' Transaksi</span>' +
+          '<span class="va-pill is-po">' + fmtNum(up.totalQty) + ' PCS Aktual</span>' +
+          (up.pics.length ? '<span class="muted" style="font-size:12px">PIC: ' + esc(up.pics.join(', ')) + '</span>' : '') +
+          '</div>' +
+          '<button type="button" class="btn btn-primary btn-sm" data-va-autofill-group="' + esc(up.plateKey) + '">+ Buat Kedatangan</button>' +
+          '</div>' +
+          '<div style="padding:8px 14px;font-size:12px;border-bottom:1px solid var(--border);background:var(--bg)">' +
+          '<span>' + esc(up.reasonText) + '</span>' +
+          (up.existingReceivingId
+            ? ' <span class="va-rcv-badge" title="Receiving ID eksisting akan digunakan ulang">' + esc(up.existingReceivingId) + '</span>'
+            : '') +
+          '</div>' +
+          '<div class="table-wrap"><table><thead><tr><th>SKU &amp; Barcode</th><th>Nama Produk</th><th>Lokasi &amp; Exp</th><th>Supplier</th><th class="right">Qty Aktual</th><th>Status &amp; PIC</th><th class="right">Aksi</th></tr></thead><tbody>' +
+          up.rows
+            .map((r) => {
+              const isInv = String(r.reconciliationStatus || '').toLowerCase() === 'investigate';
+              return (
+                '<tr><td class="mono"><strong>' + esc(r.sku || '-') + '</strong>' + (r.barcode ? '<div class="muted" style="font-size:11px">' + esc(r.barcode) + '</div>' : '') + '</td>' +
+                '<td><strong>' + esc(r.nama || '-') + '</strong>' +
+                (isInv ? '<div style="margin-top:3px"><span class="badge badge-warn">Perlu Investigasi</span>' + (r.reconciliationNote ? ' <span class="muted" style="font-size:11.5px">' + esc(r.reconciliationNote) + '</span>' : '') + '</div>' : '') +
+                '</td>' +
+                '<td>' + esc(r.lok || '—') + (r.exp ? '<div class="muted num" style="font-size:11px">Exp ' + esc(r.exp) + '</div>' : '') + '</td>' +
+                '<td>' + esc(r.supplier || '—') + '</td>' +
+                '<td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td>' +
+                '<td><span class="badge badge-muted">Belum Ada SJ</span><div class="muted" style="font-size:11px;margin-top:2px">' + esc((r.by || '-') + (r.ket ? ' · ' + r.ket : '')) + '</div></td>' +
+                '<td class="right" style="white-space:nowrap">' +
+                '<button type="button" class="btn btn-sm" data-link-receipt-to-sj="' + esc(r.id) + '">Hubungkan ke SJ</button> ' +
+                '<button type="button" class="btn btn-sm" data-review-detail="' + esc(r.id) + '">Detail</button> ' +
+                '<button type="button" class="btn btn-sm" data-review-investigate="' + esc(r.id) + '">' + (isInv ? 'Edit Catatan' : 'Investigasi') + '</button> ' +
+                '<button type="button" class="btn btn-sm" data-review-ignore="' + esc(r.id) + '">Abaikan</button>' +
+                '</td></tr>'
+              );
+            })
+            .join('') +
+          '</tbody></table></div></div>';
+      }
+      html += '</div></div>';
+    }
+
+    if (ambiguousGroups.length > 0 || ignoredReceipts.length > 0) {
       html +=
         '<div class="card" style="margin-top:14px">' +
         '<div class="card-header">' +
         '<div><h3 class="card-title">Panel Perlu Pemeriksaan Admin</h3>' +
-        '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Transaksi Barang Masuk yang belum bisa dicocokkan otomatis. Hubungkan ke SJ yang benar tanpa menduplikasi stok, lihat detail, tandai investigasi, atau abaikan jika tidak terkait SJ.</p></div>' +
-        '<span class="badge ' + (hasAnyAmbiguous ? 'badge-warn' : 'badge-info') + '">' + fmtNum(filteredUnreg.length) + ' Kelompok</span>' +
+        '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Transaksi Barang Masuk yang cocok ke lebih dari 1 tujuan atau diabaikan dari rekonsiliasi. Hubungkan ke SJ yang tepat tanpa menduplikasi stok.</p></div>' +
+        '<span class="badge badge-warn">' + fmtNum(ambiguousGroups.length) + ' Ambigu</span>' +
         '</div><div class="va-arrival-list">';
-      for (const up of filteredUnreg) {
-        const isAmbig = up.reviewKind === 'AMBIGUOUS_MATCH';
+      for (const up of ambiguousGroups) {
         html +=
-          '<div class="va-sj-block' + (isAmbig ? ' is-ambiguous' : '') + '"><div class="va-sj-head">' +
+          '<div class="va-sj-block is-ambiguous"><div class="va-sj-head">' +
           '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
           '<span class="va-plate-badge">' + esc(up.vehiclePlate) + '</span>' +
-          '<span class="badge ' + (isAmbig ? 'badge-warn' : 'badge-muted') + '">' + (isAmbig ? 'Perlu Pemeriksaan' : 'Belum Ada SJ') + '</span>' +
+          '<span class="badge badge-warn">Perlu Pemeriksaan</span>' +
           '<span style="font-size:12.5px;color:var(--text-muted)">Tgl: <strong>' + esc(formatDateId(up.tgl)) + '</strong></span>' +
           '<span class="va-pill">' + fmtNum(up.totalLines) + ' Transaksi</span>' +
           '<span class="va-pill is-po">' + fmtNum(up.totalQty) + ' PCS</span>' +
           (up.pics.length ? '<span class="muted" style="font-size:12px">PIC: ' + esc(up.pics.join(', ')) + '</span>' : '') +
           '</div>' +
-          (!isAmbig
-            ? '<button type="button" class="btn btn-primary btn-sm" data-va-create-from-plate="' + esc(up.vehiclePlate) + '" data-va-create-tgl="' + esc(up.tgl) + '">+ Buat Kedatangan</button>'
-            : '<span class="muted" style="font-size:12px">Pilih SJ tujuan per baris</span>') +
+          '<span class="muted" style="font-size:12px">Pilih SJ tujuan per baris</span>' +
           '</div>' +
-          '<div style="padding:8px 14px;font-size:12px;border-bottom:1px solid var(--border);background:' + (isAmbig ? 'var(--warn-bg)' : 'var(--bg)') + '">' +
+          '<div style="padding:8px 14px;font-size:12px;border-bottom:1px solid var(--border);background:var(--warn-bg)">' +
           '<span>' + esc(up.reasonText) + '</span>' +
           (up.candidateLabels.length
             ? '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px">' +
@@ -1481,6 +1582,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   if (toggleCreateBtn) {
     toggleCreateBtn.onclick = () => {
       showCreateForm = !showCreateForm;
+      if (showCreateForm) autoFillState = null;
       if (!showCreateForm) builderState = createEmptyBuilderState();
       renderApp();
     };
@@ -1489,6 +1591,7 @@ export function renderDocumentComparison(root, d, _legacy) {
   if (jumpCreateBtn) {
     jumpCreateBtn.onclick = () => {
       builderState = createEmptyBuilderState();
+      autoFillState = null;
       showCreateForm = true;
       suratJalanTab = 'aktif';
       renderApp();
@@ -2333,14 +2436,46 @@ export function renderDocumentComparison(root, d, _legacy) {
     };
   });
 
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-create-from-plate]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-autofill-group]').forEach((btn) => {
     btn.onclick = () => {
-      builderState = createEmptyBuilderState();
-      builderState.vehiclePlate = btn.dataset.vaCreateFromPlate || '';
-      builderState.tgl = btn.dataset.vaCreateTgl || todayISO();
-      showCreateForm = true;
+      const grpKey = btn.dataset.vaAutofillGroup || '';
+      const group = unregisteredPlates.find((u) => u.plateKey === grpKey);
+      if (!group) {
+        showToast('Kelompok transaksi sudah berubah. Muat ulang daftar.', 'warn');
+        renderApp();
+        return;
+      }
+      const preview = buildAutoFillArrivalFromReceipts(group.rows, register, group.plateKey);
+      if (!preview) {
+        showToast('Tidak ada transaksi Barang Masuk valid yang dapat diisi otomatis.', 'warn');
+        return;
+      }
+      const signedInUser = window.__sgpCloud?.getUser?.();
+      const defaultAdmin =
+        String((signedInUser && signedInUser.displayName) || appState.masukAdminName || appState.W.user || '').trim() ||
+        'Admin Gudang';
+      autoFillState = {
+        warehouseId: warehouse,
+        preview,
+        tgl: preview.tgl,
+        vehiclePlate: preview.vehiclePlate,
+        supplier: preview.supplier,
+        driverName: preview.driverName,
+        ket: '',
+        sjNumber: '',
+        poNumber: '',
+        adminName: defaultAdmin,
+        lines: preview.lines.map((ln) => ({ ...ln, receiptIds: [...ln.receiptIds], locations: [...ln.locations] })),
+      };
+      showCreateForm = false;
       suratJalanTab = 'aktif';
       renderApp();
+      requestAnimationFrame(() => {
+        const panel = document.getElementById('va-autofill-root');
+        panel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const sjInput = document.getElementById('va-af-sj') as HTMLInputElement | null;
+        sjInput?.focus();
+      });
     };
   });
 
@@ -2505,6 +2640,10 @@ export function renderDocumentComparison(root, d, _legacy) {
   if (arrExportBtn) arrExportBtn.onclick = () => exportArrivalsExcel(filteredActive, 'Surat-Jalan-Aktif');
   const doneExportBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-done-export-btn');
   if (doneExportBtn) doneExportBtn.onclick = () => exportArrivalsExcel(filteredCompleted, 'Surat-Jalan-Selesai');
+
+  if (autoFillState) {
+    bindAutoFillArrivalHandlers(root, warehouse);
+  }
 
   // =========================================================================
   // SIMPLIFIED 4-SECTION CREATE / EDIT FORM HANDLERS (WHEN OPEN)
@@ -3986,4 +4125,413 @@ function openTargetLinePickerForReceipt(warehouse: string, receiptId: string, tr
       }
     };
   }
+}
+
+// =========================================================================
+// AUTO-FILL KEDATANGAN DARI BARANG MASUK TANPA SURAT JALAN (INLINE PANEL)
+// =========================================================================
+function computeAutoFillMissingSummary(state: AutoFillFormState): string[] {
+  const missing: string[] = [];
+  if (!state.sjNumber.trim()) missing.push('Nomor Surat Jalan');
+  if (!state.poNumber.trim()) missing.push('Nomor PO');
+  if (!state.supplier.trim()) missing.push('Supplier');
+  if (!state.vehiclePlate.trim()) missing.push('Plat Mobil');
+  const unverifiedLines = state.lines.filter((ln) => !(Number(ln.docQty || 0) > 0)).length;
+  if (unverifiedLines > 0) {
+    missing.push('Qty Dokumen SJ (' + fmtNum(unverifiedLines) + ' SKU belum diverifikasi)');
+  }
+  return missing;
+}
+
+function renderAutoFillArrivalPanelHtml(state: AutoFillFormState, warehouseName: string): string {
+  const missing = computeAutoFillMissingSummary(state);
+  const totalActual = state.lines.reduce((s, ln) => s + Number(ln.actualQty || 0), 0);
+  const totalDoc = state.lines.reduce((s, ln) => s + (Number(ln.docQty || 0) > 0 ? Number(ln.docQty) : 0), 0);
+  const unverifiedCount = state.lines.filter((ln) => !(Number(ln.docQty || 0) > 0)).length;
+
+  let html =
+    '<div class="card" id="va-autofill-root" style="margin-bottom:16px;border:1.5px solid var(--accent-border)">' +
+    '<div class="card-header">' +
+    '<div><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
+    '<h2 class="card-title" style="margin:0">Buat Kedatangan dari Barang Masuk (Auto-Fill)</h2>' +
+    '<span class="va-rcv-badge" title="' + (state.preview.reusedReceivingId ? 'Menggunakan Receiving ID eksisting' : 'Receiving ID unik otomatis') + '">' + esc(state.preview.receivingId) + '</span>' +
+    '<span class="badge badge-info">' + (state.preview.reusedReceivingId ? 'Receiving ID Lama' : 'Receiving ID Otomatis') + '</span>' +
+    '<span class="va-pill">' + esc(warehouseName) + '</span>' +
+    '</div>' +
+    '<p class="muted" style="margin:4px 0 0;font-size:12.5px">Tanggal, plat mobil, SKU, nama produk, dan Qty Aktual sudah terisi otomatis dari database Barang Masuk. Admin tinggal melengkapi informasi dokumen SJ tanpa input ulang produk.</p></div>' +
+    '<button type="button" class="btn btn-sm" id="va-af-close-top">Tutup</button>' +
+    '</div>';
+
+  // Transaction count & stock safety banner
+  html +=
+    '<div class="inline-alert info" style="margin:0 0 12px;font-size:12.5px">' +
+    '<strong>' + fmtNum(state.preview.totalReceipts) + ' transaksi Barang Masuk</strong> (' +
+    fmtNum(state.lines.length) + ' SKU · <strong>' + fmtNum(totalActual) + ' PCS Aktual</strong>) akan dihubungkan otomatis ke kedatangan ini. ' +
+    'Stok <strong>tidak bertambah ulang</strong>, tidak ada Barang Masuk baru yang dibuat, dan dokumen <strong>tetap belum DONE</strong> sampai Anda memeriksa dan menekan DONE sendiri.' +
+    '</div>';
+
+  // Live missing fields indicator
+  html +=
+    '<div id="va-af-missing-wrap" class="inline-alert ' + (missing.length ? 'warn' : 'ok') + '" style="margin:0 0 12px;font-size:12.5px">' +
+    (missing.length
+      ? '<strong>Data yang masih perlu dilengkapi:</strong> ' + esc(missing.join(' · '))
+      : '<strong>Seluruh data dokumen sudah lengkap</strong> — siap disimpan lalu diperiksa sebelum DONE.') +
+    '</div>';
+
+  // Section 1: Informasi Kedatangan (Auto-filled)
+  html +=
+    '<div class="sj-form-section">' +
+    '<div class="sj-form-section-title">1. Informasi Kedatangan (Terisi Otomatis)</div>' +
+    '<div class="form-grid">' +
+    '<label class="field">Tanggal Kedatangan *<input class="input" id="va-af-tgl" type="date" value="' + esc(state.tgl) + '" required /></label>' +
+    '<label class="field">Plat Mobil *<input class="input mono" id="va-af-plate" list="sj-plates" autocapitalize="characters" maxlength="64" placeholder="Mis. B 1234 ABC" value="' + esc(state.vehiclePlate) + '" required /></label>' +
+    '<label class="field">Supplier ' + (state.preview.supplierAutoFilled ? '<span class="badge badge-ok" style="font-size:10px;margin-left:4px">Otomatis</span>' : '*') + '<input class="input" id="va-af-supplier" list="sj-suppliers" maxlength="128" placeholder="Pilih atau ketik supplier" value="' + esc(state.supplier) + '" /></label>' +
+    '<label class="field">Admin *<input class="input" id="va-af-admin" maxlength="120" value="' + esc(state.adminName) + '" required /></label>' +
+    '<label class="field">Pengemudi (opsional)<input class="input" id="va-af-driver" maxlength="128" placeholder="Opsional" value="' + esc(state.driverName) + '" /></label>' +
+    '<label class="field">Catatan Kedatangan (opsional)<input class="input" id="va-af-ket" maxlength="500" placeholder="Opsional" value="' + esc(state.ket) + '" /></label>' +
+    '</div></div>';
+
+  // Section 2: Lengkapi Informasi Dokumen SJ & PO
+  html +=
+    '<div class="sj-form-section">' +
+    '<div class="sj-form-section-title">2. Lengkapi Dokumen Surat Jalan &amp; PO</div>' +
+    '<div class="form-grid">' +
+    '<label class="field">Nomor Surat Jalan *<input class="input mono" id="va-af-sj" maxlength="128" placeholder="Masukkan No. Surat Jalan fisik…" value="' + esc(state.sjNumber) + '" required /></label>' +
+    '<label class="field">Nomor PO *<input class="input mono" id="va-af-po" list="sj-pos" maxlength="128" placeholder="Masukkan No. PO (opsional untuk Draft)" value="' + esc(state.poNumber) + '" /></label>' +
+    '</div></div>';
+
+  // Section 3: Daftar Produk Auto-Fill (Strict Qty Aktual vs Qty Dokumen SJ separation!)
+  html +=
+    '<div class="sj-form-section">' +
+    '<div class="sj-form-section-title">3. Daftar Produk Kedatangan (Otomatis dari Barang Masuk — ' + fmtNum(state.lines.length) + ' SKU)</div>' +
+    '<p class="muted" style="margin:0 0 10px;font-size:12px"><strong>Aturan Qty:</strong> Kolom <em>Qty Aktual</em> berasal dari Barang Masuk fisik dan <strong>bukan</strong> Qty Dokumen SJ. Isi <em>Qty Dokumen SJ</em> sesuai dokumen fisik, atau biarkan kosong untuk menandai sebagai <strong>Belum Diverifikasi (Data Belum Lengkap)</strong>.</p>' +
+    '<div class="table-wrap"><table><thead><tr>' +
+    '<th style="width:40px">No</th>' +
+    '<th>SKU &amp; Barcode</th>' +
+    '<th>Nama Produk</th>' +
+    '<th>Lokasi &amp; Sumber</th>' +
+    '<th class="right">Qty Aktual (Barang Masuk)</th>' +
+    '<th style="width:145px">Qty Dokumen SJ</th>' +
+    '<th class="right">Selisih</th>' +
+    '<th style="min-width:140px">Catatan (opsional)</th>' +
+    '</tr></thead><tbody>';
+
+  state.lines.forEach((ln, idx) => {
+    const dq = Number(ln.docQty || 0);
+    const diff = ln.actualQty - dq;
+    const diffHtml =
+      dq <= 0
+        ? '<span class="badge badge-warn">Belum diverifikasi</span>'
+        : diff === 0
+          ? '<span class="va-diff-ok">0 · Cocok</span>'
+          : '<span class="' + (diff < 0 ? 'va-diff-neg' : 'va-diff-pos') + '">' + (diff > 0 ? '+' : '') + fmtNum(diff) + '</span>';
+
+    html +=
+      '<tr>' +
+      '<td class="num">' + (idx + 1) + '</td>' +
+      '<td class="mono"><strong>' + esc(ln.sku) + '</strong>' + (ln.barcode ? '<div class="muted" style="font-size:11px">' + esc(ln.barcode) + '</div>' : '') + '</td>' +
+      '<td><strong>' + esc(ln.nama) + '</strong></td>' +
+      '<td>' + esc(ln.locations.join(', ') || '—') + '<div class="muted" style="font-size:11px">' + fmtNum(ln.receiptCount) + ' transaksi Barang Masuk</div></td>' +
+      '<td class="right num"><strong>' + fmtNum(ln.actualQty) + '</strong> <span class="muted" style="font-size:11px">PCS</span></td>' +
+      '<td><input type="number" inputmode="numeric" min="0" step="1" class="input num" data-af-doc-qty="' + idx + '" placeholder="Belum diisi" value="' + (dq > 0 ? esc(String(dq)) : '') + '" aria-label="Qty Dokumen SJ untuk ' + esc(ln.sku) + '" /></td>' +
+      '<td class="right num" data-af-diff="' + idx + '">' + diffHtml + '</td>' +
+      '<td><input type="text" class="input" maxlength="500" data-af-note="' + idx + '" placeholder="Opsional" value="' + esc(ln.productNote || '') + '" aria-label="Catatan ' + esc(ln.sku) + '" /></td>' +
+      '</tr>';
+  });
+
+  html +=
+    '</tbody></table></div></div>' +
+    '<div id="va-af-status" class="muted" role="status" style="margin:0 0 8px;font-size:12.5px;color:var(--err)"></div>' +
+    '<div class="va-builder-footer">' +
+    '<div id="va-af-summary" class="muted" style="font-size:12.5px">' +
+    '<strong>' + fmtNum(state.preview.totalReceipts) + ' Transaksi</strong> · <strong>' + fmtNum(state.lines.length) + ' SKU</strong> · ' +
+    'Total Aktual: <strong>' + fmtNum(totalActual) + ' PCS</strong> · ' +
+    'Total Qty SJ: <strong>' + (totalDoc > 0 ? fmtNum(totalDoc) + ' PCS' : 'Belum diisi') + '</strong>' +
+    (unverifiedCount > 0 ? ' · <span style="color:var(--warn-text)">' + fmtNum(unverifiedCount) + ' SKU belum diverifikasi</span>' : '') +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+    '<button type="button" class="btn" id="va-af-cancel">Batal</button>' +
+    '<button type="button" class="btn" id="va-af-save-draft">Simpan Draft</button>' +
+    '<button type="button" class="btn btn-primary" id="va-af-save-create">Buat Kedatangan</button>' +
+    '</div></div></div>';
+
+  return html;
+}
+
+function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void {
+  const panel = root.querySelector<HTMLElement>('#va-autofill-root');
+  if (!panel || !autoFillState) return;
+
+  const tglEl = panel.querySelector<HTMLInputElement>('#va-af-tgl');
+  const plateEl = panel.querySelector<HTMLInputElement>('#va-af-plate');
+  const supEl = panel.querySelector<HTMLInputElement>('#va-af-supplier');
+  const admEl = panel.querySelector<HTMLInputElement>('#va-af-admin');
+  const drvEl = panel.querySelector<HTMLInputElement>('#va-af-driver');
+  const ketEl = panel.querySelector<HTMLInputElement>('#va-af-ket');
+  const sjEl = panel.querySelector<HTMLInputElement>('#va-af-sj');
+  const poEl = panel.querySelector<HTMLInputElement>('#va-af-po');
+  const missingWrap = panel.querySelector<HTMLElement>('#va-af-missing-wrap');
+  const summaryEl = panel.querySelector<HTMLElement>('#va-af-summary');
+  const statusEl = panel.querySelector<HTMLElement>('#va-af-status');
+  const cancelBtn = panel.querySelector<HTMLButtonElement>('#va-af-cancel');
+  const closeTopBtn = panel.querySelector<HTMLButtonElement>('#va-af-close-top');
+  const draftBtn = panel.querySelector<HTMLButtonElement>('#va-af-save-draft');
+  const createBtn = panel.querySelector<HTMLButtonElement>('#va-af-save-create');
+
+  function syncFromDom() {
+    if (!autoFillState) return;
+    if (tglEl) autoFillState.tgl = tglEl.value.trim();
+    if (plateEl) autoFillState.vehiclePlate = normalizeVehiclePlate(plateEl.value);
+    if (supEl) autoFillState.supplier = normalizeSupplierName(supEl.value);
+    if (admEl) autoFillState.adminName = admEl.value.trim();
+    if (drvEl) autoFillState.driverName = drvEl.value.trim();
+    if (ketEl) autoFillState.ket = ketEl.value.trim();
+    if (sjEl) autoFillState.sjNumber = normalizeDocRef(sjEl.value);
+    if (poEl) autoFillState.poNumber = normalizeDocRef(poEl.value);
+    panel!.querySelectorAll<HTMLInputElement>('[data-af-doc-qty]').forEach((inp) => {
+      const idx = Number(inp.dataset.afDocQty);
+      if (autoFillState && autoFillState.lines[idx]) {
+        const raw = inp.value.trim();
+        const num = raw === '' ? 0 : Math.floor(Number(raw));
+        autoFillState.lines[idx].docQty = Number.isFinite(num) && num > 0 ? num : 0;
+      }
+    });
+    panel!.querySelectorAll<HTMLInputElement>('[data-af-note]').forEach((inp) => {
+      const idx = Number(inp.dataset.afNote);
+      if (autoFillState && autoFillState.lines[idx]) {
+        autoFillState.lines[idx].productNote = inp.value.trim();
+      }
+    });
+  }
+
+  function updateLiveFeedback() {
+    if (!autoFillState) return;
+    syncFromDom();
+    const missing = computeAutoFillMissingSummary(autoFillState);
+    if (missingWrap) {
+      missingWrap.className = 'inline-alert ' + (missing.length ? 'warn' : 'ok');
+      missingWrap.innerHTML = missing.length
+        ? '<strong>Data yang masih perlu dilengkapi:</strong> ' + esc(missing.join(' · '))
+        : '<strong>Seluruh data dokumen sudah lengkap</strong> — siap disimpan lalu diperiksa sebelum DONE.';
+    }
+    let totalActual = 0;
+    let totalDoc = 0;
+    let unverifiedCount = 0;
+    autoFillState.lines.forEach((ln, idx) => {
+      totalActual += ln.actualQty;
+      const dq = Number(ln.docQty || 0);
+      if (dq > 0) totalDoc += dq;
+      else unverifiedCount++;
+      const cell = panel!.querySelector<HTMLElement>('[data-af-diff="' + idx + '"]');
+      if (cell) {
+        const diff = ln.actualQty - dq;
+        cell.innerHTML =
+          dq <= 0
+            ? '<span class="badge badge-warn">Belum diverifikasi</span>'
+            : diff === 0
+              ? '<span class="va-diff-ok">0 · Cocok</span>'
+              : '<span class="' + (diff < 0 ? 'va-diff-neg' : 'va-diff-pos') + '">' + (diff > 0 ? '+' : '') + fmtNum(diff) + '</span>';
+      }
+    });
+    if (summaryEl) {
+      summaryEl.innerHTML =
+        '<strong>' + fmtNum(autoFillState.preview.totalReceipts) + ' Transaksi</strong> · <strong>' + fmtNum(autoFillState.lines.length) + ' SKU</strong> · ' +
+        'Total Aktual: <strong>' + fmtNum(totalActual) + ' PCS</strong> · ' +
+        'Total Qty SJ: <strong>' + (totalDoc > 0 ? fmtNum(totalDoc) + ' PCS' : 'Belum diisi') + '</strong>' +
+        (unverifiedCount > 0 ? ' · <span style="color:var(--warn-text)">' + fmtNum(unverifiedCount) + ' SKU belum diverifikasi</span>' : '');
+    }
+  }
+
+  [tglEl, plateEl, supEl, admEl, drvEl, ketEl, sjEl, poEl].forEach((el) => {
+    el?.addEventListener('input', updateLiveFeedback);
+  });
+  panel.querySelectorAll<HTMLInputElement>('[data-af-doc-qty], [data-af-note]').forEach((inp) => {
+    inp.addEventListener('input', updateLiveFeedback);
+  });
+
+  const closeAutoFill = () => {
+    autoFillState = null;
+    renderApp();
+  };
+  if (cancelBtn) cancelBtn.onclick = closeAutoFill;
+  if (closeTopBtn) closeTopBtn.onclick = closeAutoFill;
+
+  const submitAutoFill = async (mode: 'draft' | 'create', confirmDuplicateOverride = false) => {
+    if (isSavingAutoFill || !autoFillState || warehouse !== appState.W.cur) return;
+    syncFromDom();
+    if (statusEl) statusEl.textContent = '';
+
+    if (!autoFillState.tgl) {
+      if (statusEl) statusEl.textContent = 'Tanggal kedatangan wajib diisi.';
+      tglEl?.focus();
+      return;
+    }
+    if (!autoFillState.sjNumber) {
+      if (statusEl) statusEl.textContent = 'Nomor Surat Jalan wajib diisi.';
+      sjEl?.focus();
+      return;
+    }
+    if (mode === 'create') {
+      if (!autoFillState.vehiclePlate) {
+        if (statusEl) statusEl.textContent = 'Plat Mobil wajib diisi (atau gunakan Simpan Draft).';
+        plateEl?.focus();
+        return;
+      }
+      if (!autoFillState.supplier) {
+        if (statusEl) statusEl.textContent = 'Supplier wajib diisi (atau gunakan Simpan Draft).';
+        supEl?.focus();
+        return;
+      }
+      if (!autoFillState.poNumber) {
+        if (statusEl) statusEl.textContent = 'Nomor PO wajib diisi (atau gunakan Simpan Draft).';
+        poEl?.focus();
+        return;
+      }
+    }
+
+    const unverifiedCount = autoFillState.lines.filter((ln) => !(Number(ln.docQty || 0) > 0)).length;
+    if (mode === 'create' && unverifiedCount > 0 && !confirmDuplicateOverride) {
+      void confirmActionModal({
+        title: 'Qty Dokumen SJ Belum Lengkap',
+        message:
+          '<p style="margin:0">Sebanyak <strong>' + fmtNum(unverifiedCount) + ' SKU</strong> belum diisi Qty Dokumen SJ. ' +
+          'Sistem <strong>tidak</strong> menyalin Qty Aktual Barang Masuk menjadi Qty Dokumen SJ.</p>',
+        isHtml: true,
+        impact: 'Dokumen akan disimpan dengan status Data Belum Lengkap (belum diverifikasi), seluruh Barang Masuk tetap dihubungkan otomatis, stok tidak berubah, dan tombol DONE tetap dikunci sampai Qty Dokumen dilengkapi.',
+        impactTone: 'warn',
+        confirmLabel: 'Simpan & Hubungkan Barang Masuk',
+        onConfirm: () => {
+          void executeAutoFillRequest(mode, false);
+        },
+      });
+      return;
+    }
+
+    await executeAutoFillRequest(mode, confirmDuplicateOverride);
+  };
+
+  const executeAutoFillRequest = async (mode: 'draft' | 'create', confirmDuplicateOverride: boolean) => {
+    if (isSavingAutoFill || !autoFillState) return;
+    isSavingAutoFill = true;
+    if (draftBtn) draftBtn.disabled = true;
+    if (createBtn) {
+      createBtn.disabled = true;
+      createBtn.textContent = mode === 'draft' ? 'Menyimpan Draft…' : 'Menyimpan Kedatangan…';
+    }
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (appState.appAuthToken) headers['X-App-Auth'] = appState.appAuthToken;
+    if (appState.pinSessionToken) headers['X-Pin-Token'] = appState.pinSessionToken;
+    const actorName =
+      autoFillState.adminName ||
+      String(window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin');
+
+    const payload = {
+      warehouseId: warehouse,
+      mode,
+      receivingId: autoFillState.preview.receivingId,
+      arrivalTime: formatWibDateTime() + ' WIB',
+      tgl: autoFillState.tgl,
+      vehiclePlate: autoFillState.vehiclePlate,
+      driverName: autoFillState.driverName,
+      supplier: autoFillState.supplier,
+      ket: autoFillState.ket,
+      sjs: [
+        {
+          sjNumber: autoFillState.sjNumber,
+          supplier: autoFillState.supplier,
+          pos: [
+            {
+              poNumber: autoFillState.poNumber,
+              items: autoFillState.lines.map((ln) => ({
+                sku: ln.sku,
+                barcode: ln.barcode,
+                nama: ln.nama,
+                docQty: Number(ln.docQty || 0),
+                productNote: ln.productNote || '',
+                receiptIds: ln.receiptIds,
+              })),
+            },
+          ],
+        },
+      ],
+      actorName,
+      confirmDuplicateOverride,
+      idempotencyKey: 'af_' + autoFillState.preview.receivingId + '_' + mode + '_' + Date.now(),
+    };
+
+    try {
+      const resp = await fetch('/api/surat-jalan/create-from-receipts', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (resp.status === 409 && Array.isArray(json?.conflicts) && json.conflicts.length > 0 && !confirmDuplicateOverride) {
+        isSavingAutoFill = false;
+        if (draftBtn) draftBtn.disabled = false;
+        if (createBtn) {
+          createBtn.disabled = false;
+          createBtn.textContent = 'Buat Kedatangan';
+        }
+        const conflictListHtml = (json.conflicts as CreateArrivalFromReceiptsConflict[])
+          .map((c) => '<li>' + esc(c.message) + '</li>')
+          .join('');
+        void confirmActionModal({
+          title: 'Peringatan Potensi Bentrok / Duplikasi SJ',
+          message:
+            '<p style="margin:0">Sistem mendeteksi kemungkinan dokumen yang sama pada kedatangan sebelumnya:</p>' +
+            '<ul style="margin:8px 0 0 18px;font-size:13px">' + conflictListHtml + '</ul>',
+          isHtml: true,
+          impact: 'Pastikan transaksi Barang Masuk ini memang berasal dari kedatangan terpisah. Stok tidak akan berubah dan dokumen tidak akan di-DONE otomatis.',
+          impactTone: 'warn',
+          confirmLabel: 'Ya, Tetap Buat Kedatangan Terpisah',
+          onConfirm: () => {
+            void executeAutoFillRequest(mode, true);
+          },
+        });
+        return;
+      }
+
+      if (!resp.ok || !json?.ok) {
+        if (statusEl) {
+          statusEl.textContent = String(json?.error || 'Gagal menyimpan kedatangan (HTTP ' + resp.status + ').');
+        }
+        showToast(String(json?.error || 'Gagal menyimpan kedatangan.'), 'warn');
+        return;
+      }
+
+      const createdArrId = String(json.arrivalId || autoFillState.preview.receivingId);
+      const linkedCount = Number(json.linkedReceiptsCount || autoFillState.preview.totalReceipts);
+      const statusText = String(json.statusLabel || 'Draft');
+      appState.masukAdminName = actorName;
+      autoFillState = null;
+      expandedArrivalKeys.add(createdArrId);
+      suratJalanTab = 'aktif';
+      try {
+        await pullSharedWarehouseState(true);
+      } catch {
+        /* SSE sync fallback */
+      }
+      renderApp();
+      showToast(
+        'Kedatangan ' + createdArrId + ' tersimpan (' + statusText + ' · ' + fmtNum(linkedCount) + ' Barang Masuk terhubung, stok tetap, belum DONE).',
+        'ok'
+      );
+    } catch {
+      if (statusEl) statusEl.textContent = 'Gangguan koneksi saat menghubungi server. Coba lagi.';
+      showToast('Gangguan koneksi saat menyimpan kedatangan.', 'warn');
+    } finally {
+      isSavingAutoFill = false;
+      if (draftBtn) draftBtn.disabled = false;
+      if (createBtn) {
+        createBtn.disabled = false;
+        createBtn.textContent = 'Buat Kedatangan';
+      }
+    }
+  };
+
+  if (draftBtn) draftBtn.onclick = () => { void submitAutoFill('draft', false); };
+  if (createBtn) createBtn.onclick = () => { void submitAutoFill('create', false); };
 }

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { datedKey } from '../src/app/core/documentDates.ts';
 import {
@@ -522,24 +524,13 @@ test('Closed (Selesai) Surat Jalan permanently rejects add line, edit qty, and d
   if (!delClosed.ok) assert.equal(delClosed.status, 409);
 });
 
-test('Plain Indonesian status labels, RBAC API guard (403 Stockkeeper), and 3-step UI contract exist', () => {
+test('Plain Indonesian status labels and 3-step UI contract exist', () => {
   assert.equal(formatLineStatusIndonesian(0, 10, false), 'Data Belum Lengkap');
   assert.equal(formatLineStatusIndonesian(10, 0, false), 'Belum Diterima');
   assert.equal(formatLineStatusIndonesian(10, 10, false), 'Cocok');
   assert.equal(formatLineStatusIndonesian(10, 8, false), 'Kurang 2');
   assert.equal(formatLineStatusIndonesian(10, 13, false), 'Lebih 3');
   assert.equal(formatLineStatusIndonesian(10, 8, true), 'Selesai');
-
-  const apiSrc = readFileSync(join(process.cwd(), 'api/_createApp.ts'), 'utf8');
-  const guardIdx = apiSrc.indexOf("app.use('/api/surat-jalan'");
-  const addIdx = apiSrc.indexOf("app.post('/api/surat-jalan/lines/add'");
-  const editIdx = apiSrc.indexOf("app.post('/api/surat-jalan/lines/edit-qty'");
-  const delIdx = apiSrc.indexOf("app.post('/api/surat-jalan/lines/delete'");
-  assert.ok(guardIdx > 0, 'RBAC guard for /api/surat-jalan must exist');
-  assert.ok(addIdx > guardIdx, '/api/surat-jalan/lines/add must be protected by /api/surat-jalan RBAC guard');
-  assert.ok(editIdx > guardIdx, '/api/surat-jalan/lines/edit-qty must be protected by /api/surat-jalan RBAC guard');
-  assert.ok(delIdx > guardIdx, '/api/surat-jalan/lines/delete must be protected by /api/surat-jalan RBAC guard');
-  assert.match(apiSrc.slice(guardIdx, guardIdx + 600), /res\.status\(403\)/);
 
   const uiSrc = readFileSync(join(process.cwd(), 'src/app/views/suratJalanDocuments.ts'), 'utf8');
   assert.match(uiSrc, /role === 'stockkeeper'/);
@@ -551,4 +542,202 @@ test('Plain Indonesian status labels, RBAC API guard (403 Stockkeeper), and 3-st
   assert.match(uiSrc, /Barang Masuk Tanpa SJ/);
   assert.match(uiSrc, /Selesaikan Administratif/);
   assert.match(uiSrc, /Diperbarui oleh/);
+});
+
+test('Live HTTP Express API: Stockkeeper gets 403 on all SJ line endpoints; Admin atomically adds, edits qty, deletes, and preserves stock', async (t) => {
+  const prevCwd = process.cwd();
+  const prevEnv = { ...process.env };
+  const tmpDir = mkdtempSync(join(tmpdir(), 'sgp-sj-lines-'));
+
+  process.chdir(tmpDir);
+  delete process.env.DATABASE_URL;
+  delete process.env.POSTGRES_URL;
+  delete process.env.NEON_DATABASE_URL;
+  delete process.env.POSTGRES_PRISMA_URL;
+  delete process.env.DATABASE_URL_UNPOOLED;
+  delete process.env.POSTGRES_URL_NON_POOLING;
+  delete process.env.KV_REST_API_URL;
+  delete process.env.UPSTASH_REDIS_REST_URL;
+  process.env.PIN_SESSION_SECRET = 'test-sj-lines-secret-0123456789abcdef';
+  process.env.APP_LOGIN_EMAIL = 'admin@scarlett.test';
+  process.env.APP_LOGIN_PASSWORD = 'Password123!';
+  process.env.ADMIN_BACKUP_PIN = '1122';
+  process.env.SUPER_ADMIN_BACKUP_PIN = '9988';
+
+  const { createApp } = await import('../api/_createApp.ts');
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.chdir(prevCwd);
+    process.env = prevEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function api(
+    path: string,
+    opts?: { method?: string; token?: string; pinToken?: string; body?: unknown }
+  ) {
+    const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+    if (opts?.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (opts?.token) headers['X-App-Auth'] = opts.token;
+    if (opts?.pinToken) headers['X-Pin-Token'] = opts.pinToken;
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: opts?.method || 'GET',
+      headers,
+      body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    return { status: res.status, json };
+  }
+
+  const loginRes = await api('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@scarlett.test', password: 'Password123!', rememberDevice: true },
+  });
+  const token = String(loginRes.json.token);
+  const adminPin = String(
+    (await api('/api/pin/verify', { method: 'POST', token, body: { targetRole: 'admin', pin: '1122' } })).json.token
+  );
+  const superPin = String(
+    (await api('/api/pin/verify', { method: 'POST', token, body: { targetRole: 'super_admin', pin: '9988' } })).json.token
+  );
+
+  // Seed warehouse state
+  const fixture = makeFixtureWarehouse();
+  const seed = await api('/api/warehouse/state', {
+    method: 'PUT',
+    token,
+    pinToken: superPin,
+    body: {
+      mode: 'full',
+      baseRevision: 0,
+      forceOverwrite: true,
+      clientMutationId: 'mut_sj_lines_seed',
+      warehousesMeta: [{ id: 'gudang_baru', nama: 'Gudang Baru', legacy: true }],
+      warehouses: {
+        gudang_baru: {
+          ...fixture,
+          lokasi: ['RAK-A1'],
+          suppliers: ['PT SUPPLIER UTAMA'],
+          opening: [],
+          allstock: [],
+          keluar: [],
+          pindah: [],
+          defect: [],
+          batches: [],
+          cycleCounts: [],
+          lokasiMeta: {},
+          supplierMeta: {},
+        },
+      },
+    },
+  });
+  assert.equal(seed.status, 200);
+
+  const dk = datedKey({ noDoc: 'SJ-2027-100', tgl: '2027-01-02' });
+
+  // 1) Unauthenticated requests -> 401
+  for (const ep of ['/api/surat-jalan/lines/add', '/api/surat-jalan/lines/edit-qty', '/api/surat-jalan/lines/delete']) {
+    const unauth = await api(ep, { method: 'POST', body: {} });
+    assert.equal(unauth.status, 401, `Unauth ${ep} must return 401`);
+  }
+
+  // 2) Stockkeeper (valid app login token, no admin/super_admin PIN) -> 403 on ALL 3 line endpoints!
+  for (const ep of ['/api/surat-jalan/lines/add', '/api/surat-jalan/lines/edit-qty', '/api/surat-jalan/lines/delete']) {
+    const sk = await api(ep, { method: 'POST', token, body: {} });
+    assert.equal(sk.status, 403, `Stockkeeper ${ep} must return 403`);
+  }
+
+  // 3) Admin adds SKU-B to open SJ -> 200
+  const addOk = await api('/api/surat-jalan/lines/add', {
+    method: 'POST',
+    token,
+    pinToken: adminPin,
+    body: {
+      warehouseId: 'gudang_baru',
+      docKey: dk,
+      arrivalId: 'RCV-20270102-A0001',
+      poNumber: 'PO-1001',
+      sku: 'SKU-B',
+      docQty: 40,
+      reason: 'Penambahan barang susulan di SJ fisik',
+      actorName: 'Admin Rina',
+      idempotencyKey: 'http_add_skub_001',
+    },
+  });
+  assert.equal(addOk.status, 200);
+  assert.equal(addOk.json.ok, true);
+  assert.equal(addOk.json.stockChanged, false);
+  const newLineId = String(addOk.json.lineId);
+
+  // 4) Duplicate (PO + SKU) via HTTP -> 409 with DUPLICATE_PO_SKU & existingLineId
+  const addDup = await api('/api/surat-jalan/lines/add', {
+    method: 'POST',
+    token,
+    pinToken: adminPin,
+    body: {
+      warehouseId: 'gudang_baru',
+      docKey: dk,
+      arrivalId: 'RCV-20270102-A0001',
+      poNumber: 'PO-1001',
+      sku: 'SKU-B',
+      docQty: 10,
+      reason: 'Coba tambah duplikat via HTTP',
+      actorName: 'Admin Rina',
+      idempotencyKey: 'http_add_skub_dup',
+    },
+  });
+  assert.equal(addDup.status, 409);
+  assert.equal(addDup.json.code, 'DUPLICATE_PO_SKU');
+  assert.equal(addDup.json.existingLineId, newLineId);
+
+  // 5) Admin edits Qty Dokumen on line_a (100 -> 80) -> 200, Cocok, stock unchanged
+  const editOk = await api('/api/surat-jalan/lines/edit-qty', {
+    method: 'POST',
+    token,
+    pinToken: adminPin,
+    body: {
+      warehouseId: 'gudang_baru',
+      lineId: 'line_a',
+      newDocQty: 80,
+      reason: 'Koreksi salah ketik dokumen SJ fisik',
+      actorName: 'Admin Rina',
+      idempotencyKey: 'http_edit_linea_001',
+    },
+  });
+  assert.equal(editOk.status, 200);
+  assert.equal(editOk.json.oldQty, 100);
+  assert.equal(editOk.json.newQty, 80);
+  assert.equal(editOk.json.newStatusLabel, 'Cocok');
+  assert.equal(editOk.json.stockChanged, false);
+
+  // 6) Admin deletes line_a -> 200, unlinks m_a1 back to "Barang Masuk Tanpa SJ", stock strictly unchanged
+  const delOk = await api('/api/surat-jalan/lines/delete', {
+    method: 'POST',
+    token,
+    pinToken: adminPin,
+    body: {
+      warehouseId: 'gudang_baru',
+      lineId: 'line_a',
+      reason: 'Dipindahkan ke dokumen SJ lain',
+      actorName: 'Admin Rina',
+      idempotencyKey: 'http_del_linea_001',
+    },
+  });
+  assert.equal(delOk.status, 200);
+  assert.deepEqual(delOk.json.unlinkedReceiptIds, ['m_a1']);
+  assert.equal(delOk.json.stockChanged, false);
+
+  // Verify persisted warehouse state: stock still 1 row = 80 PCS
+  const latest = await api('/api/warehouse/state', { token, pinToken: adminPin });
+  const whAfter = latest.json.warehouses.gudang_baru;
+  assert.equal(whAfter.masuk.length, 1);
+  assert.equal(whAfter.masuk[0].qty, 80);
+  assert.equal(whAfter.masuk[0].inboundLineId, undefined);
 });

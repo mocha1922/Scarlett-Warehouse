@@ -97,6 +97,14 @@ export interface VehicleArrivalSjGroup {
   forceCompletedBy?: string;
   forceCompletedReason?: string;
   forceCompletedSnapshot?: Record<string, unknown>;
+  sjCompleted: boolean;
+  sjCompletionType?: 'NORMAL' | 'WITH_VARIANCE' | 'ADMINISTRATIVE';
+  sjCompletionLabel?: string;
+  sjCompletionReasonCategory?: string;
+  sjCompletionReason?: string;
+  sjCompletedAt?: string;
+  sjCompletedBy?: string;
+  sjCompletionSnapshot?: Record<string, unknown>;
   pos: VehicleArrivalPoGroup[];
 }
 
@@ -140,6 +148,7 @@ export interface VehicleArrivalSummary {
   ambiguousCount: number;
   sjStatusCounts: ArrivalSjStatusCounts;
   hasForceCompleted: boolean;
+  hasVarianceCompleted: boolean;
   canEdit: boolean;
   canSubmitAllDone: boolean;
   readySjDocKeys: string[];
@@ -377,54 +386,111 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
 
   const unmatchedByArrival = new Map<string, any[]>();
   const ambiguousCountByArrival = new Map<string, number>();
+  const usedReceiptIds = new Set<string>();
   const markArrivalAmbiguous = (arrKey: string) => {
     ambiguousCountByArrival.set(arrKey, (ambiguousCountByArrival.get(arrKey) || 0) + 1);
   };
-  const deferredReceipts: any[] = [];
+  const allocateIntoPool = (pool: LineEntry[], r: any) => {
+    const qtyNum = Number(r?.qty || 0);
+    if (!(qtyNum > 0) || !pool.length) return;
+    if (r?.id) usedReceiptIds.add(String(r.id));
+    if (pool.length === 1) {
+      pool[0].receipts.push(r);
+      pool[0].receivedQty += qtyNum;
+      return;
+    }
+    let rem = qtyNum;
+    for (let i = 0; i < pool.length && rem > 0; i++) {
+      const ln = pool[i];
+      const cap = Math.max(0, Number(ln.line.qty || 0) - ln.receivedQty);
+      const isLast = i === pool.length - 1;
+      const alloc = isLast ? rem : Math.min(rem, cap);
+      if (alloc > 0) {
+        ln.receipts.push(alloc === qtyNum ? r : { ...r, qty: alloc, _allocatedFromId: r.id });
+        ln.receivedQty += alloc;
+        rem -= alloc;
+      }
+    }
+  };
+
+  const eligibleMasuk = activeMasuk.filter(
+    (r) =>
+      r &&
+      !r.stockRemoval &&
+      !/adjustment\s*dcc/i.test(String(r.ket || '')) &&
+      String(r.reconciliationStatus || '').toLowerCase() !== 'ignored' &&
+      Number(r.qty || 0) > 0
+  );
+
+  const afterP1: any[] = [];
+  const afterP2: any[] = [];
   const plateFallbackReceipts: any[] = [];
 
-  // Pass 1: exact inboundLineId linkage (eliminates ambiguity across multi-PO / multi-SJ)
-  for (const r of activeMasuk) {
+  // Priority 1: exact inboundLineId linkage (eliminates ambiguity across multi-PO / multi-SJ)
+  for (const r of eligibleMasuk) {
+    const rid = String(r?.id || '');
+    if (rid && usedReceiptIds.has(rid)) continue;
     const lid = String(r?.inboundLineId || '').trim();
     if (lid && lineById.has(lid)) {
-      const target = lineById.get(lid)!;
-      target.receipts.push(r);
-      target.receivedQty += Number(r.qty || 0);
+      allocateIntoPool([lineById.get(lid)!], r);
     } else {
-      deferredReceipts.push(r);
+      afterP1.push(r);
     }
   }
 
-  // Pass 2: fallback match by datedKey(noDoc) + SKU (strictly respects Receiving ID / arrivalId when present;
-  // NEVER guesses blindly between two distinct arrivals that share the same SJ & date!)
-  for (const r of deferredReceipts) {
+  // Priority 2: explicit Receiving ID / arrivalId linkage (matches strictly inside that arrival)
+  for (const r of afterP1) {
+    const rid = String(r?.id || '');
+    if (rid && usedReceiptIds.has(rid)) continue;
+    const rArrival = String(r?.arrivalId || r?.receivingId || '').trim();
+    if (!rArrival || !linesByArrival.has(rArrival)) {
+      afterP2.push(r);
+      continue;
+    }
+    const skuKey = normSku(r?.sku || r?.barcode);
+    if (!skuKey) continue;
+    let pool = (linesByArrival.get(rArrival) || []).filter((c) => c.skuKey === skuKey);
+    if (!pool.length) {
+      const list = unmatchedByArrival.get(rArrival) || [];
+      list.push(r);
+      unmatchedByArrival.set(rArrival, list);
+      if (rid) usedReceiptIds.add(rid);
+      continue;
+    }
+    const rDoc = normalizeDocRef(r?.sjNumber || r?.noDoc || '');
+    const rPo = normalizeDocRef(r?.poNumber || (r?.po_delivery_number && r?.po_delivery_number !== r?.noDoc ? r?.po_delivery_number : ''));
+    if (rDoc) {
+      const bySj = pool.filter((c) => c.sjNumber === rDoc);
+      if (bySj.length) pool = bySj;
+    }
+    if (rPo) {
+      const byPo = pool.filter((c) => c.poNumber === rPo);
+      if (byPo.length) pool = byPo;
+    }
+    if (new Set(pool.map((c) => c.sjNumber)).size > 1) {
+      markArrivalAmbiguous(rArrival);
+      continue;
+    }
+    allocateIntoPool(pool, r);
+  }
+
+  // Priority 3: fallback match by datedKey(noDoc) + SKU (never guesses across distinct arrivals or SJs!)
+  for (const r of afterP2) {
+    const rid = String(r?.id || '');
+    if (rid && usedReceiptIds.has(rid)) continue;
     const skuKey = normSku(r?.sku || r?.barcode);
     if (!skuKey) continue;
     const recDocKey = resolveReceiptKey(r);
     const dsKey = recDocKey ? JSON.stringify([recDocKey, skuKey]) : '';
     const candidates = dsKey ? linesByDocSku.get(dsKey) : undefined;
     if (candidates && candidates.length > 0) {
-      const rArrival = String(r?.arrivalId || r?.receivingId || '').trim();
       const rPo = normalizeDocRef(r?.poNumber || (r?.po_delivery_number && r?.po_delivery_number !== r?.noDoc ? r?.po_delivery_number : ''));
       const rPlate = normalizeVehiclePlate(r?.vehicle_plate_number || r?.noPlat || '');
       let pool = candidates;
-      if (rArrival) {
-        const byArr = pool.filter((c) => c.arrivalKey === rArrival);
-        if (byArr.length) {
-          pool = byArr;
-        } else {
-          // Receipt explicitly belongs to a different Receiving ID — never bleed into another arrival!
-          const list = unmatchedByArrival.get(rArrival) || [];
-          list.push(r);
-          unmatchedByArrival.set(rArrival, list);
-          continue;
-        }
-      }
       if (rPo) {
         const byPo = pool.filter((c) => c.poNumber === rPo);
         if (byPo.length) pool = byPo;
       }
-      // If multiple distinct arrivals still share this (SJ, date, SKU), narrow by plate; never mix across arrivals!
       const distinctArrivalsInPool = new Set(pool.map((c) => c.arrivalKey));
       if (distinctArrivalsInPool.size > 1 && rPlate) {
         const byPlate = pool.filter((c) => arrivalMetaByKey.get(c.arrivalKey)?.plate === rPlate);
@@ -432,7 +498,6 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       }
       const remainingArrivals = new Set(pool.map((c) => c.arrivalKey));
       if (remainingArrivals.size > 1) {
-        // Ambiguous across multiple arrivals on the same day without Receiving ID — do NOT silently mix quantities!
         for (const ak of remainingArrivals) markArrivalAmbiguous(ak);
         continue;
       }
@@ -441,82 +506,53 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         for (const ak of remainingArrivals) markArrivalAmbiguous(ak);
         continue;
       }
-      const qtyNum = Number(r.qty || 0);
-      if (pool.length === 1) {
-        pool[0].receipts.push(r);
-        pool[0].receivedQty += qtyNum;
-      } else {
-        // Allocate across multiple PO lines inside the SAME single SJ without over-dumping onto the first PO
-        let rem = qtyNum;
-        for (let i = 0; i < pool.length && rem > 0; i++) {
-          const ln = pool[i];
-          const cap = Math.max(0, Number(ln.line.qty || 0) - ln.receivedQty);
-          const isLast = i === pool.length - 1;
-          const alloc = isLast ? rem : Math.min(rem, cap);
-          if (alloc > 0) {
-            ln.receipts.push(alloc === qtyNum ? r : { ...r, qty: alloc, _allocatedFromId: r.id });
-            ln.receivedQty += alloc;
-            rem -= alloc;
-          }
-        }
-      }
+      allocateIntoPool(pool, r);
       continue;
     }
 
-    // Check if receipt references a known arrival or SJ document even though SKU wasn't listed on SJ
-    const rArrival = String(r?.arrivalId || r?.receivingId || '').trim();
-    if (rArrival && linesByArrival.has(rArrival)) {
-      const list = unmatchedByArrival.get(rArrival) || [];
-      list.push(r);
-      unmatchedByArrival.set(rArrival, list);
-    } else if (recDocKey && arrivalKeyByDocKey.has(recDocKey)) {
+    if (recDocKey && arrivalKeyByDocKey.has(recDocKey)) {
       const arrKeys = [...arrivalKeyByDocKey.get(recDocKey)!];
       if (arrKeys.length === 1) {
         const list = unmatchedByArrival.get(arrKeys[0]) || [];
         list.push(r);
         unmatchedByArrival.set(arrKeys[0], list);
+        if (rid) usedReceiptIds.add(rid);
       }
     } else if (!recDocKey) {
       plateFallbackReceipts.push(r);
     }
   }
 
-  // Helper: identify arrivals already administratively closed or fully received & done before Pass 3
+  // Helper: identify arrivals already completed/closed before Priority 4
   const isArrivalAlreadyClosed = (arrKey: string): boolean => {
     const arrEntries = linesByArrival.get(arrKey) || [];
     if (!arrEntries.length) return false;
     return arrEntries.every((e) => {
-      if (e.line.forceCompleted === true) return true;
+      if (e.line.forceCompleted === true || e.line.sjCompleted === true) return true;
       return e.receipts.length > 0 && e.receivedQty === Number(e.line.qty || 0) && e.receipts.every(isMasukAncanthoDone);
     });
   };
 
-  // Pass 3: plate-based matching for Stockkeeper manual Barang Masuk (with Nomor Plat, without No. Dokumen).
-  // STRICT ISOLATION RULES (prevents cross-arrival quantity mixing when same truck returns!):
-  //  - If receipt has arrivalId, match ONLY inside that exact arrivalId.
-  //  - Otherwise, NEVER match across different dates and NEVER match into an already-closed arrival.
-  //  - ONLY auto-match when there is EXACTLY ONE open arrival for that exact plate on that exact date!
+  // Priority 4: plate-based matching for Stockkeeper manual Barang Masuk (with Nomor Plat, without No. Dokumen).
+  // STRICT ISOLATION RULES: never match across dates, closed arrivals, >1 open arrival, or >1 SJ for the same SKU.
   for (const r of plateFallbackReceipts) {
-    const rArrival = String(r?.arrivalId || r?.receivingId || '').trim();
+    const rid = String(r?.id || '');
+    if (rid && usedReceiptIds.has(rid)) continue;
+    if (isMasukAncanthoDone(r)) continue;
     const rPlate = normalizeVehiclePlate(r?.vehicle_plate_number || r?.noPlat || '');
     const skuKey = normSku(r?.sku || r?.barcode);
-    if (!skuKey) continue;
+    if (!rPlate || !skuKey) continue;
 
     let matchedArrKey = '';
-    if (rArrival && linesByArrival.has(rArrival)) {
-      matchedArrKey = rArrival;
-    } else if (rPlate) {
-      const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
-      const rTgl = parseDate(r?.tgl) || String(r?.tgl || '').trim();
-      const sameDateOpenKeys = candidateArrKeys.filter(
-        (k) => arrivalMetaByKey.get(k)?.tgl === rTgl && !isArrivalAlreadyClosed(k)
-      );
-      if (sameDateOpenKeys.length === 1) {
-        matchedArrKey = sameDateOpenKeys[0];
-      } else if (sameDateOpenKeys.length > 1) {
-        // Multiple open arrivals share the exact same plate & date — never guess; flag for Admin review!
-        for (const ak of sameDateOpenKeys) markArrivalAmbiguous(ak);
-      }
+    const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
+    const rTgl = parseDate(r?.tgl) || String(r?.tgl || '').trim();
+    const sameDateOpenKeys = candidateArrKeys.filter(
+      (k) => arrivalMetaByKey.get(k)?.tgl === rTgl && !isArrivalAlreadyClosed(k)
+    );
+    if (sameDateOpenKeys.length === 1) {
+      matchedArrKey = sameDateOpenKeys[0];
+    } else if (sameDateOpenKeys.length > 1) {
+      for (const ak of sameDateOpenKeys) markArrivalAmbiguous(ak);
     }
     if (!matchedArrKey) continue;
 
@@ -526,29 +562,17 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       const list = unmatchedByArrival.get(matchedArrKey) || [];
       list.push(r);
       unmatchedByArrival.set(matchedArrKey, list);
+      if (rid) usedReceiptIds.add(rid);
       continue;
     }
 
-    // If the same SKU appears on MORE THAN ONE distinct SJ inside this arrival, never guess which SJ it belongs to!
     const distinctSjsForSku = new Set(skuLines.map((e) => e.sjNumber));
     if (distinctSjsForSku.size > 1) {
       markArrivalAmbiguous(matchedArrKey);
       continue;
     }
 
-    // Allocate across matching lines in order within this single SJ without double-counting
-    let remaining = Number(r.qty || 0);
-    for (let i = 0; i < skuLines.length && remaining > 0; i++) {
-      const ln = skuLines[i];
-      const cap = Math.max(0, Number(ln.line.qty || 0) - ln.receivedQty);
-      const isLast = i === skuLines.length - 1;
-      const alloc = isLast ? remaining : Math.min(remaining, cap);
-      if (alloc > 0) {
-        ln.receipts.push(alloc === Number(r.qty || 0) ? r : { ...r, qty: alloc, _allocatedFromId: r.id });
-        ln.receivedQty += alloc;
-        remaining -= alloc;
-      }
-    }
+    allocateIntoPool(skuLines, r);
   }
 
   // Add after allocating physical storage receipts so Packingan cannot shift their allocation.
@@ -749,11 +773,14 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       );
       const supplierConflict = sjSuppliers.size > 1;
       const sjForceCompleted = sjEntries.length > 0 && sjEntries.every((e) => e.line.forceCompleted === true);
+      const sjMarkedCompleted = sjEntries.length > 0 && sjEntries.every((e) => e.line.sjCompleted === true);
       const forceMetaLine = sjForceCompleted ? sjEntries[0].line : undefined;
+      const compMetaLine = sjMarkedCompleted ? sjEntries[0].line : undefined;
       const matched = sjAllLinesMatched && unmatchedForSj.length === 0 && !supplierConflict;
-      const effectiveAllDone = sjForceCompleted || (sjAllDone && unmatchedForSj.length === 0 && !supplierConflict);
-      const effectiveHasAnyDone = sjForceCompleted || sjHasAnyDone;
-      const canSubmitDone = !sjForceCompleted && matched && sjHasAnyPendingReceipt;
+      const effectiveAllDone =
+        sjForceCompleted || sjMarkedCompleted || (sjAllDone && unmatchedForSj.length === 0 && !supplierConflict);
+      const effectiveHasAnyDone = sjForceCompleted || sjMarkedCompleted || sjHasAnyDone;
+      const canSubmitDone = !effectiveAllDone && matched && sjHasAnyPendingReceipt;
       if (canSubmitDone && sjDocKey) readySjDocKeys.push(sjDocKey);
 
       // Compute independent multi-dimension status for THIS SJ
@@ -767,7 +794,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         sjStatusCounts.selesai++;
       } else if (effectiveAllDone) {
         sjDocStatus = 'SELESAI';
-        sjDocStatusLabel = 'Selesai';
+        sjDocStatusLabel = String(compMetaLine?.sjCompletionLabel || 'Selesai');
         sjDocStatusBadgeCls = 'badge-ok';
         sjStatusCounts.selesai++;
       } else if (canSubmitDone) {
@@ -856,6 +883,14 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         ...(forceMetaLine?.forceCompletedBy ? { forceCompletedBy: forceMetaLine.forceCompletedBy } : {}),
         ...(forceMetaLine?.forceCompletedReason ? { forceCompletedReason: forceMetaLine.forceCompletedReason } : {}),
         ...(forceMetaLine?.forceCompletedSnapshot ? { forceCompletedSnapshot: forceMetaLine.forceCompletedSnapshot } : {}),
+        sjCompleted: sjMarkedCompleted,
+        ...(compMetaLine?.sjCompletionType ? { sjCompletionType: compMetaLine.sjCompletionType } : {}),
+        ...(compMetaLine?.sjCompletionLabel ? { sjCompletionLabel: compMetaLine.sjCompletionLabel } : {}),
+        ...(compMetaLine?.sjCompletionReasonCategory ? { sjCompletionReasonCategory: compMetaLine.sjCompletionReasonCategory } : {}),
+        ...(compMetaLine?.sjCompletionReason ? { sjCompletionReason: compMetaLine.sjCompletionReason } : {}),
+        ...(compMetaLine?.sjCompletedAt ? { sjCompletedAt: compMetaLine.sjCompletedAt } : {}),
+        ...(compMetaLine?.sjCompletedBy ? { sjCompletedBy: compMetaLine.sjCompletedBy } : {}),
+        ...(compMetaLine?.sjCompletionSnapshot ? { sjCompletionSnapshot: compMetaLine.sjCompletionSnapshot } : {}),
         pos,
       });
     }
@@ -865,11 +900,12 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       sj.pos.some((po) => po.lines.some((ln) => ln.lineStatus === 'LEBIH'))
     );
     const hasForceCompleted = sjs.some((sj) => sj.forceCompleted);
-    const allSjsForceCompleted = sjs.length > 0 && sjs.every((sj) => sj.forceCompleted);
+    const hasVarianceCompleted = sjs.some((sj) => sj.sjCompletionType === 'WITH_VARIANCE');
+    const allSjsExplicitlyClosed = sjs.length > 0 && sjs.every((sj) => sj.forceCompleted || sj.sjCompleted);
     const allSjsDone =
       sjs.length > 0 &&
       sjs.every((sj) => sj.allDone) &&
-      (unmatchedReceipts.length === 0 || allSjsForceCompleted);
+      (unmatchedReceipts.length === 0 || allSjsExplicitlyClosed);
     const allSjsMatched = sjs.length > 0 && sjs.every((sj) => sj.matched) && unmatchedReceipts.length === 0;
 
     let status: ArrivalStatus;
@@ -932,6 +968,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       ambiguousCount,
       sjStatusCounts,
       hasForceCompleted,
+      hasVarianceCompleted,
       canEdit: !sjs.every((sj) => sj.hasAnyDone),
       canSubmitAllDone: readySjDocKeys.length > 0,
       readySjDocKeys,
@@ -1395,6 +1432,7 @@ export function buildUnregisteredPlateRecaps(
   for (const row of activeMasuk) {
     if (!row || isMasukAncanthoDone(row) || row.stockRemoval || !(Number(row.qty) > 0)) continue;
     if (/adjustment\s*dcc/i.test(String(row.ket || ''))) continue;
+    if (String(row.reconciliationStatus || '').toLowerCase() === 'ignored') continue;
     if (row.id && matchedReceiptIds.has(String(row.id))) continue;
     if (row.inboundLineId) continue;
     if (row.arrivalId && builtArrivals.some((a) => a.arrivalKey === row.arrivalId)) continue;
@@ -1545,4 +1583,16 @@ export function buildArrivalReceivingEntry(input: BuildArrivalReceiptInput): Rec
     },
     { actor: skName }
   );
+}
+
+export function buildIgnoredReceiptsList(masukRaw: any[]): any[] {
+  return filterActiveRecords(masukRaw)
+    .filter(
+      (r) =>
+        r &&
+        !isMasukAncanthoDone(r) &&
+        !r.stockRemoval &&
+        String(r.reconciliationStatus || '').toLowerCase() === 'ignored'
+    )
+    .sort((a, b) => String(b.tgl || '').localeCompare(String(a.tgl || '')));
 }

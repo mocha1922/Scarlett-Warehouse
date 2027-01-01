@@ -10,6 +10,13 @@ import {
   executeForceCompleteSuratJalan,
   inspectSuratJalanForForceComplete,
 } from '../src/app/core/forceCompleteSuratJalan.js';
+import {
+  executeCompleteSuratJalan,
+  executeLinkReceiptToLine,
+  executeReceiptReviewStatus,
+  inspectSuratJalanForCompletion,
+  type VarianceReasonCategory,
+} from '../src/app/core/suratJalanCompletion.js';
 import {recordDevice,deviceReport} from './_deviceHealth.js';
 import { streamRevisions } from './_revisionStream.js';
 import crypto from 'node:crypto';
@@ -1626,11 +1633,11 @@ function authorizeWarehouseDelta(
           ];
           for (const rawUpsert of (colPatch.upserts || []).filter(isPlainObject)) {
             const existing = prevMap.get(String(rawUpsert.id ?? ''));
-            if (colKey === 'inboundRegister' && existing?.forceCompleted === true) {
+            if (colKey === 'inboundRegister' && (existing?.forceCompleted === true || existing?.sjCompleted === true)) {
               return {
                 ok: false,
                 status: 403,
-                error: 'Surat Jalan yang sudah diselesaikan secara administratif oleh Super Admin tidak dapat diubah.',
+                error: 'Surat Jalan yang sudah diselesaikan dan terkunci tidak dapat diubah.',
               };
             }
             for (const fk of forceKeys) {
@@ -1646,11 +1653,11 @@ function authorizeWarehouseDelta(
           if (colKey === 'inboundRegister') {
             for (const remId of colPatch.removes || []) {
               const existing = prevMap.get(String(remId));
-              if (existing?.forceCompleted === true) {
+              if (existing?.forceCompleted === true || existing?.sjCompleted === true) {
                 return {
                   ok: false,
                   status: 403,
-                  error: 'Surat Jalan yang sudah diselesaikan secara administratif tidak dapat dihapus.',
+                  error: 'Surat Jalan yang sudah diselesaikan tidak dapat dihapus.',
                 };
               }
             }
@@ -4466,9 +4473,13 @@ export function createApp(options?: CreateAppOptions) {
     })
   );
 
-  // Bounded in-memory idempotency caches for Super Admin Force Complete & legacy Bulk Klop
+  // Bounded in-memory idempotency caches for atomic Surat Jalan endpoints
   const bulkKlopIdemCache = new Map<string, Record<string, unknown>>();
   const forceCompleteIdemCache = new Map<string, Record<string, unknown>>();
+  const completeSjIdemCache = new Map<string, Record<string, unknown>>();
+  const linkReceiptIdemCache = new Map<string, Record<string, unknown>>();
+  const receiptReviewIdemCache = new Map<string, Record<string, unknown>>();
+
   const bulkKlopSubmitSchema = z.object({
     warehouseId: z.string().trim().min(1).max(64).default('gp1'),
     documents: z.array(z.string().trim().min(1).max(256)).min(1).max(500),
@@ -4479,15 +4490,234 @@ export function createApp(options?: CreateAppOptions) {
     warehouseId: z.string().trim().min(1).max(64).default('gp1'),
     docKey: z.string().trim().min(1).max(256),
     arrivalId: z.string().trim().max(128).optional().default(''),
+    attachReceiptIds: z.array(z.string().trim().min(1).max(120)).max(50).optional().default([]),
     reason: z.string().trim().min(5).max(500),
     confirmAdministrativeOverride: z.literal(true),
     confirmWithoutReceipt: z.boolean().optional().default(false),
     actorName: z.string().trim().max(120).optional().default(''),
     idempotencyKey: z.string().trim().min(8).max(120),
   });
+  const completeSjSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    docKey: z.string().trim().min(1).max(256),
+    arrivalId: z.string().trim().max(128).optional().default(''),
+    reasonCategory: z
+      .enum([
+        '',
+        'KEKURANGAN_SUPPLIER',
+        'KELEBIHAN_KIRIM',
+        'BARANG_RUSAK_DITOLAK',
+        'PERBEDAAN_DOKUMEN',
+        'TIDAK_DIKIRIM',
+        'LAINNYA',
+      ])
+      .optional()
+      .default(''),
+    reason: z.string().trim().max(500).optional().default(''),
+    confirmVariance: z.boolean().optional().default(false),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+  const linkReceiptSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    receiptIds: z.array(z.string().trim().min(1).max(120)).min(1).max(50),
+    targetLineId: z.string().trim().min(1).max(120),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+  const receiptReviewSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    receiptId: z.string().trim().min(1).max(120),
+    status: z.enum(['ignored', 'investigate', 'open']),
+    note: z.string().trim().max(300).optional().default(''),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+
+  async function runAtomicSuratJalanMutation(
+    res: Response,
+    warehouseId: string,
+    actorEmail: string,
+    nowMs: number,
+    idemCache: Map<string, Record<string, unknown>>,
+    idemCacheKey: string,
+    conflictLabel: string,
+    mutateWarehouse: (
+      nextWh: Record<string, unknown>
+    ) =>
+      | { ok: false; status: number; error: string; blockers?: unknown }
+      | { ok: true; idempotentReplay?: boolean; [k: string]: unknown }
+  ): Promise<void> {
+    const cached = idemCache.get(idemCacheKey);
+    if (cached) {
+      res.json({ ...cached, idempotentReplay: true });
+      return;
+    }
+
+    const storageMode = hasPostgresConfig() ? 'postgres' : getKvConfig() ? 'kv' : 'file';
+    const prepareOnState = (state: SharedWarehouseState) => {
+      const prevWh = isPlainObject(state.warehouses?.[warehouseId]) ? state.warehouses[warehouseId] : null;
+      if (!prevWh) {
+        return { ok: false as const, status: 404, error: `Gudang ${warehouseId} tidak ditemukan.` };
+      }
+      const nextWh: Record<string, unknown> = {
+        ...prevWh,
+        inboundRegister: (Array.isArray(prevWh.inboundRegister) ? prevWh.inboundRegister : []).map((row) =>
+          isPlainObject(row) ? { ...row } : row
+        ),
+        masuk: (Array.isArray(prevWh.masuk) ? prevWh.masuk : []).map((row) =>
+          isPlainObject(row) ? { ...row } : row
+        ),
+        auditLogs: Array.isArray(prevWh.auditLogs) ? [...prevWh.auditLogs] : [],
+      };
+      const outcome = mutateWarehouse(nextWh);
+      if (outcome.ok === false) {
+        return { ok: false as const, status: outcome.status, error: outcome.error, blockers: outcome.blockers };
+      }
+      if (outcome.idempotentReplay) {
+        return {
+          ok: true as const,
+          noop: true as const,
+          responseBody: { ...outcome, revision: state.revision },
+        };
+      }
+      const nextWarehouses = { ...state.warehouses, [warehouseId]: nextWh };
+      const deltaForClients = computeSnapshotDelta(
+        state.warehousesMeta,
+        state.warehouses,
+        state.warehousesMeta,
+        nextWarehouses,
+        { preserveAuditLogs: false }
+      );
+      if (!deltaForClients) {
+        return {
+          ok: true as const,
+          noop: true as const,
+          responseBody: { ...outcome, revision: state.revision },
+        };
+      }
+      const nextState: SharedWarehouseState = {
+        revision: state.revision + 1,
+        updatedAt: nowMs,
+        updatedBy: actorEmail,
+        warehousesMeta: state.warehousesMeta,
+        warehouses: nextWarehouses,
+      };
+      const deltaEntry: DeltaLogEntry = {
+        revision: nextState.revision,
+        updatedAt: nextState.updatedAt,
+        updatedBy: nextState.updatedBy,
+        delta: deltaForClients,
+      };
+      return {
+        ok: true as const,
+        noop: false as const,
+        nextState,
+        deltaEntry,
+        responseBody: { ...outcome, revision: nextState.revision },
+      };
+    };
+
+    const rememberIdem = (body: Record<string, unknown>) => {
+      if (idemCache.size >= 200) {
+        const firstKey = idemCache.keys().next().value;
+        if (firstKey) idemCache.delete(firstKey);
+      }
+      idemCache.set(idemCacheKey, body);
+    };
+
+    if (storageMode === 'postgres') {
+      let lastErr: { status: number; error: string } | null = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const currentState = await readSharedWarehouseState(true);
+        const outcome = prepareOnState(currentState);
+        if (!outcome.ok) {
+          res.status(outcome.status).json({ error: outcome.error, ...(outcome.blockers ? { blockers: outcome.blockers } : {}) });
+          return;
+        }
+        if (outcome.noop) {
+          res.json(outcome.responseBody);
+          return;
+        }
+        let committedBody = outcome.responseBody;
+        let validationError: { status: number; error: string; blockers?: unknown } | undefined;
+        const cas = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
+          'sgp:warehouse:state',
+          'sgp:warehouse:deltas',
+          currentState.revision,
+          false,
+          (lockedRaw) => {
+            const lockedOutcome = prepareOnState(sanitizeWarehouseState(lockedRaw));
+            if (lockedOutcome.ok === false) {
+              validationError = { status: lockedOutcome.status, error: lockedOutcome.error, blockers: lockedOutcome.blockers };
+              return { conflict: true };
+            }
+            committedBody = lockedOutcome.responseBody;
+            if (lockedOutcome.noop) return { noop: true };
+            return {
+              nextState: lockedOutcome.nextState,
+              deltaEntry: lockedOutcome.deltaEntry,
+              maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
+            };
+          }
+        );
+        if (validationError) {
+          res.status(validationError.status).json({
+            error: validationError.error,
+            ...(validationError.blockers ? { blockers: validationError.blockers } : {}),
+          });
+          return;
+        }
+        if (cas.conflict) {
+          lastErr = {
+            status: 409,
+            error: `Dokumen sedang diperbarui Admin lain saat ${conflictLabel}. Silakan coba lagi.`,
+          };
+          continue;
+        }
+        if (!cas.ok || (!cas.noop && !cas.nextState)) {
+          res.status(503).json({ error: 'Gagal menyimpan perubahan ke database.' });
+          return;
+        }
+        if (cas.noop) {
+          res.json(committedBody);
+          return;
+        }
+        memoryWarehouseState = cas.nextState;
+        auditIndexCache.clear();
+        invalidateServerStockIndexCache();
+        await publishWarehouseRevision(cas.nextState.revision);
+        const finalResp = { ...committedBody, revision: cas.nextState.revision };
+        rememberIdem(finalResp);
+        res.json(finalResp);
+        return;
+      }
+      res.status(lastErr?.status || 409).json({
+        error: lastErr?.error || `Konflik concurrent saat ${conflictLabel}. Silakan coba ulang.`,
+      });
+      return;
+    }
+
+    const serialized = await runWarehouseMutationSerialized(async () => {
+      const currentState = await readSharedWarehouseState();
+      const outcome = prepareOnState(currentState);
+      if (!outcome.ok) {
+        return {
+          status: outcome.status,
+          body: { error: outcome.error, ...(outcome.blockers ? { blockers: outcome.blockers } : {}) },
+        };
+      }
+      if (outcome.noop) return { status: 200, body: outcome.responseBody };
+      await writeSharedWarehouseState(outcome.nextState);
+      await appendWarehouseDeltaUnsafe(outcome.deltaEntry);
+      rememberIdem(outcome.responseBody);
+      return { status: 200, body: outcome.responseBody };
+    });
+    res.status(serialized.status).json(serialized.body);
+  }
 
   // Strict backend RBAC guard for Surat Jalan endpoints: Stockkeeper is ALWAYS denied (403);
-  // Force Complete Surat Jalan is STRICTLY SUPER ADMIN ONLY (403 for Admin & Stockkeeper).
+  // Administrative Force Complete is STRICTLY SUPER ADMIN ONLY (403 for Admin & Stockkeeper).
   app.use(
     '/api/surat-jalan',
     asyncHandler(async (req: Request, res: Response) => {
@@ -4505,6 +4735,152 @@ export function createApp(options?: CreateAppOptions) {
         res.status(403).json({
           error: 'Role Stockkeeper tidak memiliki akses ke menu atau API Surat Jalan.',
         });
+        return;
+      }
+
+      const actorRole: 'admin' | 'super_admin' = effectiveRole === 'super_admin' ? 'super_admin' : 'admin';
+      const actorEmail = authState.session?.sub || actorRole;
+
+      // === ADMIN & SUPER ADMIN: SELESAIKAN PENERIMAAN (NORMAL + CONFIRMED VARIANCE) ===
+      if (req.method === 'GET' && req.path === '/complete/preview') {
+        const warehouseId =
+          typeof req.query.warehouseId === 'string' && req.query.warehouseId.trim()
+            ? req.query.warehouseId.trim().slice(0, 64)
+            : 'gp1';
+        const docKey =
+          typeof req.query.docKey === 'string' && req.query.docKey.trim()
+            ? req.query.docKey.trim().slice(0, 256)
+            : '';
+        const arrivalId =
+          typeof req.query.arrivalId === 'string' && req.query.arrivalId.trim()
+            ? req.query.arrivalId.trim().slice(0, 128)
+            : '';
+        if (!docKey) {
+          res.status(400).json({ error: 'Parameter docKey wajib diisi.' });
+          return;
+        }
+        const state = await readSharedWarehouseState();
+        const wh = isPlainObject(state.warehouses?.[warehouseId]) ? state.warehouses[warehouseId] : null;
+        if (!wh) {
+          res.status(404).json({ error: `Gudang ${warehouseId} tidak ditemukan.` });
+          return;
+        }
+        const inspection = inspectSuratJalanForCompletion(wh, warehouseId, docKey, arrivalId || undefined);
+        if (!inspection) {
+          res.status(404).json({ error: 'Dokumen Surat Jalan tidak ditemukan pada gudang ini.' });
+          return;
+        }
+        res.json({ ok: true, revision: state.revision, inspection });
+        return;
+      }
+
+      if (req.method === 'POST' && req.path === '/complete') {
+        const parsed = completeSjSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Payload Selesaikan Penerimaan tidak valid.' });
+          return;
+        }
+        const {
+          warehouseId,
+          docKey,
+          arrivalId,
+          reasonCategory,
+          reason,
+          confirmVariance,
+          actorName,
+          idempotencyKey,
+        } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          completeSjIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'Selesaikan Penerimaan',
+          (nextWh) =>
+            executeCompleteSuratJalan(nextWh, warehouseId, docKey, {
+              arrivalId: arrivalId || undefined,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
+              reasonCategory: (reasonCategory || '') as VarianceReasonCategory | '',
+              reason,
+              confirmVariance,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      // === ADMIN & SUPER ADMIN: ATOMIC LINK EXISTING BARANG MASUK TO SJ LINE ===
+      if (req.method === 'POST' && req.path === '/link-receipt') {
+        const parsed = linkReceiptSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Payload penautan Barang Masuk tidak valid.' });
+          return;
+        }
+        const { warehouseId, receiptIds, targetLineId, actorName, idempotencyKey } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          linkReceiptIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'menghubungkan Barang Masuk',
+          (nextWh) =>
+            executeLinkReceiptToLine(nextWh, warehouseId, {
+              receiptIds,
+              targetLineId,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      // === ADMIN & SUPER ADMIN: PANEL PERLU PEMERIKSAAN (IGNORE / INVESTIGATE / RESTORE) ===
+      if (req.method === 'POST' && req.path === '/receipt-review') {
+        const parsed = receiptReviewSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Payload status pemeriksaan transaksi tidak valid.' });
+          return;
+        }
+        const { warehouseId, receiptId, status, note, actorName, idempotencyKey } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          receiptReviewIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'memperbarui status pemeriksaan',
+          (nextWh) =>
+            executeReceiptReviewStatus(nextWh, warehouseId, {
+              receiptId,
+              status,
+              note,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
         return;
       }
 
@@ -4566,200 +4942,37 @@ export function createApp(options?: CreateAppOptions) {
             warehouseId,
             docKey,
             arrivalId,
+            attachReceiptIds,
             reason,
             confirmAdministrativeOverride,
             confirmWithoutReceipt,
             actorName,
             idempotencyKey,
           } = parsed.data;
-          const idemCacheKey = `${warehouseId}:${idempotencyKey}`;
-          const cachedResp = forceCompleteIdemCache.get(idemCacheKey);
-          if (cachedResp) {
-            res.json({ ...cachedResp, idempotentReplay: true });
-            return;
-          }
-
-          const actorEmail = authState.session?.sub || 'super_admin';
-          const effectiveActor = actorName || actorEmail;
           const nowMs = Date.now();
           const nowWib = formatServerWibDateTime(nowMs);
-          const storageMode = hasPostgresConfig() ? 'postgres' : getKvConfig() ? 'kv' : 'file';
-
-          const runForceCompleteOnState = (state: SharedWarehouseState) => {
-            const prevWh = isPlainObject(state.warehouses?.[warehouseId]) ? state.warehouses[warehouseId] : null;
-            if (!prevWh) {
-              return { ok: false as const, status: 404, error: `Gudang ${warehouseId} tidak ditemukan.` };
-            }
-
-            // Clone only mutated collections cleanly (preserve original qty and full history!)
-            const nextWh: Record<string, unknown> = {
-              ...prevWh,
-              inboundRegister: (Array.isArray(prevWh.inboundRegister) ? prevWh.inboundRegister : []).map((row) =>
-                isPlainObject(row) ? { ...row } : row
-              ),
-              masuk: (Array.isArray(prevWh.masuk) ? prevWh.masuk : []).map((row) =>
-                isPlainObject(row) ? { ...row } : row
-              ),
-              auditLogs: Array.isArray(prevWh.auditLogs) ? [...prevWh.auditLogs] : [],
-            };
-
-            const outcome = executeForceCompleteSuratJalan(nextWh, warehouseId, docKey, {
-              arrivalId: arrivalId || undefined,
-              superAdminName: effectiveActor,
-              superAdminEmail: actorEmail,
-              reason,
-              confirmAdministrativeOverride,
-              confirmWithoutReceipt,
-              idempotencyKey,
-              nowWib,
-              nowMs,
-            });
-            if (outcome.ok === false) {
-              return { ok: false as const, status: outcome.status, error: outcome.error };
-            }
-            if (outcome.idempotentReplay) {
-              return {
-                ok: true as const,
-                noop: true as const,
-                responseBody: {
-                  ...outcome,
-                  revision: state.revision,
-                },
-              };
-            }
-
-            const nextWarehouses = {
-              ...state.warehouses,
-              [warehouseId]: nextWh,
-            };
-            const deltaForClients = computeSnapshotDelta(
-              state.warehousesMeta,
-              state.warehouses,
-              state.warehousesMeta,
-              nextWarehouses,
-              { preserveAuditLogs: false }
-            );
-            if (!deltaForClients) {
-              return {
-                ok: true as const,
-                noop: true as const,
-                responseBody: {
-                  ...outcome,
-                  revision: state.revision,
-                },
-              };
-            }
-
-            const nextState: SharedWarehouseState = {
-              revision: state.revision + 1,
-              updatedAt: nowMs,
-              updatedBy: actorEmail,
-              warehousesMeta: state.warehousesMeta,
-              warehouses: nextWarehouses,
-            };
-            const deltaEntry: DeltaLogEntry = {
-              revision: nextState.revision,
-              updatedAt: nextState.updatedAt,
-              updatedBy: nextState.updatedBy,
-              delta: deltaForClients,
-            };
-            return {
-              ok: true as const,
-              noop: false as const,
-              nextState,
-              deltaEntry,
-              responseBody: {
-                ...outcome,
-                revision: nextState.revision,
-              },
-            };
-          };
-
-          if (storageMode === 'postgres') {
-            let lastError: { status: number; error: string } | null = null;
-            for (let attempt = 0; attempt < 4; attempt++) {
-              const currentState = await readSharedWarehouseState(true);
-              const outcome = runForceCompleteOnState(currentState);
-              if (!outcome.ok) {
-                res.status(outcome.status).json({ error: outcome.error });
-                return;
-              }
-              if (outcome.noop) {
-                res.json(outcome.responseBody);
-                return;
-              }
-              let committedBody = outcome.responseBody;
-              let validationError: {status:number; error:string} | undefined;
-              const cas = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
-                'sgp:warehouse:state', 'sgp:warehouse:deltas', currentState.revision, false,
-                lockedRaw => {
-                  const lockedOutcome = runForceCompleteOnState(sanitizeWarehouseState(lockedRaw));
-                  if (lockedOutcome.ok === false) {
-                    validationError = {status:lockedOutcome.status, error:lockedOutcome.error};
-                    return {conflict:true};
-                  }
-                  committedBody = lockedOutcome.responseBody;
-                  if (lockedOutcome.noop) return {noop:true};
-                  return {
-                    nextState: lockedOutcome.nextState,
-                    deltaEntry: lockedOutcome.deltaEntry,
-                    maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
-                  };
-                }
-              );
-              if (validationError) {
-                res.status(validationError.status).json({error:validationError.error});
-                return;
-              }
-              if (cas.conflict) {
-                lastError = {
-                  status: 409,
-                  error: 'Konflik sinkronisasi concurrent saat Paksa Selesaikan Surat Jalan. Silakan coba lagi.',
-                };
-                continue;
-              }
-              if (!cas.ok || (!cas.noop && !cas.nextState)) {
-                res.status(503).json({ error: 'Gagal menyimpan perubahan ke database.' });
-                return;
-              }
-              if (cas.noop) {
-                res.json(committedBody);
-                return;
-              }
-              memoryWarehouseState = cas.nextState;
-              auditIndexCache.clear();
-              invalidateServerStockIndexCache();
-              await publishWarehouseRevision(cas.nextState.revision);
-              const finalResp = { ...committedBody, revision: cas.nextState.revision };
-              if (forceCompleteIdemCache.size >= 200) {
-                const firstKey = forceCompleteIdemCache.keys().next().value;
-                if (firstKey) forceCompleteIdemCache.delete(firstKey);
-              }
-              forceCompleteIdemCache.set(idemCacheKey, finalResp);
-              res.json(finalResp);
-              return;
-            }
-            res.status(lastError?.status || 409).json({
-              error: lastError?.error || 'Konflik concurrent saat Paksa Selesaikan Surat Jalan. Silakan coba ulang.',
-            });
-            return;
-          }
-
-          const serialized = await runWarehouseMutationSerialized(async () => {
-            const currentState = await readSharedWarehouseState();
-            const outcome = runForceCompleteOnState(currentState);
-            if (!outcome.ok) return { status: outcome.status, body: { error: outcome.error } };
-            if (outcome.noop) return { status: 200, body: outcome.responseBody };
-            await writeSharedWarehouseState(outcome.nextState);
-            await appendWarehouseDeltaUnsafe(outcome.deltaEntry);
-            if (forceCompleteIdemCache.size >= 200) {
-              const firstKey = forceCompleteIdemCache.keys().next().value;
-              if (firstKey) forceCompleteIdemCache.delete(firstKey);
-            }
-            forceCompleteIdemCache.set(idemCacheKey, outcome.responseBody);
-            return { status: 200, body: outcome.responseBody };
-          });
-          res.status(serialized.status).json(serialized.body);
+          await runAtomicSuratJalanMutation(
+            res,
+            warehouseId,
+            actorEmail,
+            nowMs,
+            forceCompleteIdemCache,
+            `${warehouseId}:${idempotencyKey}`,
+            'Selesaikan Administratif',
+            (nextWh) =>
+              executeForceCompleteSuratJalan(nextWh, warehouseId, docKey, {
+                arrivalId: arrivalId || undefined,
+                attachReceiptIds,
+                superAdminName: actorName || actorEmail,
+                superAdminEmail: actorEmail,
+                reason,
+                confirmAdministrativeOverride,
+                confirmWithoutReceipt,
+                idempotencyKey,
+                nowWib,
+                nowMs,
+              })
+          );
           return;
         }
       }

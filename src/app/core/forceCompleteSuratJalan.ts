@@ -1,4 +1,9 @@
 import { datedKey, documentNumber, receiptKeyFor } from './documentDates.js';
+import {
+  analyzeWarehouseSuratJalan,
+  findSuggestedReceiptsForSlots,
+  type SuggestedReceiptCandidate,
+} from './suratJalanCompletion.js';
 import { normBarcode, normSku, parseDate } from '../utils/format.js';
 
 export type ForceCompleteCondition =
@@ -78,10 +83,13 @@ export interface ForceCompleteInspection {
   targetStatusLabel: string;
   qtyPo: number;
   qtySj: number;
+  qtyStorage?: number;
+  qtyPackingan?: number;
   qtyReceived: number;
   qtyUnreceived: number;
   lines: ForceCompleteLineSummary[];
   verifiedReceipts: ForceCompleteVerifiedReceipt[];
+  suggestedReceipts?: SuggestedReceiptCandidate[];
   requiresWithoutReceiptConfirmation: boolean;
   conditionTitle: string;
   conditionDescription: string;
@@ -90,6 +98,7 @@ export interface ForceCompleteInspection {
 
 export interface ForceCompleteExecutionOptions {
   arrivalId?: string;
+  attachReceiptIds?: string[];
   superAdminName: string;
   superAdminEmail: string;
   reason: string;
@@ -221,9 +230,11 @@ interface InternalMatchState {
 
 function analyzeTargetSuratJalan(
   whData: Record<string, unknown>,
+  warehouseId: string,
   docKey: string,
   arrivalIdFilter?: string
-): InternalMatchState | null {
+): InternalMatchState & { qtyStorageTotal: number; qtyPackinganTotal: number; suggestedReceipts: SuggestedReceiptCandidate[] } | null {
+  const isGp1 = String(warehouseId || '').trim().toLowerCase() === 'gp1';
   const allRegister = (Array.isArray(whData.inboundRegister) ? whData.inboundRegister : []).filter(
     (r): r is Record<string, unknown> => isObj(r) && !r.deleted_at
   );
@@ -239,205 +250,10 @@ function analyzeTargetSuratJalan(
   });
   if (!targetRegisterRows.length) return null;
 
-  const resolveReceipt = receiptKeyFor(allRegister);
-
-  interface LineSlot {
-    row: Record<string, unknown>;
-    lineId: string;
-    arrivalKey: string;
-    sjNumber: string;
-    poNumber: string;
-    docKey: string;
-    skuKey: string;
-    expectedQty: number;
-    receivedQty: number;
-    receipts: Array<{
-      row: Record<string, unknown>;
-      qty: number;
-      matchSource: 'line_id' | 'doc_sku' | 'plate_sku';
-      isSplit: boolean;
-    }>;
-  }
-
-  const lineById = new Map<string, LineSlot>();
-  const linesByDocSku = new Map<string, LineSlot[]>();
-  const linesByArrival = new Map<string, LineSlot[]>();
-  const arrivalMetaByKey = new Map<string, { tgl: string; plate: string }>();
-  const arrivalKeysByPlate = new Map<string, string[]>();
-
-  for (const r of allRegister) {
-    const sjNo = getLineSj(r);
-    const poNo = getLinePo(r) || sjNo;
-    const skuKey = normSku(r.sku || r.barcode);
-    const qtyNum = Number(r.qty || 0);
-    if (!sjNo || !skuKey || !(qtyNum > 0)) continue;
-    const arrKey = getArrivalKey(r);
-    const dk = datedKey(r);
-    const slot: LineSlot = {
-      row: r,
-      lineId: String(r.id ?? ''),
-      arrivalKey: arrKey,
-      sjNumber: sjNo,
-      poNumber: poNo,
-      docKey: dk,
-      skuKey,
-      expectedQty: qtyNum,
-      receivedQty: 0,
-      receipts: [],
-    };
-    if (slot.lineId) lineById.set(slot.lineId, slot);
-    const dsKey = JSON.stringify([dk, skuKey]);
-    const dsList = linesByDocSku.get(dsKey) || [];
-    dsList.push(slot);
-    linesByDocSku.set(dsKey, dsList);
-
-    const arrList = linesByArrival.get(arrKey) || [];
-    arrList.push(slot);
-    linesByArrival.set(arrKey, arrList);
-
-    if (!arrivalMetaByKey.has(arrKey)) {
-      const plate = normPlate(r.vehicle_plate_number || r.noPlat || '');
-      const tgl = parseDate(r.tgl) || String(r.tgl ?? '').trim();
-      arrivalMetaByKey.set(arrKey, { tgl, plate });
-      if (plate) {
-        const list = arrivalKeysByPlate.get(plate) || [];
-        list.push(arrKey);
-        arrivalKeysByPlate.set(plate, list);
-      }
-    }
-  }
-
-  const deferred: Record<string, unknown>[] = [];
-  const plateFallback: Record<string, unknown>[] = [];
-
-  // Pass 1: exact inboundLineId linkage
-  for (const m of allMasuk) {
-    const lid = String(m.inboundLineId ?? '').trim();
-    if (lid && lineById.has(lid)) {
-      const slot = lineById.get(lid)!;
-      const q = Number(m.qty || 0);
-      slot.receivedQty += q;
-      slot.receipts.push({ row: m, qty: q, matchSource: 'line_id', isSplit: false });
-    } else {
-      deferred.push(m);
-    }
-  }
-
-  // Pass 2: datedKey(noDoc) + SKU match (respects Receiving ID / arrivalId strictly)
-  for (const m of deferred) {
-    const skuKey = normSku(m.sku || m.barcode);
-    if (!skuKey) continue;
-    const recDocKey = resolveReceipt(m);
-    const dsKey = recDocKey ? JSON.stringify([recDocKey, skuKey]) : '';
-    const candidates = dsKey ? linesByDocSku.get(dsKey) : undefined;
-    if (candidates && candidates.length > 0) {
-      const rArr = String(m.arrivalId ?? m.receivingId ?? '').trim();
-      const rPo = normRef(
-        m.poNumber || (m.po_delivery_number && m.po_delivery_number !== m.noDoc ? m.po_delivery_number : '')
-      );
-      const rPlate = normPlate(m.vehicle_plate_number || m.noPlat || '');
-      let pool = candidates;
-      if (rArr) {
-        const byArr = pool.filter((c) => c.arrivalKey === rArr);
-        if (byArr.length) pool = byArr;
-        else continue;
-      }
-      if (rPo) {
-        const byPo = pool.filter((c) => c.poNumber === rPo);
-        if (byPo.length) pool = byPo;
-      }
-      if (new Set(pool.map((c) => c.arrivalKey)).size > 1 && rPlate) {
-        const byPlate = pool.filter((c) => arrivalMetaByKey.get(c.arrivalKey)?.plate === rPlate);
-        if (byPlate.length) pool = byPlate;
-      }
-      if (new Set(pool.map((c) => c.arrivalKey)).size > 1) continue;
-      const q = Number(m.qty || 0);
-      const chosen = pool.find((c) => c.receivedQty < c.expectedQty) || pool[pool.length - 1];
-      chosen.receivedQty += q;
-      chosen.receipts.push({ row: m, qty: q, matchSource: 'doc_sku', isSplit: false });
-      continue;
-    }
-    if (!recDocKey) {
-      plateFallback.push(m);
-    }
-  }
-
-  const isArrivalClosed = (arrKey: string): boolean => {
-    const slots = linesByArrival.get(arrKey) || [];
-    if (!slots.length) return false;
-    return slots.every(
-      (s) =>
-        s.row.forceCompleted === true ||
-        (s.receipts.length > 0 && s.receivedQty === s.expectedQty && s.receipts.every((e) => isReceiptDone(e.row)))
-    );
-  };
-
-  // Pass 3: plate-based matching (strict same-date & single open arrival — never bleeds across arrivals!)
-  for (const m of plateFallback) {
-    const rArr = String(m.arrivalId ?? m.receivingId ?? '').trim();
-    const rPlate = normPlate(m.vehicle_plate_number || m.noPlat || '');
-    const skuKey = normSku(m.sku || m.barcode);
-    if (!skuKey) continue;
-    let matchedArrKey = '';
-    if (rArr && linesByArrival.has(rArr)) {
-      matchedArrKey = rArr;
-    } else if (rPlate) {
-      const candidateArrKeys = arrivalKeysByPlate.get(rPlate) || [];
-      const rTgl = parseDate(m.tgl) || String(m.tgl ?? '').trim();
-      const sameDateOpen = candidateArrKeys.filter(
-        (k) => arrivalMetaByKey.get(k)?.tgl === rTgl && !isArrivalClosed(k)
-      );
-      if (sameDateOpen.length === 1) matchedArrKey = sameDateOpen[0];
-    }
-    if (!matchedArrKey) continue;
-
-    const arrSlots = (linesByArrival.get(matchedArrKey) || []).filter((s) => s.skuKey === skuKey);
-    if (!arrSlots.length) continue;
-
-    const totalQty = Number(m.qty || 0);
-    let remaining = totalQty;
-    for (let i = 0; i < arrSlots.length && remaining > 0; i++) {
-      const slot = arrSlots[i];
-      const cap = Math.max(0, slot.expectedQty - slot.receivedQty);
-      const isLast = i === arrSlots.length - 1;
-      const alloc = isLast ? remaining : Math.min(remaining, cap);
-      if (alloc > 0) {
-        slot.receivedQty += alloc;
-        slot.receipts.push({
-          row: m,
-          qty: alloc,
-          matchSource: 'plate_sku',
-          isSplit: alloc !== totalQty,
-        });
-        remaining -= alloc;
-      }
-    }
-  }
-
-  // Collect slots belonging to our target docKey
-  const targetSlots: LineSlot[] = [];
-  for (const row of targetRegisterRows) {
-    const lid = String(row.id ?? '');
-    if (lid && lineById.has(lid)) {
-      targetSlots.push(lineById.get(lid)!);
-    } else {
-      // Fallback for rows without ID
-      const sjNo = getLineSj(row);
-      const poNo = getLinePo(row) || sjNo;
-      targetSlots.push({
-        row,
-        lineId: lid,
-        arrivalKey: getArrivalKey(row),
-        sjNumber: sjNo,
-        poNumber: poNo,
-        docKey,
-        skuKey: normSku(row.sku || row.barcode),
-        expectedQty: Number(row.qty || 0),
-        receivedQty: 0,
-        receipts: [],
-      });
-    }
-  }
+  const sharedAnalysis = analyzeWarehouseSuratJalan(whData, warehouseId);
+  const targetSlots = targetRegisterRows
+    .map((row) => sharedAnalysis.lineById.get(String(row.id ?? '')))
+    .filter((s): s is NonNullable<typeof s> => Boolean(s));
 
   const first = targetRegisterRows[0];
   const sjNumber = getLineSj(first) || documentNumber(first) || docKey;
@@ -454,20 +270,27 @@ function analyzeTargetSuratJalan(
   let allDoneNormal = true;
   let hasAnyReceived = false;
   let hasAnyOver = false;
+  let qtyStorageTotal = 0;
+  let qtyPackinganTotal = 0;
   const supplierSet = new Set<string>();
 
   for (const slot of targetSlots) {
     if (slot.poNumber) poSet.add(slot.poNumber);
     if (slot.row.supplier) supplierSet.add(String(slot.row.supplier).trim().toUpperCase().replace(/\s+/g, ' '));
     const qtyExpected = slot.expectedQty;
-    const qtyRec = slot.receivedQty;
+    const qtyPack = isGp1 ? slot.packingQty : 0;
+    const qtyRec = slot.storageQty + qtyPack;
+    qtyStorageTotal += slot.storageQty;
+    qtyPackinganTotal += qtyPack;
     const qtyUnrec = Math.max(0, qtyExpected - qtyRec);
     const qtyOver = Math.max(0, qtyRec - qtyExpected);
     if (qtyRec > 0) hasAnyReceived = true;
     if (qtyOver > 0) hasAnyOver = true;
     if (qtyRec !== qtyExpected) allMatchedNormal = false;
 
-    const slotAllReceiptsDone = slot.receipts.length > 0 && slot.receipts.every((r) => isReceiptDone(r.row));
+    const hasPackDone = qtyPack > 0 && isObj(slot.row.gp1Packing) && slot.row.gp1Packing.done === true;
+    const slotAllReceiptsDone =
+      slot.receipts.length > 0 ? slot.receipts.every((r) => isReceiptDone(r.row)) : hasPackDone;
     if (!slotAllReceiptsDone || qtyRec !== qtyExpected) allDoneNormal = false;
 
     const rIds: string[] = [];
@@ -477,6 +300,12 @@ function analyzeTargetSuratJalan(
       if (rid) rIds.push(rid);
       if (r.supplier) supplierSet.add(String(r.supplier).trim().toUpperCase().replace(/\s+/g, ' '));
       const mapKey = rid || `${slot.lineId}:${verifiedReceiptsMap.size}`;
+      const mappedSource: 'line_id' | 'doc_sku' | 'plate_sku' =
+        entry.matchSource === 'explicit_line'
+          ? 'line_id'
+          : entry.matchSource === 'plate_auto'
+            ? 'plate_sku'
+            : 'doc_sku';
       if (!verifiedReceiptsMap.has(mapKey)) {
         verifiedReceiptsMap.set(mapKey, {
           id: rid,
@@ -487,13 +316,13 @@ function analyzeTargetSuratJalan(
           qty: Number(r.qty || 0),
           by: String(r.by || r.created_by || ''),
           ancanthoDone: isReceiptDone(r),
-          matchSource: entry.matchSource,
+          matchSource: mappedSource,
         });
       }
       if (rid && !matchedMasukRowMap.has(rid)) {
         matchedMasukRowMap.set(rid, {
           row: r,
-          matchSource: entry.matchSource,
+          matchSource: mappedSource,
           canLinkHeader: !entry.isSplit && !documentNumber(r),
           poNumber: slot.poNumber,
           arrivalId: String(slot.row.arrivalId ?? ''),
@@ -519,14 +348,16 @@ function analyzeTargetSuratJalan(
   }
 
   const alreadyForceCompleted = targetRegisterRows.every((r) => r.forceCompleted === true);
+  const alreadySjCompleted = targetRegisterRows.every((r) => r.sjCompleted === true);
   const supplierConflict = supplierSet.size > 1;
   const alreadyNormalDone = allDoneNormal && !supplierConflict;
-  const alreadyClosed = alreadyForceCompleted || alreadyNormalDone;
+  const alreadyClosed = alreadyForceCompleted || alreadySjCompleted || alreadyNormalDone;
+  const suggestedReceipts = findSuggestedReceiptsForSlots(sharedAnalysis, targetSlots, vehiclePlate, tgl);
 
   let previousStatus: string;
   if (alreadyForceCompleted) {
     previousStatus = String(first.forceCompletedStatusLabel || 'SELESAI_ADMINISTRATIF');
-  } else if (alreadyNormalDone) {
+  } else if (alreadySjCompleted || alreadyNormalDone) {
     previousStatus = 'SELESAI';
   } else if (supplierConflict) {
     previousStatus = 'SELISIH_SUPPLIER';
@@ -554,6 +385,9 @@ function analyzeTargetSuratJalan(
     previousStatus,
     alreadyClosed,
     alreadyForceCompleted,
+    qtyStorageTotal,
+    qtyPackinganTotal,
+    suggestedReceipts,
   };
 }
 
@@ -563,7 +397,7 @@ export function inspectSuratJalanForForceComplete(
   docKey: string,
   arrivalIdFilter?: string
 ): ForceCompleteInspection | null {
-  const analysis = analyzeTargetSuratJalan(whData, docKey, arrivalIdFilter);
+  const analysis = analyzeTargetSuratJalan(whData, warehouseId, docKey, arrivalIdFilter);
   if (!analysis) return null;
 
   const firstReg = analysis.targetRegisterRows[0];
@@ -603,15 +437,18 @@ export function inspectSuratJalanForForceComplete(
     targetStatusLabel: meta.statusLabel,
     qtyPo,
     qtySj,
+    qtyStorage: analysis.qtyStorageTotal,
+    qtyPackingan: analysis.qtyPackinganTotal,
     qtyReceived,
     qtyUnreceived,
     lines: analysis.lineSummaries,
     verifiedReceipts: analysis.verifiedReceipts,
+    suggestedReceipts: analysis.suggestedReceipts,
     requiresWithoutReceiptConfirmation: condition === 'WITHOUT_RECEIPT',
     conditionTitle: meta.conditionTitle,
     conditionDescription: meta.conditionDescription,
     stockImpactNotice:
-      'Tindakan ini merupakan penyelesaian administratif dengan override validasi normal. Stok TIDAK berubah dan TIDAK membuat transaksi Barang Masuk baru.',
+      'Tindakan ini merupakan penyelesaian administratif khusus Super Admin. Stok TIDAK berubah dan TIDAK membuat transaksi Barang Masuk baru.',
   };
 }
 
@@ -680,8 +517,51 @@ export function executeForceCompleteSuratJalan(
     };
   }
 
+  // Capture strict stock invariance baseline BEFORE any mutation (including optional historical receipt attachment!)
+  const activeMasukBefore = (Array.isArray(whData.masuk) ? whData.masuk : []).filter(
+    (r): r is Record<string, unknown> => isObj(r) && !r.deleted_at
+  );
+  const masukCountBefore = activeMasukBefore.length;
+  const masukTotalQtyBefore = activeMasukBefore.reduce((sum, r) => sum + Number(r.qty || 0), 0);
+
+  // Optional: attach verified existing unlinked Barang Masuk rows chosen by Super Admin BEFORE re-inspecting condition
+  const attachIds = Array.isArray(opts.attachReceiptIds)
+    ? [...new Set(opts.attachReceiptIds.map((id) => String(id || '').trim()).filter(Boolean))]
+    : [];
+  if (attachIds.length > 0) {
+    const preAnalysis = analyzeTargetSuratJalan(whData, warehouseId, docKey, opts.arrivalId);
+    if (!preAnalysis) {
+      return { ok: false, status: 404, error: 'Dokumen Surat Jalan tidak ditemukan pada gudang ini.' };
+    }
+    if (preAnalysis.alreadyClosed) {
+      return { ok: false, status: 409, error: `Surat Jalan ${preAnalysis.sjNumber} sudah selesai dan terkunci.` };
+    }
+    const candidateMap = new Map(preAnalysis.suggestedReceipts.map((c) => [c.id, c]));
+    const masukMap = new Map(activeMasukBefore.map((m) => [String(m.id ?? ''), m]));
+    const regById = new Map(preAnalysis.targetRegisterRows.map((r) => [String(r.id ?? ''), r]));
+    for (const aid of attachIds) {
+      const cand = candidateMap.get(aid);
+      const rec = masukMap.get(aid);
+      const lineRow = cand ? regById.get(cand.targetLineId) : undefined;
+      if (!cand || !rec || !lineRow) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Transaksi Barang Masuk (${aid}) tidak lagi tersedia atau sudah digunakan oleh Surat Jalan lain.`,
+        };
+      }
+      rec.inboundLineId = cand.targetLineId;
+      if (lineRow.arrivalId) rec.arrivalId = String(lineRow.arrivalId);
+      rec.sjNumber = preAnalysis.sjNumber;
+      rec.noDoc = preAnalysis.sjNumber;
+      rec.poNumber = cand.targetPoNumber;
+      rec.po_delivery_number = cand.targetPoNumber;
+      delete rec.reconciliationStatus;
+    }
+  }
+
   const inspection = inspectSuratJalanForForceComplete(whData, warehouseId, docKey, opts.arrivalId);
-  const analysis = analyzeTargetSuratJalan(whData, docKey, opts.arrivalId);
+  const analysis = analyzeTargetSuratJalan(whData, warehouseId, docKey, opts.arrivalId);
   if (!inspection || !analysis) {
     return {
       ok: false,
@@ -693,7 +573,7 @@ export function executeForceCompleteSuratJalan(
     return {
       ok: false,
       status: 409,
-      error: `Surat Jalan ${inspection.sjNumber} sudah berstatus Selesai dan tidak perlu dipaksa selesai lagi.`,
+      error: `Surat Jalan ${inspection.sjNumber} sudah berstatus Selesai dan tidak perlu diselesaikan lagi.`,
     };
   }
   if (inspection.condition === 'WITHOUT_RECEIPT' && opts.confirmWithoutReceipt !== true) {
@@ -704,13 +584,6 @@ export function executeForceCompleteSuratJalan(
         'Surat Jalan ini belum memiliki penerimaan barang. Super Admin wajib mengonfirmasi secara eksplisit bahwa dokumen ditutup tanpa penerimaan.',
     };
   }
-
-  // Capture strict stock invariance baseline BEFORE any mutation
-  const activeMasukBefore = (Array.isArray(whData.masuk) ? whData.masuk : []).filter(
-    (r): r is Record<string, unknown> => isObj(r) && !r.deleted_at
-  );
-  const masukCountBefore = activeMasukBefore.length;
-  const masukTotalQtyBefore = activeMasukBefore.reduce((sum, r) => sum + Number(r.qty || 0), 0);
 
   const actionAtIso = new Date(opts.nowMs).toISOString();
   const superAdminName = String(opts.superAdminName || opts.superAdminEmail || 'Super Admin').trim().slice(0, 120);
@@ -738,7 +611,7 @@ export function executeForceCompleteSuratJalan(
     reason: cleanReason,
   };
 
-  // 1. Mark Surat Jalan register lines as administratively force-completed (NEVER mutate original qty!)
+  // 1. Mark Surat Jalan register lines as administratively completed (NEVER mutate original qty!)
   let updatedRegisterLines = 0;
   for (const regRow of analysis.targetRegisterRows) {
     regRow.forceCompleted = true;
@@ -750,6 +623,17 @@ export function executeForceCompleteSuratJalan(
     regRow.forceCompletedByEmail = superAdminEmail;
     regRow.forceCompletedReason = cleanReason;
     regRow.forceCompletedSnapshot = snapshot;
+    regRow.sjCompleted = true;
+    regRow.sjCompletionType = 'ADMINISTRATIVE';
+    regRow.sjCompletionLabel = inspection.targetStatusLabel;
+    regRow.sjCompletionReason = cleanReason;
+    regRow.sjCompletedAt = opts.nowWib;
+    regRow.sjCompletedBy = superAdminName;
+    regRow.sjCompletedByEmail = superAdminEmail;
+    regRow.sjCompletedRole = 'super_admin';
+    if (String(warehouseId).toLowerCase() === 'gp1' && isObj(regRow.gp1Packing) && Number(regRow.gp1Packing.qty) > 0) {
+      regRow.gp1Packing = { ...regRow.gp1Packing, done: true };
+    }
     regRow.updated_at = opts.nowWib;
     regRow.updated_by = superAdminName;
     updatedRegisterLines++;

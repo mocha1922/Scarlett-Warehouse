@@ -52,6 +52,16 @@ export interface SuratJalanRecord {
   forceCompletedByEmail?: string;
   forceCompletedReason?: string;
   forceCompletedSnapshot?: Record<string, unknown>;
+  sjCompleted?: boolean;
+  sjCompletionType?: 'NORMAL' | 'WITH_VARIANCE' | 'ADMINISTRATIVE';
+  sjCompletionLabel?: string;
+  sjCompletionReasonCategory?: string;
+  sjCompletionReason?: string;
+  sjCompletedAt?: string;
+  sjCompletedBy?: string;
+  sjCompletedByEmail?: string;
+  sjCompletedRole?: 'admin' | 'super_admin';
+  sjCompletionSnapshot?: Record<string, unknown>;
 }
 
 export interface SuratJalanInputPayload {
@@ -321,6 +331,18 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
     ...(src.forceCompletedReason ? { forceCompletedReason: String(src.forceCompletedReason) } : {}),
     ...(src.forceCompletedSnapshot && typeof src.forceCompletedSnapshot === 'object'
       ? { forceCompletedSnapshot: src.forceCompletedSnapshot }
+      : {}),
+    ...(src.sjCompleted === true ? { sjCompleted: true } : {}),
+    ...(src.sjCompletionType ? { sjCompletionType: src.sjCompletionType } : {}),
+    ...(src.sjCompletionLabel ? { sjCompletionLabel: String(src.sjCompletionLabel) } : {}),
+    ...(src.sjCompletionReasonCategory ? { sjCompletionReasonCategory: String(src.sjCompletionReasonCategory) } : {}),
+    ...(src.sjCompletionReason ? { sjCompletionReason: String(src.sjCompletionReason) } : {}),
+    ...(src.sjCompletedAt ? { sjCompletedAt: String(src.sjCompletedAt) } : {}),
+    ...(src.sjCompletedBy ? { sjCompletedBy: String(src.sjCompletedBy) } : {}),
+    ...(src.sjCompletedByEmail ? { sjCompletedByEmail: String(src.sjCompletedByEmail) } : {}),
+    ...(src.sjCompletedRole ? { sjCompletedRole: src.sjCompletedRole } : {}),
+    ...(src.sjCompletionSnapshot && typeof src.sjCompletionSnapshot === 'object'
+      ? { sjCompletionSnapshot: src.sjCompletionSnapshot }
       : {}),
   };
 }

@@ -1577,7 +1577,7 @@ export function buildUnregisteredPlateRecaps(
     if (row.arrivalId && builtArrivals.some((a) => a.arrivalKey === row.arrivalId)) continue;
 
     const plate = normalizeVehiclePlate(row?.vehicle_plate_number || row?.noPlat || '');
-    const plateKey = plateCompareKey(plate);
+    const plateCmpKey = plateCompareKey(plate);
     const tgl = parseDate(row?.tgl) || String(row?.tgl || '').trim();
     const recDocKey = resolveReceiptKey(row);
     const skuKey = normSku(row?.sku || row?.barcode);
@@ -1600,8 +1600,8 @@ export function buildUnregisteredPlateRecaps(
         continue;
       }
     } else {
-      if (!plateKey) continue;
-      const plateCands = openArrivalsByDatePlate.get(`${tgl}|${plateKey}`) || [];
+      if (!plateCmpKey) continue;
+      const plateCands = openArrivalsByDatePlate.get(`${tgl}|${plateCmpKey}`) || [];
       if (plateCands.length > 0) {
         const skuMatchedArrs: VehicleArrivalSummary[] = [];
         const skuMatchedSjNames: string[] = [];

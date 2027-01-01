@@ -263,8 +263,8 @@ function getArrivalKey(row: Record<string, unknown>): string {
   const aid = String(row.arrivalId ?? row.receivingId ?? '').trim();
   if (aid) return aid;
   const tgl = parseDate(row.tgl) || String(row.tgl ?? '').trim() || 'TANPA-TGL';
-  const plateKey = plateCompareKey(row.vehicle_plate_number || row.noPlat || '') || 'TANPAPLAT';
-  return `legacy|${tgl}|${plateKey}`;
+  const plate = normPlate(row.vehicle_plate_number || row.noPlat || '') || 'TANPA-PLAT';
+  return `legacy|${tgl}|${plate}`;
 }
 
 function computeWarehouseReadinessSnapshot(
@@ -497,17 +497,21 @@ export function reconcileWarehouseSuratJalanDatabase(
     const mPlateKey = plateCompareKey(m.vehicle_plate_number || m.noPlat || '');
     if (!mSku || !mDocCandidates.size) continue;
 
-    const candidates = activeRegNow().filter((reg) => {
+    let candidates = activeRegNow().filter((reg) => {
       if (isRegisterLineClosed(reg)) return false;
       if (normSku(reg.sku || reg.barcode) !== mSku) return false;
       const rDocs = extractCanonicalDocCandidates(getLineSj(reg));
       if (!rDocs.some((d) => mDocCandidates.has(d))) return false;
       const rTgl = parseDate(reg.tgl) || String(reg.tgl ?? '').trim();
       if (mTgl && rTgl && dayDiffAbs(mTgl, rTgl) > 1) return false;
-      const rPlateKey = plateCompareKey(reg.vehicle_plate_number || reg.noPlat || '');
-      if (mPlateKey && rPlateKey && mPlateKey !== rPlateKey) return false;
       return true;
     });
+    if (candidates.length > 1 && mPlateKey) {
+      const byPlate = candidates.filter(
+        (reg) => plateCompareKey(reg.vehicle_plate_number || reg.noPlat || '') === mPlateKey
+      );
+      if (byPlate.length) candidates = byPlate;
+    }
 
     if (candidates.length === 1) {
       const target = candidates[0];

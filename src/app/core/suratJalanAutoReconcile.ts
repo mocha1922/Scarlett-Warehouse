@@ -517,6 +517,40 @@ export function reconcileWarehouseSuratJalanDatabase(
     if (id) regById.set(id, r);
   }
 
+  // Snapshot ALL already-closed SJs (including legacy implicitly-closed SJs where all receipts have ancanthoDone=true)
+  // so Passes 2, 3A, 3B, and 3C NEVER attach open receipts onto an already-closed SJ or reopen it.
+  const alreadyClosedSjKeys = new Set<string>();
+  const closedLineIds = new Set<string>();
+  const postP1SjPairs = new Map<string, { docKey: string; arrivalKey: string; lineIds: string[] }>();
+  for (const r of activeRegNow()) {
+    const dk = datedKey(r);
+    if (!dk) continue;
+    const ak = getArrivalKey(r);
+    const pairKey = `${ak}::${dk}`;
+    let entry = postP1SjPairs.get(pairKey);
+    if (!entry) {
+      entry = { docKey: dk, arrivalKey: ak, lineIds: [] };
+      postP1SjPairs.set(pairKey, entry);
+    }
+    const id = String(r.id ?? '').trim();
+    if (id) entry.lineIds.push(id);
+  }
+  for (const [pairKey, pair] of postP1SjPairs.entries()) {
+    const insp = inspectSuratJalanForCompletion(whData, warehouseId, pair.docKey, pair.arrivalKey);
+    if (insp?.alreadyClosed) {
+      alreadyClosedSjKeys.add(pairKey);
+      for (const lid of pair.lineIds) closedLineIds.add(lid);
+    }
+  }
+  const isRegRowEffectivelyClosed = (row: Record<string, unknown>): boolean => {
+    if (isRegisterLineClosed(row)) return true;
+    const id = String(row.id ?? '').trim();
+    if (id && closedLineIds.has(id)) return true;
+    const dk = datedKey(row);
+    const ak = getArrivalKey(row);
+    return Boolean(dk && alreadyClosedSjKeys.has(`${ak}::${dk}`));
+  };
+
   // =========================================================================
   // PASS 2: Repair Orphan `inboundLineId` Pointers (e.g. deleted & recreated SJ)
   // =========================================================================
@@ -532,7 +566,7 @@ export function reconcileWarehouseSuratJalanDatabase(
     if (!mSku || !mDocCandidates.size) continue;
 
     let candidates = activeRegNow().filter((reg) => {
-      if (isRegisterLineClosed(reg)) return false;
+      if (isRegRowEffectivelyClosed(reg)) return false;
       if (normSku(reg.sku || reg.barcode) !== mSku) return false;
       const rDocs = extractCanonicalDocCandidates(getLineSj(reg));
       if (!rDocs.some((d) => mDocCandidates.has(d))) return false;
@@ -581,7 +615,7 @@ export function reconcileWarehouseSuratJalanDatabase(
   const analysisAfterP2 = analyzeWarehouseSuratJalan(whData, warehouseId);
   const persistedReceiptIds = new Set<string>();
   for (const slot of analysisAfterP2.lineById.values()) {
-    if (isRegisterLineClosed(slot.row)) continue;
+    if (isRegRowEffectivelyClosed(slot.row)) continue;
     const slotArrId = String(slot.row.arrivalId ?? slot.row.receivingId ?? '').trim();
     for (const entry of slot.receipts) {
       const m = entry.row;
@@ -627,7 +661,7 @@ export function reconcileWarehouseSuratJalanDatabase(
   const analysisAfterP3A = analyzeWarehouseSuratJalan(whData, warehouseId);
   const openSlotsByCanonDocSku = new Map<string, typeof analysisAfterP3A.lineById extends Map<string, infer V> ? V[] : never>();
   for (const slot of analysisAfterP3A.lineById.values()) {
-    if (isRegisterLineClosed(slot.row)) continue;
+    if (isRegRowEffectivelyClosed(slot.row)) continue;
     for (const cDoc of extractCanonicalDocCandidates(slot.sjNumber)) {
       const k = JSON.stringify([cDoc, slot.skuKey]);
       const list = openSlotsByCanonDocSku.get(k) || [];
@@ -695,13 +729,15 @@ export function reconcileWarehouseSuratJalanDatabase(
   }
 
   // =========================================================================
-  // PASS 3C: Safe Same-Date Plate-Typo Recovery (Levenshtein <= 1, OR <= 2 with exact SKU qty match)
-  //          Only links when exact same date + unique open SJ carrying that SKU (never guesses!).
+  // PASS 3C: Safe Same-Date Plate-Typo Recovery (Levenshtein 1, OR 2 with exact SKU qty match)
+  //          Only links plate typos (dist >= 1) onto open, unfulfilled SJ lines (never overrides
+  //          Priority 4 exact-plate decisions, never touches already-closed SJs, never guesses!).
   // =========================================================================
   const analysisAfterP3B = analyzeWarehouseSuratJalan(whData, warehouseId);
   const openSlotsByDateSku = new Map<string, (typeof analysisAfterP3B.lineById extends Map<string, infer V> ? V : never)[]>();
   for (const slot of analysisAfterP3B.lineById.values()) {
-    if (isRegisterLineClosed(slot.row) || slot.expectedQty <= 0) continue;
+    if (isRegRowEffectivelyClosed(slot.row) || slot.expectedQty <= 0) continue;
+    if (slot.storageQty + slot.packingQty >= slot.expectedQty) continue;
     const sTgl = parseDate(slot.row.tgl) || String(slot.row.tgl ?? '').trim();
     if (!sTgl) continue;
     const k = `${sTgl}|${slot.skuKey}`;
@@ -737,7 +773,8 @@ export function reconcileWarehouseSuratJalanDatabase(
       const sPlateKey = plateCompareKey(s.row.vehicle_plate_number || s.row.noPlat || '');
       if (sPlateKey.length < 6) return false;
       const dist = plateEditDistance(mPlateKey, sPlateKey);
-      if (dist <= 1) return true;
+      if (dist < 1) return false; // Exact plate (dist === 0) is handled strictly by Priority 4
+      if (dist === 1) return true;
       // Allow dist === 2 ONLY when same vehicle prefix/suffix (e.g. B9358BXA vs B939BXA) AND exact SKU qty match
       if (dist === 2 && mPlateKey.slice(0, 3) === sPlateKey.slice(0, 3) && mPlateKey.slice(-3) === sPlateKey.slice(-3)) {
         const groupSum = groupRows.reduce((acc, r) => acc + Number(r.qty || 0), 0);
@@ -1213,6 +1250,19 @@ export function reconcileWarehouseSuratJalanDatabase(
   }
 
   const afterSnap = computeWarehouseReadinessSnapshot(whData, warehouseId);
+  if (afterSnap.closedSjs !== beforeSnap.closedSjs) {
+    throw new Error(
+      `INVARIANT VIOLATION [${warehouseId}]: jumlah SJ Selesai berubah (${beforeSnap.closedSjs} -> ${afterSnap.closedSjs}). Tidak boleh auto-DONE ataupun membuka kembali SJ yang sudah Selesai.`
+    );
+  }
+  for (const openInsp of afterSnap.openInspections) {
+    const reopenedLine = openInsp.lines.find((l) => l.lineId && closedLineIds.has(l.lineId));
+    if (reopenedLine) {
+      throw new Error(
+        `INVARIANT VIOLATION [${warehouseId}]: SJ yang sudah Selesai (${openInsp.sjNumber} / ${reopenedLine.lineId}) terbuka kembali.`
+      );
+    }
+  }
 
   return {
     warehouseId,

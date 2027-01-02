@@ -378,3 +378,151 @@ test('Pass 3B & Pass 4: Canonical typo match + Case 4.A complete Draft SJ + Case
   assert.ok(extractCanonicalDocCandidates('GOP/OUT/62362GB1F010').includes('GOP/OUT/62362'));
   assert.ok(extractCanonicalDocCandidates('SAO/PO/05972').includes('PO/05972'));
 });
+
+test('Pass 3C: Recovers 1-2 char plate typos on open unfulfilled SJs while NEVER reopening implicitly-closed SJs (ancanthoDone=true)', () => {
+  const wh: Record<string, unknown> = {
+    inboundRegister: [
+      // Open Dec 31 SJ with plate typo B 9359 BXA (stockkeeper typed B 939 BXA / B 9358 BXA)
+      {
+        id: 'reg_dec31_open',
+        arrivalId: 'legacy|2026-12-31|B 9359 BXA',
+        receivingId: 'legacy|2026-12-31|B 9359 BXA',
+        sjNumber: 'GOP/OUT/63432',
+        noDoc: 'GOP/OUT/63432',
+        poNumber: 'GOP/OUT/63432',
+        tgl: '2026-12-31',
+        supplier: 'KALIDERES',
+        vehicle_plate_number: 'B 9359 BXA',
+        noPlat: 'B 9359 BXA',
+        sku: '5000076',
+        nama: 'Velvet Rouge',
+        qty: 1200,
+      },
+      // Legacy implicitly-closed Dec 29 SJ (sjCompleted unset, but existing receipt has ancanthoDone=true!)
+      {
+        id: 'reg_dec29_closed',
+        arrivalId: 'RCV-20261229-61TG2',
+        receivingId: 'RCV-20261229-61TG2',
+        sjNumber: 'PO/06353',
+        noDoc: 'PO/06353',
+        poNumber: 'PO/06353',
+        tgl: '2026-12-29',
+        supplier: 'SINAR ALFA OMEGA',
+        vehicle_plate_number: 'B 9271 CCJ',
+        noPlat: 'B 9271 CCJ',
+        sku: '5000076',
+        nama: 'Velvet Rouge',
+        qty: 500,
+      },
+    ],
+    masuk: [
+      // Plate typo receipts for Dec 31 open SJ
+      {
+        id: 'm_dec31_typo1',
+        noDoc: '',
+        tgl: '2026-12-31',
+        vehicle_plate_number: 'B 939 BXA',
+        sku: '5000076',
+        nama: 'Velvet Rouge',
+        lok: 'GB1A01',
+        qty: 700,
+        by: 'Stockkeeper',
+        ancanthoDone: false,
+      },
+      {
+        id: 'm_dec31_typo2',
+        noDoc: '',
+        tgl: '2026-12-31',
+        vehicle_plate_number: 'B 9358 BXA',
+        sku: '5000076',
+        nama: 'Velvet Rouge',
+        lok: 'GB1A02',
+        qty: 500,
+        by: 'Stockkeeper',
+        ancanthoDone: false,
+      },
+      // Already-done receipt closing PO/06353 implicitly
+      {
+        id: 'm_dec29_done',
+        inboundLineId: 'reg_dec29_closed',
+        arrivalId: 'RCV-20261229-61TG2',
+        noDoc: 'PO/06353',
+        tgl: '2026-12-29',
+        vehicle_plate_number: 'B 9271 CCJ',
+        sku: '5000076',
+        nama: 'Velvet Rouge',
+        lok: 'GB1B01',
+        qty: 500,
+        by: 'Stockkeeper',
+        ancanthoDone: true,
+      },
+      // Unrelated open receipt on Dec 29 with same plate B 9271 CCJ (or 1-char typo) -> MUST NOT touch closed PO/06353!
+      {
+        id: 'm_dec29_unrelated_same_plate',
+        noDoc: '',
+        tgl: '2026-12-29',
+        vehicle_plate_number: 'B 9271 CCJ',
+        sku: '5000076',
+        nama: 'Velvet Rouge',
+        lok: 'GB1B02',
+        qty: 300,
+        by: 'Stockkeeper',
+        ancanthoDone: false,
+      },
+      {
+        id: 'm_dec29_unrelated_typo',
+        noDoc: '',
+        tgl: '2026-12-29',
+        vehicle_plate_number: 'B 9272 CCJ',
+        sku: '5000076',
+        nama: 'Velvet Rouge',
+        lok: 'GB1B03',
+        qty: 200,
+        by: 'Stockkeeper',
+        ancanthoDone: false,
+      },
+    ],
+  };
+
+  const res = reconcileWarehouseSuratJalanDatabase(wh, 'g_mx9u03fg', {
+    ...OPTS,
+    autoCreateDrafts: false,
+  });
+
+  // Closed SJ count MUST remain 1 (never reopened!)
+  assert.equal(res.before.closedSjs, 1);
+  assert.equal(res.after.closedSjs, 1);
+
+  // legacy|... ID on Dec 31 SJ MUST be normalized to RCV-20261231-XXXXX
+  const regOpen = (wh.inboundRegister as any[]).find((r) => r.id === 'reg_dec31_open');
+  assert.ok(String(regOpen.arrivalId).startsWith('RCV-20261231-'));
+  assert.equal(String(regOpen.arrivalId).startsWith('legacy|'), false);
+
+  // Both Dec 31 plate-typo receipts MUST link to reg_dec31_open (total 1200 -> SIAP_DONE)
+  assert.equal(res.mutations.plateAutoLinks, 2);
+  const inspOpen = inspectSuratJalanForCompletion(
+    wh,
+    'g_mx9u03fg',
+    datedKey(regOpen),
+    regOpen.arrivalId
+  );
+  assert.ok(inspOpen);
+  assert.equal(inspOpen.qtyAktual, 1200);
+  assert.equal(inspOpen.readinessCategory, 'SIAP_DONE');
+  assert.equal(inspOpen.alreadyClosed, false);
+
+  // Closed PO/06353 MUST remain closed & untouched; unrelated Dec 29 receipts MUST remain unlinked
+  const inspClosed = inspectSuratJalanForCompletion(
+    wh,
+    'g_mx9u03fg',
+    datedKey({ noDoc: 'PO/06353', tgl: '2026-12-29' }),
+    'RCV-20261229-61TG2'
+  );
+  assert.ok(inspClosed);
+  assert.equal(inspClosed.alreadyClosed, true);
+  assert.equal(inspClosed.qtyAktual, 500);
+  const mSame = (wh.masuk as any[]).find((r) => r.id === 'm_dec29_unrelated_same_plate');
+  const mTypo = (wh.masuk as any[]).find((r) => r.id === 'm_dec29_unrelated_typo');
+  assert.equal(mSame.inboundLineId, undefined);
+  assert.equal(mTypo.inboundLineId, undefined);
+});

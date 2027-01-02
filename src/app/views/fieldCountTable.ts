@@ -1,3 +1,4 @@
+import { floorSelect, onFloor } from '../core/gp1Floor.ts';
 import { filterActiveRecords, formatWibDateTime, getCurrentActorName, recordAuditEvent, stampCreateMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { buildCycleCountCSV, downloadCSVFile } from '../core/cycleCountEngine.ts';
 import { cycleLineKey, cycleLocationStock } from '../core/cycleLocationStock.ts';
@@ -8,6 +9,7 @@ import { esc, fmtNum, normBarcode, normLoc, normSku, parseExpDate, todayISO, uid
 
 type Line = {lok:string; sku:string; barcode:string; nama:string; qty:number; stokFisik?:number|null; exp?:string};
 type Draft = {line:Line; value:string; original:number|null; exp:string; originalExp:string|undefined};
+let countFloor = '';
 const pending = new Map<string, Map<string, Draft>>();
 
 function previousExpiries(data, throughDate: string) {
@@ -66,7 +68,7 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
   }
   const section = document.createElement('section');
   section.className = 'card';
-  section.innerHTML = '<div class="toolbar"><h2>Stok per lokasi</h2><input class="input" type="search" id="cc-find-stock" placeholder="Cari lokasi, SKU, barcode, atau barang">' +
+  section.innerHTML = '<div class="toolbar"><h2>Stok per lokasi</h2>' + (wh === 'gp1' ? floorSelect(countFloor) : '') + '<input class="input" type="search" id="cc-find-stock" placeholder="Cari lokasi, SKU, barcode, atau barang">' +
     (open ? '<button class="btn btn-primary" id="cc-save-grid">Simpan hitungan</button>' : '') +
     (session && !unsaved && !blind ? '<button class="btn" id="cc-grid-csv">Download CSV</button>' : '') + '</div>' +
     (!session ? '<p>Stok tersedia di bawah. Untuk menyimpan hitungan, Super Admin perlu membuka sesi.</p>' : '') +
@@ -96,10 +98,20 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     }).join('') + (!sorted.length ? '<tr><td colspan="7">Belum ada stok di lokasi untuk ditampilkan.</td></tr>' : '') + '</tbody></table></div>';
   root.appendChild(section);
   const find = section.querySelector<HTMLInputElement>('#cc-find-stock')!;
-  find.oninput = () => section.querySelectorAll<HTMLElement>('tr[data-line]').forEach(tr=>{
-    const l=sorted[Number(tr.dataset.line)];
-    tr.hidden = ![l.lok,l.sku,l.barcode,l.nama].join(' ').toUpperCase().includes(find.value.trim().toUpperCase());
-  });
+  const picker = section.querySelector<HTMLSelectElement>('[data-gp1-floor]');
+  const applyFilters = () => {
+    const query = find.value.trim().toUpperCase();
+    section.querySelectorAll<HTMLElement>('tr[data-line]').forEach(tr=>{
+      const l=sorted[Number(tr.dataset.line)];
+      tr.hidden = !onFloor(l.lok, picker?.value || '') ||
+        ![l.lok,l.sku,l.barcode,l.nama].join(' ').toUpperCase().includes(query);
+    });
+  };
+  find.oninput = applyFilters;
+  if (picker) {
+    picker.onchange = () => { countFloor = picker.value; applyFilters(); };
+    applyFilters();
+  }
   section.querySelector('#cc-grid-csv')?.addEventListener('click',()=>downloadCSVFile('cycle-count-'+session.tgl+'.csv',buildCycleCountCSV(session,data.cycleCounts,getWhMeta(wh).nama)));
   section.addEventListener('input',event=>{
     const input = event.target as HTMLInputElement;
@@ -191,14 +203,18 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     };
   });
   section.querySelector('#cc-save-grid')?.addEventListener('click',()=>{
-    if (!drafts.size) {showToast('Belum ada hitungan baru','info');return;}
+    const toSave = new Map<string,Draft>();
+    drafts.forEach((draft: Draft, key: string) => {
+      if (onFloor(draft.line.lok, picker?.value || '')) toSave.set(key, draft);
+    });
+    if (!toSave.size) {showToast('Belum ada hitungan baru','info');return;}
     const fresh=curData(), target=filterActiveRecords(fresh.cycleCounts).find(s=>s.id===session.id) || (unsaved ? {...session,items:[]} : null);
     if (wh!==appState.W.cur || !target || target.status==='SELESAI') {showToast('Sesi sudah berubah','warn');return;}
     if (!target.tgl || (fresh.cutoff && target.tgl < fresh.cutoff)) {
       showToast('Tanggal DCC di luar periode stok aktif. Hitungan belum disimpan.','warn'); return;
     }
     const live=cycleLocationStock(fresh,target.tgl === todayISO() ? undefined : target.tgl), items=new Map(filterActiveRecords(target.items).map(r=>[cycleLineKey(r),r]));
-    for (const [key,{line,value,original,originalExp,exp}] of drafts) {
+    for (const [key,{line,value,original,originalExp,exp}] of toSave) {
       const item=items.get(key);
       if (value !== '' && (!Number.isSafeInteger(Number(value)) || Number(value)<0)) {showToast('Qty Actual harus bilangan bulat 0 atau lebih','warn');return;}
       if (exp && parseExpDate(exp) !== exp) { showToast('Tanggal EXP tidak valid.','warn'); return; }
@@ -210,7 +226,7 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
     }
     const actor=getCurrentActorName(appState.W.user);
     let adjustments = 0;
-    for (const [key,{line,value,exp}] of drafts) {
+    for (const [key,{line,value,exp}] of toSave) {
       let item=items.get(key);
       if (!item) {
         item=stampCreateMetadata({id:uid(),lok:line.lok,sku:line.sku,barcode:line.barcode,nama:line.nama,stokWms:line.qty,assignedTo:'Semua Petugas',selisihSebelumnya:null,catatan:''},{actor});
@@ -241,8 +257,8 @@ export function renderFieldCountTable(root, data, session, stock: Map<string, Li
       }
     }
     stampUpdateMetadata(target,target,{actor});
-    recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'COUNT',entityId:target.id,entityLabel:target.tgl,actor,summary:'Hitung fisik '+drafts.size+' baris per lokasi'});
+    recordAuditEvent(fresh,{module:'CYCLE_COUNT',action:'COUNT',entityId:target.id,entityLabel:target.tgl,actor,summary:'Hitung fisik '+toSave.size+' baris per lokasi'});
     if (unsaved && !fresh.cycleCounts?.some(s=>s.id===target.id)) (fresh.cycleCounts ||= []).unshift(target);
-    writeWarehouseData(wh,fresh); drafts.clear(); renderApp(); showToast('Hitungan tersimpan · '+adjustments+' adjustment DCC','ok');
+    writeWarehouseData(wh,fresh); toSave.forEach((_, key) => drafts.delete(key)); renderApp(); showToast('Hitungan tersimpan · '+adjustments+' adjustment DCC','ok');
   });
 }

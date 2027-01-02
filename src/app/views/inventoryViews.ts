@@ -1,3 +1,4 @@
+import { floorSelect, onFloor } from '../core/gp1Floor.ts';
 import { filterActiveRecords, getCurrentActorName, recordAuditEvent, stampCreateMetadata } from '../core/auditTimestamp.ts';
 import { computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
 import { isWarehouseHydrated, readWarehouseData, writeWarehouseData } from '../core/warehouseRegistry.ts';
@@ -426,7 +427,14 @@ function removeActiveStock(warehouse: string, selected: any) {
   showToast('Koreksi stok dikirim untuk sinkronisasi.', 'ok');
 }
 
+let stockFloor = '';
 export function renderStok(root, d, an) {
+  const gp1 = appState.W.cur === 'gp1';
+  const floor = gp1 ? stockFloor : '';
+  const useRemoteStock = () => !floor && !(gp1 && stockFloor) && canUseServerStockEndpoints();
+  if (floor) {
+    an = { ...an, rows: an.rows.filter(r => onFloor(r.lok, floor)) };
+  }
   var canViewStockHistory = getEffectiveRole() !== 'stockkeeper';
   var activeViewTab = appState.stokViewTab === 'sku' ? 'sku' : 'lokasi';
 
@@ -441,12 +449,12 @@ export function renderStok(root, d, an) {
   var viewSwitcherHtml = '<div class="seg-group" role="tablist" aria-label="Tampilan Stock Aktif">' +
     '<button type="button" class="seg-btn' + (activeViewTab === 'lokasi' ? ' active' : '') + '" data-stok-view="lokasi">Stok Per Lokasi</button>' +
     '<button type="button" class="seg-btn' + (activeViewTab === 'sku' ? ' active' : '') + '" data-stok-view="sku">ALL STOCK PER SKU</button>' +
-    expiryButton + '</div>';
+    expiryButton + '</div>' + (gp1 ? floorSelect(floor) : '');
 
   var html = pageHeaderHtml(
     canViewStockHistory ? 'Stok Gudang' : 'Stok Aktif',
     activeViewTab === 'sku'
-      ? 'Akumulasi total stok per SKU dari seluruh lokasi penyimpanan gudang aktif.'
+      ? (floor ? 'Total stok per SKU di ' + floor + '.' : 'Akumulasi total stok per SKU dari seluruh lokasi penyimpanan gudang aktif.')
       : 'Posisi stok terkini per lokasi dan SKU (' + (d.mode === 'all' ? 'Snapshot ALL STOCK + baru' : 'Mutasi sejak ' + d.cutoff) + ').',
     viewSwitcherHtml
   );
@@ -482,13 +490,19 @@ export function renderStok(root, d, an) {
     return;
   }
   function wireExpiryButton() {
+    const picker = root.querySelector('[data-gp1-floor]') as HTMLSelectElement | null;
+    if (picker) picker.onchange = () => {
+      stockFloor = picker.value;
+      appState.stokPage = appState.stokSkuPage = 1;
+      renderApp();
+    };
     byId('stock-expiry-open').onclick = () => { showStockExpiry = true; renderApp(); };
   }
 
   try {
     if (activeViewTab === 'sku') {
       var widSku = appState.W.cur || 'gp1';
-      var useServerSku = canUseServerStockEndpoints();
+      var useServerSku = useRemoteStock();
       var skuQueryKey = function () {
         return [
           widSku,
@@ -645,7 +659,7 @@ export function renderStok(root, d, an) {
       };
 
       var fetchServerSkuPage = async function () {
-        if (!canUseServerStockEndpoints() || appState.currentTab !== 'stok' || appState.stokViewTab !== 'sku') return;
+        if (!useRemoteStock() || appState.currentTab !== 'stok' || appState.stokViewTab !== 'sku') return;
         var reqKey = skuQueryKey();
         var cached = allStockSkuClientCache.get(reqKey);
         if (cached) {
@@ -673,7 +687,7 @@ export function renderStok(root, d, an) {
             fields: ALL_STOCK_SKU_SELECTIVE_FIELDS
           }, appState.appAuthToken || null);
           setBoundedCache(allStockSkuClientCache, reqKey, res);
-          if (reqKey !== skuQueryKey() || appState.currentTab !== 'stok' || appState.stokViewTab !== 'sku') return;
+          if ((gp1 && stockFloor) || reqKey !== skuQueryKey() || appState.currentTab !== 'stok' || appState.stokViewTab !== 'sku') return;
           appState.stokSkuPage = Number(res.page || 1);
           var startN = res.totalItems === 0 ? 0 : (res.page - 1) * res.limit + 1;
           var endN = Math.min(res.page * res.limit, res.totalItems);
@@ -691,7 +705,7 @@ export function renderStok(root, d, an) {
       };
 
       var updateSkuTableInPlace = function () {
-        if (canUseServerStockEndpoints()) {
+        if (useRemoteStock()) {
           var reqKey = skuQueryKey();
           if (allStockSkuClientCache.has(reqKey)) {
             void fetchServerSkuPage();
@@ -703,7 +717,7 @@ export function renderStok(root, d, an) {
         var paged = buildPaginationSlice(latestFiltered, appState.stokSkuPage, appState.stokPageSize);
         appState.stokSkuPage = paged.currentPage;
         paintSkuViewData(paged.pageItems, paged, latestTotal);
-        if (canUseServerStockEndpoints()) void fetchServerSkuPage();
+        if (useRemoteStock()) void fetchServerSkuPage();
       };
 
       var debouncedSkuSearch = debounceFn(function () {
@@ -740,7 +754,7 @@ export function renderStok(root, d, an) {
         var gKey = btn.getAttribute('data-sku-breakdown-key') || '';
         var item = skuMapByKey[gKey];
         if (!item) return;
-        if (!Array.isArray(item.locations) && canUseServerStockEndpoints()) {
+        if (!Array.isArray(item.locations) && useRemoteStock()) {
           try {
             var detailRes = await window.__sgpCloud.warehouse.getAllStockSku({
               warehouseId: widSku,
@@ -826,7 +840,7 @@ export function renderStok(root, d, an) {
 
     // === TAB DEFAULT: STOK PER LOKASI ===
     var widLok = appState.W.cur || 'gp1';
-    var useServerLok = canUseServerStockEndpoints() && !isWarehouseHydrated(widLok);
+    var useServerLok = useRemoteStock() && !isWarehouseHydrated(widLok);
     var lokQueryKey = function () {
       return [
         widLok,
@@ -985,7 +999,7 @@ export function renderStok(root, d, an) {
     };
 
     var fetchServerStokPage = async function () {
-      if (!canUseServerStockEndpoints() || appState.currentTab !== 'stok' || appState.stokViewTab !== 'lokasi') return;
+      if (!useRemoteStock() || appState.currentTab !== 'stok' || appState.stokViewTab !== 'lokasi') return;
       var reqKey = lokQueryKey();
       var cached = stokActiveClientCache.get(reqKey);
       if (cached) {
@@ -1012,7 +1026,7 @@ export function renderStok(root, d, an) {
           fields: STOCK_ACTIVE_SELECTIVE_FIELDS
         }, appState.appAuthToken || null);
         setBoundedCache(stokActiveClientCache, reqKey, res);
-        if (reqKey !== lokQueryKey() || appState.currentTab !== 'stok' || appState.stokViewTab !== 'lokasi') return;
+        if ((gp1 && stockFloor) || reqKey !== lokQueryKey() || appState.currentTab !== 'stok' || appState.stokViewTab !== 'lokasi') return;
         appState.stokPage = Number(res.page || 1);
         var startN = res.totalItems === 0 ? 0 : (res.page - 1) * res.limit + 1;
         var endN = Math.min(res.page * res.limit, res.totalItems);
@@ -1046,7 +1060,7 @@ export function renderStok(root, d, an) {
     };
 
     var updateStokTableInPlace = function () {
-      if (canUseServerStockEndpoints()) {
+      if (useRemoteStock()) {
         var reqKey = lokQueryKey();
         if (stokActiveClientCache.has(reqKey)) {
           void fetchServerStokPage();
@@ -1058,7 +1072,7 @@ export function renderStok(root, d, an) {
       var paged = buildPaginationSlice(rows, appState.stokPage, appState.stokPageSize);
       appState.stokPage = paged.currentPage;
       paintStokViewData(paged.pageItems, paged, totalShownQty);
-      if (canUseServerStockEndpoints()) void fetchServerStokPage();
+      if (useRemoteStock()) void fetchServerStokPage();
     };
 
     var debouncedStokSearch = debounceFn(function () {

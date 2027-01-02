@@ -78,6 +78,6 @@ test('Reusable internal UI components and Surat Jalan inline inputs exist', () =
   const sjSrc = readFileSync(join(REPO_ROOT, 'src/app/views/suratJalanDocuments.ts'), 'utf8');
   assert.match(sjSrc, /data-pack-input=/, 'GP1 Packingan must use direct inline input');
   assert.match(sjSrc, /data-pack-save=/, 'GP1 Packingan must use inline Simpan button');
-  assert.match(sjSrc, /Catatan Investigasi SKU/, 'Investigation note must use internal inline form');
+  assert.match(sjSrc, /openInlineFormPanel\(/, 'Surat Jalan forms must use internal inline form panel');
   assert.match(sjSrc, /data-link-note/, 'Hubungkan ke SJ must include inline investigation note textarea');
 });

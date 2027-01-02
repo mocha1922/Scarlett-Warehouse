@@ -1,9 +1,14 @@
 import { datedKey, documentNumber } from './documentDates.js';
+import { getAllSuppliers, normalizeSupplierName } from './suratJalan.js';
 import {
   analyzeWarehouseSuratJalan,
   inspectSuratJalanForCompletion,
   type SuratJalanCompletionInspection,
 } from './suratJalanCompletion.js';
+import {
+  validateVehicleArrivalDraft,
+  type VehicleArrivalDraftInput,
+} from './vehicleArrival.js';
 import { normBarcode, normSku, parseDate } from '../utils/format.js';
 
 export interface SjLineHistoryRecord {
@@ -1061,6 +1066,532 @@ export function executeDeleteSuratJalanLine(
     remainingLinesInSj,
     reason: cleanReason,
     inspection: inspAfter,
+    stockChanged: false,
+    newReceiptsCreated: 0,
+  };
+}
+
+export interface SaveVehicleArrivalOptions {
+  editingArrivalKey?: string;
+  lockedSjNumbers?: string[];
+  draft: VehicleArrivalDraftInput;
+  actorName: string;
+  actorEmail: string;
+  actorRole: 'admin' | 'super_admin';
+  idempotencyKey: string;
+  nowWib: string;
+  nowMs: number;
+}
+
+export type SaveVehicleArrivalResult =
+  | {
+      ok: true;
+      idempotentReplay?: boolean;
+      warehouseId: string;
+      arrivalId: string;
+      receivingId: string;
+      isEditing: boolean;
+      sjCount: number;
+      poCount: number;
+      lineCount: number;
+      totalQty: number;
+      stockChanged: false;
+      newReceiptsCreated: 0;
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+    };
+
+/**
+ * Atomic Create or Update Vehicle Arrival (3-step wizard Save).
+ * Guarantees clean RCV-YYYYMMDD-XXXXX IDs, preserves locked SJs, never mutates stock.
+ */
+export function executeSaveVehicleArrival(
+  whData: Record<string, unknown>,
+  warehouseId: string,
+  opts: SaveVehicleArrivalOptions
+): SaveVehicleArrivalResult {
+  const existingLogs = Array.isArray(whData.auditLogs) ? whData.auditLogs : [];
+  const replay = existingLogs.find(
+    (entry) =>
+      isObj(entry) &&
+      (entry.action === 'CREATE_VEHICLE_ARRIVAL' || entry.action === 'UPDATE_VEHICLE_ARRIVAL') &&
+      isObj(entry.after) &&
+      entry.after.idempotencyKey === opts.idempotencyKey
+  );
+  if (isObj(replay) && isObj(replay.after)) {
+    const a = replay.after;
+    return {
+      ok: true,
+      idempotentReplay: true,
+      warehouseId,
+      arrivalId: String(a.arrivalId || a.receivingId || ''),
+      receivingId: String(a.receivingId || a.arrivalId || ''),
+      isEditing: replay.action === 'UPDATE_VEHICLE_ARRIVAL',
+      sjCount: Number(a.sjCount || 0),
+      poCount: Number(a.poCount || 0),
+      lineCount: Number(a.lineCount || 0),
+      totalQty: Number(a.totalQty || 0),
+      stockChanged: false,
+      newReceiptsCreated: 0,
+    };
+  }
+
+  if (!Array.isArray(whData.inboundRegister)) whData.inboundRegister = [];
+  if (!Array.isArray(whData.master)) whData.master = [];
+  if (!Array.isArray(whData.masuk)) whData.masuk = [];
+
+  const editKey = String(opts.editingArrivalKey || '').trim();
+  const isEditing = Boolean(editKey);
+  const lockedSet = new Set((opts.lockedSjNumbers || []).map((s) => normRef(s)).filter(Boolean));
+  const actorName = String(opts.actorName || opts.draft.adminName || opts.actorEmail || 'Admin').trim().slice(0, 120);
+  const actorEmail = String(opts.actorEmail || '').trim().slice(0, 160);
+
+  const cleanDraft: VehicleArrivalDraftInput = {
+    ...opts.draft,
+    adminName: actorName,
+    arrivalId: isEditing && !editKey.startsWith('legacy|') ? opts.draft.arrivalId || editKey : undefined,
+    receivingId:
+      opts.draft.receivingId && !String(opts.draft.receivingId).startsWith('legacy|')
+        ? opts.draft.receivingId
+        : undefined,
+    arrivalTime: opts.draft.arrivalTime || `${opts.nowWib} WIB`,
+  };
+
+  const res = validateVehicleArrivalDraft(
+    cleanDraft,
+    whData.master as any[],
+    whData.inboundRegister as any[],
+    whData.masuk as any[]
+  );
+  if (res.ok === false) {
+    return { ok: false, status: 400, error: res.error };
+  }
+
+  if (isEditing && lockedSet.size > 0) {
+    const collision = res.records.find((r) => lockedSet.has(normRef(r.sjNumber || r.noDoc)));
+    if (collision) {
+      return {
+        ok: false,
+        status: 409,
+        error: `No. SJ "${collision.sjNumber || collision.noDoc}" sudah Selesai dan terkunci.`,
+      };
+    }
+  }
+
+  const baseline = captureStockBaseline(whData);
+  const regArr = whData.inboundRegister as Record<string, unknown>[];
+
+  if (isEditing) {
+    const nextById = new Map(res.records.map((r) => [r.id, r]));
+    const placedIds = new Set<string>();
+    for (let i = 0; i < regArr.length; i++) {
+      const row = regArr[i];
+      if (!isObj(row) || row.deleted_at || getArrivalKey(row) !== editKey) continue;
+      const rowSj = normRef(row.sjNumber || row.noDoc || row.po_delivery_number);
+      if (lockedSet.has(rowSj) || isRegisterLineClosed(row)) {
+        if (!row.arrivalId || String(row.arrivalId).startsWith('legacy|')) {
+          row.arrivalId = res.arrivalId;
+          row.receivingId = res.arrivalId;
+        }
+        continue;
+      }
+      const rid = String(row.id || '');
+      if (nextById.has(rid)) {
+        const updatedRec = nextById.get(rid)! as unknown as Record<string, unknown>;
+        if (Array.isArray(row.lineHistory)) updatedRec.lineHistory = row.lineHistory;
+        regArr[i] = updatedRec;
+        placedIds.add(rid);
+      } else {
+        row.deleted_at = opts.nowWib;
+        row.deleted_by = actorName;
+        row.updated_at = opts.nowWib;
+        row.updated_by = actorName;
+      }
+    }
+    for (const rec of res.records) {
+      if (!placedIds.has(rec.id)) regArr.push(rec as unknown as Record<string, unknown>);
+    }
+  } else {
+    for (const rec of res.records) {
+      regArr.push(rec as unknown as Record<string, unknown>);
+    }
+  }
+
+  if (!Array.isArray(whData.suppliers)) whData.suppliers = [];
+  const existingSups = new Set(getAllSuppliers(whData));
+  for (const rec of res.records) {
+    const sn = normalizeSupplierName(rec.supplier);
+    if (sn && !existingSups.has(sn)) {
+      (whData.suppliers as string[]).push(sn);
+      existingSups.add(sn);
+    }
+  }
+
+  assertStockUnchanged(whData, baseline, isEditing ? 'Perbarui Kedatangan SJ' : 'Buat Kedatangan SJ');
+
+  if (!Array.isArray(whData.auditLogs)) whData.auditLogs = [];
+  (whData.auditLogs as unknown[]).push({
+    id: `aud_arr_${opts.nowMs}_${stableShortHash(res.arrivalId)}`,
+    module: 'SURAT_JALAN',
+    action: isEditing ? 'UPDATE_VEHICLE_ARRIVAL' : 'CREATE_VEHICLE_ARRIVAL',
+    entity_id: res.arrivalId,
+    entity_label: `${res.arrivalId} · ${normPlate(cleanDraft.vehiclePlate)}`,
+    actor: actorName,
+    actor_email: actorEmail,
+    actor_role: opts.actorRole,
+    timestamp_wib: opts.nowWib,
+    created_at: opts.nowWib,
+    summary: `${isEditing ? 'Perbarui' : 'Catat'} kedatangan ${res.arrivalId} (${normPlate(cleanDraft.vehiclePlate)}: ${res.summary.sjCount} SJ, ${res.summary.poCount} PO, ${res.summary.totalQty} PCS)`,
+    after: {
+      idempotencyKey: opts.idempotencyKey,
+      arrivalId: res.arrivalId,
+      receivingId: res.arrivalId,
+      plate: normPlate(cleanDraft.vehiclePlate),
+      ...res.summary,
+      stockChanged: false,
+      newReceiptsCreated: 0,
+    },
+  });
+
+  return {
+    ok: true,
+    warehouseId,
+    arrivalId: res.arrivalId,
+    receivingId: res.arrivalId,
+    isEditing,
+    sjCount: res.summary.sjCount,
+    poCount: res.summary.poCount,
+    lineCount: res.summary.lineCount,
+    totalQty: res.summary.totalQty,
+    stockChanged: false,
+    newReceiptsCreated: 0,
+  };
+}
+
+export interface DeleteVehicleArrivalOptions {
+  arrivalKey: string;
+  reason?: string;
+  actorName: string;
+  actorEmail: string;
+  actorRole: 'admin' | 'super_admin';
+  idempotencyKey: string;
+  nowWib: string;
+  nowMs: number;
+}
+
+export type DeleteVehicleArrivalResult =
+  | {
+      ok: true;
+      idempotentReplay?: boolean;
+      warehouseId: string;
+      arrivalKey: string;
+      deletedLinesCount: number;
+      unlinkedReceiptIds: string[];
+      unlinkedQty: number;
+      stockChanged: false;
+      newReceiptsCreated: 0;
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+    };
+
+/**
+ * Atomic Soft-Delete of an open Vehicle Arrival.
+ * Rejects if any SJ is Selesai or has GP1 Packingan; cleanly unlinks non-done Barang Masuk
+ * back to "Barang Masuk Tanpa SJ" without ever altering stock.
+ */
+export function executeDeleteVehicleArrival(
+  whData: Record<string, unknown>,
+  warehouseId: string,
+  opts: DeleteVehicleArrivalOptions
+): DeleteVehicleArrivalResult {
+  const existingLogs = Array.isArray(whData.auditLogs) ? whData.auditLogs : [];
+  const replay = existingLogs.find(
+    (entry) =>
+      isObj(entry) &&
+      entry.action === 'SOFT_DELETE_VEHICLE_ARRIVAL' &&
+      isObj(entry.after) &&
+      entry.after.idempotencyKey === opts.idempotencyKey
+  );
+  if (isObj(replay) && isObj(replay.after)) {
+    const a = replay.after;
+    return {
+      ok: true,
+      idempotentReplay: true,
+      warehouseId,
+      arrivalKey: String(a.arrivalKey || opts.arrivalKey),
+      deletedLinesCount: Number(a.deletedLinesCount || 0),
+      unlinkedReceiptIds: Array.isArray(a.unlinkedReceiptIds) ? a.unlinkedReceiptIds.map(String) : [],
+      unlinkedQty: Number(a.unlinkedQty || 0),
+      stockChanged: false,
+      newReceiptsCreated: 0,
+    };
+  }
+
+  const activeReg = (Array.isArray(whData.inboundRegister) ? whData.inboundRegister : []).filter(
+    (r): r is Record<string, unknown> => isObj(r) && !r.deleted_at
+  );
+  const targets = activeReg.filter((r) => getArrivalKey(r) === opts.arrivalKey);
+  if (!targets.length) {
+    return { ok: false, status: 404, error: 'Kedatangan Surat Jalan tidak ditemukan atau sudah dihapus.' };
+  }
+  if (targets.some(isRegisterLineClosed)) {
+    return { ok: false, status: 409, error: 'Kedatangan ini memiliki Surat Jalan yang sudah Selesai dan terkunci.' };
+  }
+  if (targets.some((r) => isObj(r.gp1Packing) && Number(r.gp1Packing.qty || 0) > 0)) {
+    return { ok: false, status: 409, error: 'Hapus data Packingan GP1 terlebih dahulu sebelum menghapus kedatangan ini.' };
+  }
+
+  const analysis = analyzeWarehouseSuratJalan(whData, warehouseId);
+  const targetLineIds = new Set(targets.map((r) => String(r.id || '')).filter(Boolean));
+  const sjSet = new Set(targets.map((r) => getLineSj(r)).filter(Boolean));
+  const poSet = new Set(targets.map((r) => getLinePo(r)).filter(Boolean));
+
+  const activeMasuk = (Array.isArray(whData.masuk) ? whData.masuk : []).filter(
+    (r): r is Record<string, unknown> => isObj(r) && !r.deleted_at
+  );
+  const candidateIds = new Set<string>();
+  for (const lid of targetLineIds) {
+    const slot = analysis.lineById.get(lid);
+    if (slot) {
+      for (const e of slot.receipts) {
+        if (isReceiptDone(e.row)) {
+          return { ok: false, status: 409, error: 'Kedatangan ini sudah memiliki transaksi Barang Masuk yang berstatus Selesai/Terkunci.' };
+        }
+        const rid = String(e.row.id || '');
+        if (rid) candidateIds.add(rid);
+      }
+    }
+  }
+  for (const m of activeMasuk) {
+    const mLine = String(m.inboundLineId || '').trim();
+    const mArr = String(m.arrivalId || m.receivingId || '').trim();
+    if ((mLine && targetLineIds.has(mLine)) || (mArr && mArr === opts.arrivalKey)) {
+      if (isReceiptDone(m)) {
+        return { ok: false, status: 409, error: 'Kedatangan ini sudah memiliki transaksi Barang Masuk yang berstatus Selesai/Terkunci.' };
+      }
+      const rid = String(m.id || '');
+      if (rid) candidateIds.add(rid);
+    }
+  }
+
+  const baseline = captureStockBaseline(whData);
+  const actorName = String(opts.actorName || opts.actorEmail || 'Admin').trim().slice(0, 120);
+  const actorEmail = String(opts.actorEmail || '').trim().slice(0, 160);
+  const cleanReason = String(opts.reason || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+  const plateLabel = normPlate(targets[0].vehicle_plate_number || targets[0].noPlat || '');
+
+  for (const row of targets) {
+    row.deleted_at = opts.nowWib;
+    row.deleted_by = actorName;
+    row.updated_at = opts.nowWib;
+    row.updated_by = actorName;
+  }
+
+  const unlinkedIds: string[] = [];
+  let unlinkedQty = 0;
+  for (const m of activeMasuk) {
+    const rid = String(m.id || '');
+    if (!rid || !candidateIds.has(rid)) continue;
+    delete m.inboundLineId;
+    delete m.arrivalId;
+    delete m.receivingId;
+    if (sjSet.has(normRef(m.sjNumber))) delete m.sjNumber;
+    if (sjSet.has(documentNumber(m))) m.noDoc = '';
+    if (poSet.has(normRef(m.poNumber))) delete m.poNumber;
+    if (poSet.has(normRef(m.po_delivery_number))) delete m.po_delivery_number;
+    m.reconciliationStatus = 'unlinked';
+    delete m.reconciliationNote;
+    m.updated_at = opts.nowWib;
+    m.updated_by = actorName;
+    unlinkedIds.push(rid);
+    unlinkedQty += Number(m.qty || 0);
+  }
+
+  assertStockUnchanged(whData, baseline, 'Hapus Kedatangan SJ');
+
+  if (!Array.isArray(whData.auditLogs)) whData.auditLogs = [];
+  (whData.auditLogs as unknown[]).push({
+    id: `aud_delarr_${opts.nowMs}_${stableShortHash(opts.arrivalKey)}`,
+    module: 'SURAT_JALAN',
+    action: 'SOFT_DELETE_VEHICLE_ARRIVAL',
+    entity_id: opts.arrivalKey,
+    entity_label: `${opts.arrivalKey}${plateLabel ? ' · ' + plateLabel : ''}`,
+    actor: actorName,
+    actor_email: actorEmail,
+    actor_role: opts.actorRole,
+    timestamp_wib: opts.nowWib,
+    created_at: opts.nowWib,
+    summary:
+      `Hapus kedatangan ${opts.arrivalKey} (${targets.length} baris SJ)` +
+      (unlinkedIds.length > 0 ? ` · ${unlinkedIds.length} Barang Masuk (${unlinkedQty} PCS) dikembalikan ke Tanpa SJ` : '') +
+      (cleanReason ? ` · Alasan: ${cleanReason}` : ''),
+    after: {
+      idempotencyKey: opts.idempotencyKey,
+      arrivalKey: opts.arrivalKey,
+      deletedLinesCount: targets.length,
+      unlinkedReceiptIds: unlinkedIds,
+      unlinkedQty,
+      reason: cleanReason,
+      stockChanged: false,
+      newReceiptsCreated: 0,
+    },
+  });
+
+  return {
+    ok: true,
+    warehouseId,
+    arrivalKey: opts.arrivalKey,
+    deletedLinesCount: targets.length,
+    unlinkedReceiptIds: unlinkedIds,
+    unlinkedQty,
+    stockChanged: false,
+    newReceiptsCreated: 0,
+  };
+}
+
+export interface SaveGp1PackingOptions {
+  lineId: string;
+  qty: number; // 0 = remove packing
+  actorName: string;
+  actorEmail: string;
+  actorRole: 'admin' | 'super_admin';
+  idempotencyKey: string;
+  nowWib: string;
+  nowMs: number;
+}
+
+export type SaveGp1PackingResult =
+  | {
+      ok: true;
+      idempotentReplay?: boolean;
+      warehouseId: string;
+      lineId: string;
+      sku: string;
+      oldPackingQty: number;
+      newPackingQty: number;
+      removed: boolean;
+      stockChanged: false;
+      newReceiptsCreated: 0;
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+    };
+
+/**
+ * Atomic Save / Remove GP1 Packingan on an open GP1 SJ line.
+ * Never alters storage stock (masuk[]).
+ */
+export function executeSaveGp1Packing(
+  whData: Record<string, unknown>,
+  warehouseId: string,
+  opts: SaveGp1PackingOptions
+): SaveGp1PackingResult {
+  if (String(warehouseId || '').trim().toLowerCase() !== 'gp1') {
+    return { ok: false, status: 400, error: 'Fitur Packingan hanya berlaku untuk gudang GP1.' };
+  }
+  const existingLogs = Array.isArray(whData.auditLogs) ? whData.auditLogs : [];
+  const replay = existingLogs.find(
+    (entry) =>
+      isObj(entry) &&
+      (entry.action === 'SAVE_PACKING' || entry.action === 'DELETE_PACKING') &&
+      isObj(entry.after) &&
+      entry.after.idempotencyKey === opts.idempotencyKey
+  );
+  if (isObj(replay) && isObj(replay.after)) {
+    const a = replay.after;
+    return {
+      ok: true,
+      idempotentReplay: true,
+      warehouseId,
+      lineId: String(a.lineId || opts.lineId),
+      sku: String(a.sku || ''),
+      oldPackingQty: Number(a.oldPackingQty || 0),
+      newPackingQty: Number(a.newPackingQty || 0),
+      removed: Boolean(a.removed),
+      stockChanged: false,
+      newReceiptsCreated: 0,
+    };
+  }
+
+  if (!Number.isSafeInteger(opts.qty) || opts.qty < 0) {
+    return { ok: false, status: 400, error: 'Nominal Packingan harus bilangan bulat 0 atau lebih.' };
+  }
+
+  const activeReg = (Array.isArray(whData.inboundRegister) ? whData.inboundRegister : []).filter(
+    (r): r is Record<string, unknown> => isObj(r) && !r.deleted_at
+  );
+  const row = activeReg.find((r) => String(r.id || '') === opts.lineId);
+  if (!row) {
+    return { ok: false, status: 404, error: 'Baris Surat Jalan GP1 tidak ditemukan.' };
+  }
+  if (isRegisterLineClosed(row) || (isObj(row.gp1Packing) && row.gp1Packing.done === true)) {
+    return { ok: false, status: 409, error: 'Baris Surat Jalan ini sudah Selesai dan terkunci.' };
+  }
+
+  const oldPackingQty = isObj(row.gp1Packing) ? Number(row.gp1Packing.qty || 0) : 0;
+  const removed = opts.qty === 0;
+  if (opts.qty === oldPackingQty) {
+    return { ok: false, status: 400, error: 'Nominal Packingan belum berubah.' };
+  }
+
+  const baseline = captureStockBaseline(whData);
+  const actorName = String(opts.actorName || opts.actorEmail || 'Admin').trim().slice(0, 120);
+  const actorEmail = String(opts.actorEmail || '').trim().slice(0, 160);
+  const sku = normSku(row.sku || row.barcode);
+  const sjNumber = getLineSj(row);
+
+  if (removed) {
+    delete row.gp1Packing;
+  } else {
+    row.gp1Packing = { qty: opts.qty, by: actorName, at: opts.nowWib, done: false };
+  }
+  row.updated_at = opts.nowWib;
+  row.updated_by = actorName;
+
+  assertStockUnchanged(whData, baseline, 'Simpan Packingan GP1');
+
+  if (!Array.isArray(whData.auditLogs)) whData.auditLogs = [];
+  (whData.auditLogs as unknown[]).push({
+    id: `aud_pack_${opts.nowMs}_${stableShortHash(opts.lineId)}`,
+    module: 'SURAT_JALAN',
+    action: removed ? 'DELETE_PACKING' : 'SAVE_PACKING',
+    entity_id: opts.lineId,
+    entity_label: `${sjNumber} · ${sku}`,
+    actor: actorName,
+    actor_email: actorEmail,
+    actor_role: opts.actorRole,
+    timestamp_wib: opts.nowWib,
+    created_at: opts.nowWib,
+    summary: `Packingan GP1 ${sjNumber} · ${sku}: ${oldPackingQty} → ${opts.qty} PCS (saldo rak fisik tidak berubah)`,
+    before: { gp1PackingQty: oldPackingQty },
+    after: {
+      idempotencyKey: opts.idempotencyKey,
+      lineId: opts.lineId,
+      sku,
+      oldPackingQty,
+      newPackingQty: opts.qty,
+      removed,
+      stockChanged: false,
+      newReceiptsCreated: 0,
+    },
+  });
+
+  return {
+    ok: true,
+    warehouseId,
+    lineId: opts.lineId,
+    sku,
+    oldPackingQty,
+    newPackingQty: opts.qty,
+    removed,
     stockChanged: false,
     newReceiptsCreated: 0,
   };

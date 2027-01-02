@@ -21,7 +21,10 @@ import { executeCreateArrivalFromReceipts } from '../src/app/core/suratJalanCrea
 import {
   executeAddLineToSuratJalan,
   executeDeleteSuratJalanLine,
+  executeDeleteVehicleArrival,
   executeEditSuratJalanLineQty,
+  executeSaveGp1Packing,
+  executeSaveVehicleArrival,
 } from '../src/app/core/suratJalanLineMutations.js';
 import {recordDevice,deviceReport} from './_deviceHealth.js';
 import { streamRevisions } from './_revisionStream.js';
@@ -4616,6 +4619,72 @@ export function createApp(options?: CreateAppOptions) {
     actorName: z.string().trim().max(120).optional().default(''),
     idempotencyKey: z.string().trim().min(8).max(120),
   });
+  const saveVehicleArrivalSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    editingArrivalKey: z.string().trim().max(160).optional().default(''),
+    lockedSjNumbers: z.array(z.string().trim().max(128)).max(50).optional().default([]),
+    draft: z.object({
+      arrivalId: z.string().trim().max(128).optional(),
+      receivingId: z.string().trim().max(128).optional(),
+      arrivalTime: z.string().trim().max(128).optional(),
+      tgl: z.string().trim().min(8).max(32),
+      vehiclePlate: z.string().trim().max(64),
+      driverName: z.string().trim().max(128).optional().default(''),
+      supplier: z.string().trim().max(128),
+      adminName: z.string().trim().max(120).optional().default(''),
+      ket: z.string().trim().max(500).optional().default(''),
+      sjs: z
+        .array(
+          z.object({
+            sjNumber: z.string().trim().min(1).max(128),
+            supplier: z.string().trim().max(128).optional().default(''),
+            pos: z
+              .array(
+                z.object({
+                  poNumber: z.string().trim().min(1).max(128),
+                  items: z
+                    .array(
+                      z.object({
+                        id: z.string().trim().max(120).optional(),
+                        sku: z.string().trim().min(1).max(128),
+                        barcode: z.string().trim().max(128).optional(),
+                        nama: z.string().trim().max(256).optional(),
+                        qty: z.number().int().min(1),
+                        poTargetQty: z.number().int().min(0).optional(),
+                        productNote: z.string().trim().max(500).optional(),
+                      })
+                    )
+                    .min(1)
+                    .max(300),
+                })
+              )
+              .min(1)
+              .max(50),
+          })
+        )
+        .min(1)
+        .max(25),
+    }),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+  const deleteVehicleArrivalSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    arrivalKey: z.string().trim().min(1).max(160),
+    reason: z.string().trim().max(500).optional().default(''),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+  const saveGp1PackingSchema = z.object({
+    warehouseId: z.string().trim().min(1).max(64).default('gp1'),
+    lineId: z.string().trim().min(1).max(120),
+    qty: z.number().int().min(0),
+    actorName: z.string().trim().max(120).optional().default(''),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  });
+  const saveArrivalSjIdemCache = new Map<string, Record<string, unknown>>();
+  const deleteArrivalSjIdemCache = new Map<string, Record<string, unknown>>();
+  const gp1PackingSjIdemCache = new Map<string, Record<string, unknown>>();
 
   async function runAtomicSuratJalanMutation(
     res: Response,
@@ -5038,6 +5107,103 @@ export function createApp(options?: CreateAppOptions) {
             executeDeleteSuratJalanLine(nextWh, warehouseId, {
               lineId,
               reason,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && req.path === '/arrivals/save') {
+        const parsed = saveVehicleArrivalSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Data kedatangan Surat Jalan tidak valid.' });
+          return;
+        }
+        const { warehouseId, editingArrivalKey, lockedSjNumbers, draft, actorName, idempotencyKey } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          saveArrivalSjIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'menyimpan kedatangan Surat Jalan',
+          (nextWh) =>
+            executeSaveVehicleArrival(nextWh, warehouseId, {
+              editingArrivalKey: editingArrivalKey || undefined,
+              lockedSjNumbers,
+              draft,
+              actorName: actorName || draft.adminName || actorEmail,
+              actorEmail,
+              actorRole,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && req.path === '/arrivals/delete') {
+        const parsed = deleteVehicleArrivalSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Data hapus kedatangan tidak valid.' });
+          return;
+        }
+        const { warehouseId, arrivalKey, reason, actorName, idempotencyKey } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          deleteArrivalSjIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'menghapus kedatangan Surat Jalan',
+          (nextWh) =>
+            executeDeleteVehicleArrival(nextWh, warehouseId, {
+              arrivalKey,
+              reason,
+              actorName: actorName || actorEmail,
+              actorEmail,
+              actorRole,
+              idempotencyKey,
+              nowWib,
+              nowMs,
+            })
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && req.path === '/gp1-packing') {
+        const parsed = saveGp1PackingSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Data Packingan GP1 tidak valid.' });
+          return;
+        }
+        const { warehouseId, lineId, qty, actorName, idempotencyKey } = parsed.data;
+        const nowMs = Date.now();
+        const nowWib = formatServerWibDateTime(nowMs);
+        await runAtomicSuratJalanMutation(
+          res,
+          warehouseId,
+          actorEmail,
+          nowMs,
+          gp1PackingSjIdemCache,
+          `${warehouseId}:${idempotencyKey}`,
+          'menyimpan Packingan GP1',
+          (nextWh) =>
+            executeSaveGp1Packing(nextWh, warehouseId, {
+              lineId,
+              qty,
               actorName: actorName || actorEmail,
               actorEmail,
               actorRole,

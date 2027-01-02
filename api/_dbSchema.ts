@@ -59,9 +59,6 @@ export const ROLE_PERMISSION_DEFAULTS: Record<UserRoleKey, string[]> = {
     'inventory.outbound',
     'inventory.transfer',
     'opname.execute',
-    'surat_jalan.read_own',
-    'surat_jalan.process',
-    'surat_jalan.print',
     'activity.read_own',
   ],
 };

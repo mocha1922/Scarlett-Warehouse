@@ -540,7 +540,6 @@ export function analyzeWarehouseSuratJalan(
       const list = unmatchedByArrival.get(rArr) || [];
       list.push(m);
       unmatchedByArrival.set(rArr, list);
-      if (rid) usedReceiptIds.add(rid);
       continue;
     }
     const rDoc = normRef(m.sjNumber || m.noDoc || '');
@@ -617,8 +616,9 @@ export function analyzeWarehouseSuratJalan(
       continue;
     }
 
-    // SKU not listed on SJ document, but docKey belongs to a unique arrival ->
-    // Only record as extra SKU anomaly if date & plate are compatible (prevents cross-date/cross-plate suction!)
+    // SKU not listed on the typed SJ document, but docKey belongs to a unique arrival ->
+    // 1) Check if another SJ inside THIS EXACT SAME arrival carries this SKU (common on multi-SJ trucks when Stockkeeper leaves sibling SJ noDoc!)
+    // 2) Only if 0 lines in this entire arrival carry this SKU, record as extra SKU anomaly (WITHOUT locking it out of usedReceiptIds!).
     const arrKeys = arrivalKeyByDocKey.get(recDocKey);
     if (arrKeys && arrKeys.size === 1) {
       const onlyArr = [...arrKeys][0];
@@ -628,10 +628,23 @@ export function analyzeWarehouseSuratJalan(
       const dateOk = !arrMeta?.tgl || !recTgl || dayDiffAbs(arrMeta.tgl, recTgl) <= 1;
       const plateOk = !arrMeta?.plateKey || !recPlateKey || arrMeta.plateKey === recPlateKey;
       if (dateOk && plateOk) {
-        const list = unmatchedByArrival.get(onlyArr) || [];
-        list.push(m);
-        unmatchedByArrival.set(onlyArr, list);
-        if (rid) usedReceiptIds.add(rid);
+        const siblingSlots = (linesByArrival.get(onlyArr) || []).filter(
+          (s) => s.skuKey === skuKey && !isRegisterLineClosed(s.row)
+        );
+        const siblingSjs = new Set(siblingSlots.map((s) => s.sjNumber));
+        if (siblingSjs.size === 1) {
+          allocateIntoSlots(siblingSlots, m, 'doc_date');
+        } else if (siblingSjs.size > 1) {
+          pushAmbiguous(
+            onlyArr,
+            m,
+            `SKU ${skuKey} cocok ke ${siblingSjs.size} nomor SJ (${[...siblingSjs].join(', ')}) pada kedatangan yang sama.`
+          );
+        } else {
+          const list = unmatchedByArrival.get(onlyArr) || [];
+          list.push(m);
+          unmatchedByArrival.set(onlyArr, list);
+        }
       }
     }
   }
@@ -679,7 +692,6 @@ export function analyzeWarehouseSuratJalan(
         const list = unmatchedByArrival.get(onlyArr) || [];
         list.push(m);
         unmatchedByArrival.set(onlyArr, list);
-        if (rid) usedReceiptIds.add(rid);
       }
       continue;
     }
@@ -1023,7 +1035,7 @@ export function inspectSuratJalanForCompletion(
       actionHint: 'Samakan nama supplier pada dokumen / barang masuk, atau minta Super Admin memakai Selesaikan Administratif.',
     });
   }
-  if (!alreadyClosed && !dataIncomplete && qtyAktual <= 0 && unmatchedExtraReceipts.length === 0) {
+  if (!alreadyClosed && !dataIncomplete && qtyAktual <= 0) {
     blockers.push({
       code: 'ALL_UNRECEIVED',
       message: 'Belum ada barang fisik yang diterima.',

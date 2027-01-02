@@ -304,11 +304,12 @@ function buildStateFromArrival(arrival: VehicleArrivalSummary): BuilderState {
       pos: [{ poNumber: '', items: [{ sku: '', barcode: '', nama: '', qty: 0 }] }],
     });
   }
+  const cleanArrId = arrival.arrivalId && !arrival.arrivalId.startsWith('legacy|') ? arrival.arrivalId : '';
   return {
     editingArrivalKey: arrival.arrivalKey,
     lockedSjNumbers: lockedSjs,
-    arrivalId: arrival.arrivalId || arrival.arrivalKey,
-    receivingId: arrival.receivingId,
+    arrivalId: cleanArrId,
+    receivingId: cleanArrId || generateReceivingId(arrival.tgl || todayISO()),
     arrivalTime: arrival.arrivalTime || (formatWibDateTime() + ' WIB'),
     tgl: arrival.tgl || todayISO(),
     vehiclePlate: arrival.vehiclePlate,
@@ -896,11 +897,17 @@ function buildArrivalCardsHtml(
         html +=
           '<div class="va-sj-block" style="margin-top:10px;border-color:#fdba74">' +
           '<div class="va-sj-head" style="background:#ffedd5"><strong style="color:#9a3412">Barang Masuk Tambahan Di Luar Daftar SJ (' + fmtNum(arr.unmatchedReceipts.length) + ')</strong></div>' +
-          '<div class="table-wrap"><table><thead><tr><th>No. SJ</th><th>Barang &amp; SKU</th><th class="right">Qty Fisik</th><th>PIC &amp; Lokasi</th></tr></thead><tbody>' +
+          '<div class="table-wrap"><table><thead><tr><th>No. SJ</th><th>Barang &amp; SKU</th><th class="right">Qty Fisik</th><th>PIC &amp; Lokasi</th>' +
+          (opts.allowOperationalActions ? '<th class="right">Aksi</th>' : '') +
+          '</tr></thead><tbody>' +
           arr.unmatchedReceipts
             .map(
               (r) =>
-                '<tr><td class="mono">' + esc(r.sjNumber || r.noDoc || '-') + '</td><td><strong>' + esc(r.nama || '-') + '</strong><div class="muted mono" style="font-size:11px">' + esc(r.sku || r.barcode || '-') + '</div></td><td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td><td>' + esc((r.by || '-') + (r.lok ? ' · ' + r.lok : '')) + '</td></tr>'
+                '<tr><td class="mono">' + esc(r.sjNumber || r.noDoc || '-') + '</td><td><strong>' + esc(r.nama || '-') + '</strong><div class="muted mono" style="font-size:11px">' + esc(r.sku || r.barcode || '-') + '</div></td><td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td><td>' + esc((r.by || '-') + (r.lok ? ' · ' + r.lok : '')) + '</td>' +
+                (opts.allowOperationalActions
+                  ? '<td class="right" style="white-space:nowrap"><button type="button" class="btn btn-sm" data-link-receipt-to-sj="' + esc(r.id) + '">Hubungkan ke SJ</button></td>'
+                  : '') +
+                '</tr>'
             )
             .join('') +
           '</tbody></table></div></div>';
@@ -1635,7 +1642,6 @@ export function renderDocumentComparison(root, d, _legacy) {
     const savePackingInline = async (id: string, remove: boolean, triggerBtn?: HTMLButtonElement) => {
       const original = register.find(r => r.id === id);
       if (!original || appState.W.cur !== warehouse || !['admin','super_admin'].includes(getEffectiveRole())) return;
-      const snapshot = JSON.stringify(original);
       const labelTxt = original.noDoc + ' · ' + original.sku + ' · ' + original.nama;
       const inp = (root as HTMLElement).querySelector<HTMLInputElement>('[data-pack-input="' + CSS.escape(id) + '"]');
       const rawStr = remove ? '0' : String(inp?.value ?? '').trim();
@@ -1662,23 +1668,33 @@ export function renderDocumentComparison(root, d, _legacy) {
         if (!ok) return;
       }
       if (triggerBtn) triggerBtn.disabled = true;
-      const data = curData();
-      const row = filterActiveRecords(data.inboundRegister).find(r => r.id === id);
-      if (!row || JSON.stringify(row) !== snapshot || row.forceCompleted || row.gp1Packing?.done) {
+      const actor = String(window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin');
+      try {
+        const resp = await fetch('/api/surat-jalan/gp1-packing', {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildSuperAdminHeaders(true),
+          body: JSON.stringify({
+            warehouseId: warehouse,
+            lineId: id,
+            qty: isClearing ? 0 : qty,
+            actorName: actor,
+            idempotencyKey: 'pack_' + id + '_' + (isClearing ? 0 : qty) + '_' + Date.now(),
+          }),
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok || !json?.ok) {
+          if (triggerBtn) triggerBtn.disabled = false;
+          showToast(String(json?.error || 'Gagal menyimpan Packingan GP1.'), 'warn');
+          return;
+        }
+        try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
+        renderApp();
+        showToast(isClearing ? 'Packingan dihapus (saldo rak fisik tidak berubah).' : 'Packingan ' + fmtNum(qty) + ' PCS disimpan (saldo rak fisik tidak berubah).', 'ok');
+      } catch {
         if (triggerBtn) triggerBtn.disabled = false;
-        showToast('SJ berubah atau sudah selesai. Muat ulang detail.', 'warn');
-        return;
+        showToast('Gangguan koneksi saat menyimpan Packingan GP1.', 'warn');
       }
-      const actor = String(window.__sgpCloud?.getUser?.()?.displayName || appState.W.user || 'Admin');
-      const before = {...row};
-      if (isClearing) delete row.gp1Packing;
-      else row.gp1Packing = {qty,by:actor,at:formatWibDateTime(),done:false};
-      stampUpdateMetadata(row,before,{actor});
-      recordAuditEvent(data,{module:'SURAT_JALAN',action:isClearing?'DELETE_PACKING':'SAVE_PACKING',entityId:row.id,entityLabel:labelTxt,
-        actor,summary:'Packingan GP1 ' + labelTxt + ' · ' + (before.gp1Packing?.qty || 0) + ' → ' + (isClearing ? 0 : qty) + ' PCS',before,after:row});
-      writeWarehouseData(warehouse,data);
-      renderApp();
-      showToast(isClearing ? 'Packingan dihapus (saldo storage tidak berubah).' : 'Packingan ' + fmtNum(qty) + ' PCS disimpan (saldo storage tidak berubah).', 'ok');
     };
 
     (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-pack-save]').forEach(button => {
@@ -3191,34 +3207,35 @@ export function renderDocumentComparison(root, d, _legacy) {
         message:
           '<p style="margin:0">Hapus seluruh dokumen Surat Jalan pada mobil <strong class="mono">' + esc(arr.vehiclePlate) + '</strong> (' + fmtNum(arr.totalSj) + ' SJ, ' + fmtNum(arr.totalLines) + ' baris SKU)?</p>',
         isHtml: true,
-        impact: 'Data Barang Masuk Stockkeeper dan saldo stok tetap tersimpan aman.',
+        impact: 'Saldo stok gudang tetap aman. Barang Masuk yang terhubung akan dilepas otomatis dan kembali ke panel Barang Masuk Tanpa SJ.',
         impactTone: 'warn',
         confirmLabel: 'Ya, Hapus',
         danger: true,
-        onConfirm: () => {
-          const latest = curData();
-          const targets = filterActiveRecords(latest.inboundRegister).filter((r) => getArrivalGroupKey(r) === key);
-          if (!targets.length) {
-            showToast('Data sudah berubah.', 'warn');
-            renderApp();
-            return;
-          }
-          for (const row of targets) {
-            const before = { ...row };
-            stampSoftDeleteMetadata(row);
-            recordAuditEvent(latest, {
-              module: 'SURAT_JALAN',
-              action: 'SOFT_DELETE_VEHICLE_ARRIVAL',
-              entityId: row.id,
-              entityLabel: arr.vehiclePlate + ' · ' + (row.sjNumber || row.noDoc || ''),
-              summary: 'Hapus baris Surat Jalan ' + arr.vehiclePlate + ' (' + (row.sku || '') + ')',
-              before,
-              after: row,
-            });
+        onConfirm: async () => {
+          const actorName = String(window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin');
+          const resp = await fetch('/api/surat-jalan/arrivals/delete', {
+            method: 'POST',
+            credentials: 'include',
+            headers: buildSuperAdminHeaders(true),
+            body: JSON.stringify({
+              warehouseId: warehouse,
+              arrivalKey: key,
+              actorName,
+              idempotencyKey: 'delarr_' + key + '_' + Date.now(),
+            }),
+          });
+          const json = await resp.json().catch(() => ({}));
+          if (!resp.ok || !json?.ok) {
+            throw new Error(String(json?.error || 'Gagal menghapus kedatangan (HTTP ' + resp.status + ').'));
           }
           expandedArrivalKeys.delete(key);
-          writeWarehouseData(warehouse, latest);
-          showToast('Surat Jalan mobil ' + arr.vehiclePlate + ' dihapus', 'ok');
+          try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
+          const unlinked = Array.isArray(json.unlinkedReceiptIds) ? json.unlinkedReceiptIds.length : 0;
+          showToast(
+            'Surat Jalan mobil ' + arr.vehiclePlate + ' dihapus.' +
+              (unlinked > 0 ? ' ' + fmtNum(unlinked) + ' Barang Masuk dikembalikan ke panel Tanpa SJ.' : ''),
+            'ok'
+          );
           renderApp();
         },
       });
@@ -4441,79 +4458,52 @@ function bindCreateFormHandlers(
         }
       }
 
-      const executeCommitArrival = () => {
+      const saveIdemKey = 'savearr_' + (isEditing ? builderState.editingArrivalKey : 'new') + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+      const executeCommitArrival = async () => {
         if (isSavingArrival || !builderState) return;
         isSavingArrival = true;
         saveBuilderBtn.disabled = true;
+        saveBuilderBtn.textContent = 'Menyimpan…';
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (appState.appAuthToken) headers['X-App-Auth'] = appState.appAuthToken;
+        if (appState.pinSessionToken) headers['X-Pin-Token'] = appState.pinSessionToken;
         try {
-          const latestData = curData();
-          appState.masukAdminName = builderState.adminName;
-          if (!Array.isArray(latestData.inboundRegister)) latestData.inboundRegister = [];
-          if (isEditing) {
-            const editKey = builderState.editingArrivalKey;
-            const nextById = new Map(res.records.map((r) => [r.id, r]));
-            const placedIds = new Set<string>();
-            for (let i = 0; i < latestData.inboundRegister.length; i++) {
-              const row = latestData.inboundRegister[i];
-              if (!row || row.deleted_at || getArrivalGroupKey(row) !== editKey) continue;
-              const rowSj = normalizeDocRef(row.sjNumber || row.noDoc || row.po_delivery_number);
-              if (lockedSet.has(rowSj)) {
-                if (!row.arrivalId) row.arrivalId = res.arrivalId;
-                continue;
-              }
-              if (nextById.has(row.id)) {
-                latestData.inboundRegister[i] = nextById.get(row.id)!;
-                placedIds.add(row.id);
-              } else {
-                stampSoftDeleteMetadata(row, { actor: builderState.adminName });
-              }
-            }
-            for (const rec of res.records) {
-              if (!placedIds.has(rec.id)) latestData.inboundRegister.push(rec);
-            }
-            recordAuditEvent(latestData, {
-              module: 'SURAT_JALAN',
-              action: 'UPDATE_VEHICLE_ARRIVAL',
-              entityId: res.arrivalId,
-              entityLabel: res.arrivalId + ' · ' + builderState.vehiclePlate,
-              actor: builderState.adminName,
-              summary: 'Perbarui kedatangan ' + res.arrivalId + ' (' + builderState.vehiclePlate + ': ' + res.summary.sjCount + ' SJ, ' + res.summary.poCount + ' PO, ' + fmtNum(res.summary.totalQty) + ' PCS)',
-              after: { receivingId: res.arrivalId, arrivalId: res.arrivalId, plate: builderState.vehiclePlate, ...res.summary },
-            });
-          } else {
-            latestData.inboundRegister.push(...res.records);
-            recordAuditEvent(latestData, {
-              module: 'SURAT_JALAN',
-              action: 'CREATE_VEHICLE_ARRIVAL',
-              entityId: res.arrivalId,
-              entityLabel: res.arrivalId + ' · ' + builderState.vehiclePlate,
-              actor: builderState.adminName,
-              summary: 'Catat kedatangan ' + res.arrivalId + ' (' + builderState.vehiclePlate + ': ' + res.summary.sjCount + ' SJ, ' + res.summary.poCount + ' PO, ' + fmtNum(res.summary.totalQty) + ' PCS)',
-              after: { receivingId: res.arrivalId, arrivalId: res.arrivalId, plate: builderState.vehiclePlate, ...res.summary },
-            });
+          const resp = await fetch('/api/surat-jalan/arrivals/save', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body: JSON.stringify({
+              warehouseId: warehouse,
+              editingArrivalKey: isEditing ? builderState.editingArrivalKey : '',
+              lockedSjNumbers: builderState.lockedSjNumbers,
+              draft: draftPayload,
+              actorName: builderState.adminName,
+              idempotencyKey: saveIdemKey,
+            }),
+          });
+          const json = await resp.json().catch(() => ({}));
+          if (!resp.ok || !json?.ok) {
+            showToast(String(json?.error || 'Gagal menyimpan Surat Jalan (HTTP ' + resp.status + ').'), 'warn');
+            saveBuilderBtn.disabled = false;
+            saveBuilderBtn.textContent = isEditing ? 'Simpan Perubahan' : 'Simpan Surat Jalan';
+            return;
           }
-
-          if (!Array.isArray(latestData.suppliers)) latestData.suppliers = [];
-          const existingSups = new Set(getAllSuppliers(latestData));
-          for (const rec of res.records) {
-            const sn = normalizeSupplierName(rec.supplier);
-            if (sn && !existingSups.has(sn)) {
-              latestData.suppliers.push(sn);
-              existingSups.add(sn);
-            }
-          }
-
-          const savedKey = res.arrivalId;
+          const savedKey = String(json.arrivalId || res.arrivalId);
           const savedPlate = builderState.vehiclePlate;
-          writeWarehouseData(warehouse, latestData);
+          appState.masukAdminName = builderState.adminName;
           expandedArrivalKeys.add(savedKey);
           builderState = createEmptyBuilderState();
           createWizardStep = 1;
           wizardErrors = {};
           showCreateForm = false;
           suratJalanTab = 'aktif';
+          try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
           renderApp();
-          showToast((isEditing ? 'Perubahan kedatangan ' : 'Surat Jalan ') + savedKey + ' (' + savedPlate + ') tersimpan (' + fmtNum(res.summary.totalQty) + ' PCS)', 'ok');
+          showToast((isEditing ? 'Perubahan kedatangan ' : 'Surat Jalan ') + savedKey + ' (' + savedPlate + ') tersimpan (' + fmtNum(Number(json.totalQty || res.summary.totalQty)) + ' PCS)', 'ok');
+        } catch {
+          showToast('Gangguan koneksi saat menyimpan Surat Jalan. Coba lagi.', 'warn');
+          saveBuilderBtn.disabled = false;
+          saveBuilderBtn.textContent = isEditing ? 'Simpan Perubahan' : 'Simpan Surat Jalan';
         } finally {
           isSavingArrival = false;
         }
@@ -4723,13 +4713,10 @@ function receiptPickerData(data: any, lineId: string) {
   const line = target.line;
   const candidates = filterActiveRecords(data.masuk).filter(r => {
     if (!r.id || used.has(r.id) || r.inboundLineId || isMasukAncanthoDone(r) || r.stockRemoval || !(Number(r.qty) > 0)) return false;
-    if (r.arrivalId || r.receivingId || r.sjApprovalDocument || /adjustment\s*dcc/i.test(r.ket || '')) return false;
+    if (r.sjApprovalDocument || /adjustment\s*dcc/i.test(r.ket || '')) return false;
     if (!line.sku || normSku(r.sku) !== normSku(line.sku)) return false;
     if (r.barcode && line.barcode && normBarcode(r.barcode) !== normBarcode(line.barcode)) return false;
-    return [r.noDoc,r.sjNumber,r.poNumber,r.po_delivery_number].every(v => {
-      const ref = normalizeDocRef(v || '');
-      return !ref || ref === '-' || ref === normalizeDocRef(target.sjNumber) || ref === normalizeDocRef(target.poNumber);
-    });
+    return true;
   });
   return {target, candidates, totals};
 }

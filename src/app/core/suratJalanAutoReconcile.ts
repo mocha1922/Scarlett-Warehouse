@@ -158,6 +158,24 @@ function dayDiffAbs(isoA: string, isoB: string): number {
   return Math.round(Math.abs(msA - msB) / 86400000);
 }
 
+function plateEditDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > 2) return 99;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
 function stableShortHash(input: string): string {
   let h = 2166136261;
   for (let i = 0; i < input.length; i++) {
@@ -432,17 +450,19 @@ export function reconcileWarehouseSuratJalanDatabase(
   }
 
   // =========================================================================
-  // PASS 1: Stabilize missing arrivalId / receivingId on active inboundRegister
+  // PASS 1: Stabilize missing OR `legacy|...` arrivalId / receivingId on active inboundRegister
   // =========================================================================
   const legacyGroupToRcv = new Map<string, string>();
+  const legacyRawIdToRcv = new Map<string, string>();
   for (const r of activeRegisterBefore) {
     const existingAid = String(r.arrivalId ?? r.receivingId ?? '').trim();
-    if (existingAid) {
+    const isLegacyRaw = existingAid.startsWith('legacy|');
+    if (existingAid && !isLegacyRaw) {
       if (!r.arrivalId) {
         r.arrivalId = existingAid;
         stabilizedArrivalLines++;
       }
-      if (!r.receivingId) {
+      if (!r.receivingId || String(r.receivingId).startsWith('legacy|')) {
         r.receivingId = existingAid;
         stabilizedArrivalLines++;
       }
@@ -450,12 +470,13 @@ export function reconcileWarehouseSuratJalanDatabase(
     }
     const tgl = parseDate(r.tgl) || String(r.tgl ?? '').trim() || 'TANPA-TGL';
     const plateKey = plateCompareKey(r.vehicle_plate_number || r.noPlat || '') || 'TANPAPLAT';
-    const legacySeed = `legacy|${tgl}|${plateKey}`;
+    const legacySeed = isLegacyRaw ? existingAid : `legacy|${tgl}|${plateKey}`;
     let rcv = legacyGroupToRcv.get(legacySeed);
     if (!rcv) {
       rcv = deterministicReceivingId(warehouseId, tgl, legacySeed, existingArrivalIds, 'RCV');
       legacyGroupToRcv.set(legacySeed, rcv);
     }
+    if (isLegacyRaw) legacyRawIdToRcv.set(existingAid, rcv);
     r.arrivalId = rcv;
     r.receivingId = rcv;
     if (!r.sjNumber && (r.noDoc || r.po_delivery_number)) {
@@ -465,6 +486,19 @@ export function reconcileWarehouseSuratJalanDatabase(
       r.poNumber = getLinePo(r);
     }
     stabilizedArrivalLines++;
+  }
+
+  // Sync any masuk rows whose arrivalId/receivingId pointed at a normalized legacy|... string
+  if (legacyRawIdToRcv.size > 0) {
+    for (const m of activeMasukBefore) {
+      const mArr = String(m.arrivalId ?? '').trim();
+      const mRcv = String(m.receivingId ?? '').trim();
+      const mapped = legacyRawIdToRcv.get(mArr) || legacyRawIdToRcv.get(mRcv);
+      if (mapped) {
+        if (mArr.startsWith('legacy|') || !mArr) m.arrivalId = mapped;
+        if (mRcv.startsWith('legacy|') || !mRcv) m.receivingId = mapped;
+      }
+    }
   }
 
   // Build active register maps after Pass 1
@@ -658,6 +692,90 @@ export function reconcileWarehouseSuratJalanDatabase(
       targetArrivalId: targetArrId,
       targetSjNumber: target.sjNumber,
     });
+  }
+
+  // =========================================================================
+  // PASS 3C: Safe Same-Date Plate-Typo Recovery (Levenshtein <= 1, OR <= 2 with exact SKU qty match)
+  //          Only links when exact same date + unique open SJ carrying that SKU (never guesses!).
+  // =========================================================================
+  const analysisAfterP3B = analyzeWarehouseSuratJalan(whData, warehouseId);
+  const openSlotsByDateSku = new Map<string, (typeof analysisAfterP3B.lineById extends Map<string, infer V> ? V : never)[]>();
+  for (const slot of analysisAfterP3B.lineById.values()) {
+    if (isRegisterLineClosed(slot.row) || slot.expectedQty <= 0) continue;
+    const sTgl = parseDate(slot.row.tgl) || String(slot.row.tgl ?? '').trim();
+    if (!sTgl) continue;
+    const k = `${sTgl}|${slot.skuKey}`;
+    const list = openSlotsByDateSku.get(k) || [];
+    list.push(slot);
+    openSlotsByDateSku.set(k, list);
+  }
+
+  // Precompute per-(date, plate, sku) total unallocated physical qty for exact-sum verification
+  const unallocPlateSkuGroups = new Map<string, Record<string, unknown>[]>();
+  for (const m of activeMasukNow()) {
+    const rid = String(m.id ?? '');
+    if (!rid || analysisAfterP3B.usedReceiptIds.has(rid)) continue;
+    if (isReceiptDone(m) || m.stockRemoval || isAdjustmentDcc(m) || isIgnoredReceipt(m)) continue;
+    if (String(m.reconciliationStatus ?? '').toLowerCase() === 'unlinked') continue;
+    if (!(Number(m.qty || 0) > 0)) continue;
+    if (String(m.inboundLineId ?? '').trim() && regById.has(String(m.inboundLineId))) continue;
+    const rawDoc = documentNumber(m);
+    if (rawDoc && !isGenericNonDocumentLabel(rawDoc)) continue;
+    const mPlateKey = plateCompareKey(m.vehicle_plate_number || m.noPlat || '');
+    const mTgl = parseDate(m.tgl) || String(m.tgl ?? '').trim();
+    const mSku = normSku(m.sku || m.barcode);
+    if (mPlateKey.length < 6 || !mTgl || !mSku) continue;
+    const gk = `${mTgl}|${mPlateKey}|${mSku}`;
+    const list = unallocPlateSkuGroups.get(gk) || [];
+    list.push(m);
+    unallocPlateSkuGroups.set(gk, list);
+  }
+
+  for (const [gk, groupRows] of unallocPlateSkuGroups.entries()) {
+    const [mTgl, mPlateKey, mSku] = gk.split('|');
+    const dateSlots = (openSlotsByDateSku.get(`${mTgl}|${mSku}`) || []).filter((s) => {
+      const sPlateKey = plateCompareKey(s.row.vehicle_plate_number || s.row.noPlat || '');
+      if (sPlateKey.length < 6) return false;
+      const dist = plateEditDistance(mPlateKey, sPlateKey);
+      if (dist <= 1) return true;
+      // Allow dist === 2 ONLY when same vehicle prefix/suffix (e.g. B9358BXA vs B939BXA) AND exact SKU qty match
+      if (dist === 2 && mPlateKey.slice(0, 3) === sPlateKey.slice(0, 3) && mPlateKey.slice(-3) === sPlateKey.slice(-3)) {
+        const groupSum = groupRows.reduce((acc, r) => acc + Number(r.qty || 0), 0);
+        const remNeed = Math.max(0, s.expectedQty - (s.storageQty + s.packingQty));
+        return groupSum === remNeed || groupSum === s.expectedQty || Math.abs(groupSum - remNeed) <= 4;
+      }
+      return false;
+    });
+    if (!dateSlots.length) continue;
+    const distinctSjTargets = new Set(dateSlots.map((s) => `${s.arrivalKey}::${s.sjNumber}`));
+    if (distinctSjTargets.size !== 1) continue; // Ambiguous — never guess!
+
+    const target = dateSlots[0];
+    const targetArrId = String(target.row.arrivalId ?? target.row.receivingId ?? '').trim();
+    for (const m of groupRows) {
+      const rid = String(m.id ?? '');
+      if (!rid || analysisAfterP3B.usedReceiptIds.has(rid)) continue;
+      if (dateSlots.length === 1 && target.lineId) m.inboundLineId = target.lineId;
+      if (targetArrId) {
+        m.arrivalId = targetArrId;
+        m.receivingId = targetArrId;
+      }
+      if (!m.sjNumber) m.sjNumber = target.sjNumber;
+      if (!m.poNumber) m.poNumber = target.poNumber;
+      analysisAfterP3B.usedReceiptIds.add(rid);
+      plateAutoLinks++;
+      repairedRelations.push({
+        receiptId: rid,
+        sku: mSku,
+        qty: Number(m.qty || 0),
+        tgl: mTgl,
+        noDoc: documentNumber(m),
+        kind: 'PLATE_AUTO_LINK',
+        targetLineId: dateSlots.length === 1 ? target.lineId : '',
+        targetArrivalId: targetArrId,
+        targetSjNumber: target.sjNumber,
+      });
+    }
   }
 
   // =========================================================================

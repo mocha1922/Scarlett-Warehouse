@@ -493,7 +493,6 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
       const list = unmatchedByArrival.get(rArrival) || [];
       list.push(r);
       unmatchedByArrival.set(rArrival, list);
-      if (rid) usedReceiptIds.add(rid);
       continue;
     }
     const rDoc = normalizeDocRef(r?.sjNumber || r?.noDoc || '');
@@ -559,10 +558,19 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         const dateOk = !arrMeta?.tgl || !recTgl || dayDiffAbsIso(arrMeta.tgl, recTgl) <= 1;
         const plateOk = !arrMeta?.plateKey || !recPlateKey || arrMeta.plateKey === recPlateKey;
         if (dateOk && plateOk) {
-          const list = unmatchedByArrival.get(onlyArr) || [];
-          list.push(r);
-          unmatchedByArrival.set(onlyArr, list);
-          if (rid) usedReceiptIds.add(rid);
+          const siblingEntries = (linesByArrival.get(onlyArr) || []).filter(
+            (e) => e.skuKey === skuKey && e.line.forceCompleted !== true && e.line.sjCompleted !== true
+          );
+          const siblingSjs = new Set(siblingEntries.map((e) => e.sjNumber));
+          if (siblingSjs.size === 1) {
+            allocateIntoPool(siblingEntries, r);
+          } else if (siblingSjs.size > 1) {
+            markArrivalAmbiguous(onlyArr);
+          } else {
+            const list = unmatchedByArrival.get(onlyArr) || [];
+            list.push(r);
+            unmatchedByArrival.set(onlyArr, list);
+          }
         }
       }
     } else if (!recDocKey) {
@@ -611,7 +619,6 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
         const list = unmatchedByArrival.get(onlyArr) || [];
         list.push(r);
         unmatchedByArrival.set(onlyArr, list);
-        if (rid) usedReceiptIds.add(rid);
       }
       continue;
     }
@@ -819,9 +826,10 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
 
       const sjDocKey = datedKey({ noDoc: sjNumber, tgl: sjEntries[0].line.tgl || tgl });
       const sjInstanceKey = `${arrivalKey}::${sjDocKey}`;
-      const unmatchedForSj = (unmatchedByArrival.get(arrivalKey) || []).filter(
-        (r) => resolveReceiptKey(r) === sjDocKey
-      );
+      const unmatchedForSj = (unmatchedByArrival.get(arrivalKey) || []).filter((r) => {
+        const rk = resolveReceiptKey(r);
+        return !rk || rk === sjDocKey;
+      });
       const supplierConflict = sjSuppliers.size > 1;
       const sjForceCompleted = sjEntries.length > 0 && sjEntries.every((e) => e.line.forceCompleted === true);
       const sjMarkedCompleted = sjEntries.length > 0 && sjEntries.every((e) => e.line.sjCompleted === true);
@@ -904,7 +912,7 @@ export function buildVehicleArrivals(inboundRegisterRaw: any[], masukRaw: any[])
           sjDisableDoneReason = sjAmbiguousCount + ' barang masuk perlu diperiksa dulu';
         } else if (supplierConflict) {
           sjDisableDoneReason = 'Supplier bentrok antar dokumen dan barang masuk';
-        } else if (sjReceived <= 0 && unmatchedForSj.length === 0) {
+        } else if (sjReceived <= 0) {
           sjDisableDoneReason = 'Belum ada barang fisik yang diterima';
         }
       }
@@ -1272,10 +1280,10 @@ export function validateVehicleArrivalDraft(
 
   const activeExisting = filterActiveRecords(existingRegisterRaw);
   const existingArrivalIds = new Set(activeExisting.map((r) => String(r.arrivalId || r.receivingId || '').trim()).filter(Boolean));
-  const isEditingExisting = Boolean(String(draft.arrivalId || draft.receivingId || '').trim()) && existingArrivalIds.has(String(draft.arrivalId || draft.receivingId || '').trim());
-  const arrivalId =
-    String(draft.arrivalId || draft.receivingId || '').trim() ||
-    generateReceivingId(tgl, existingArrivalIds);
+  const rawRequestedId = String(draft.arrivalId || draft.receivingId || '').trim();
+  const cleanRequestedId = rawRequestedId.startsWith('legacy|') ? '' : rawRequestedId;
+  const isEditingExisting = Boolean(cleanRequestedId) && existingArrivalIds.has(cleanRequestedId);
+  const arrivalId = cleanRequestedId || generateReceivingId(tgl, existingArrivalIds);
   const arrivalTime = String(draft.arrivalTime || '').trim() || (formatWibDateTime() + ' WIB');
   const existingById = new Map<string, any>(
     activeExisting

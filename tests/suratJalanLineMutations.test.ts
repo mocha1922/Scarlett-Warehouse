@@ -740,4 +740,200 @@ test('Live HTTP Express API: Stockkeeper gets 403 on all SJ line endpoints; Admi
   assert.equal(whAfter.masuk.length, 1);
   assert.equal(whAfter.masuk[0].qty, 80);
   assert.equal(whAfter.masuk[0].inboundLineId, undefined);
+
+  // 7) Stockkeeper gets 403 on atomic arrival save, arrival delete, and GP1 packing endpoints
+  for (const ep of ['/api/surat-jalan/arrivals/save', '/api/surat-jalan/arrivals/delete', '/api/surat-jalan/gp1-packing']) {
+    const unauth = await api(ep, { method: 'POST', body: {} });
+    assert.equal(unauth.status, 401, `Unauth ${ep} must return 401`);
+    const sk = await api(ep, { method: 'POST', token, body: {} });
+    assert.equal(sk.status, 403, `Stockkeeper ${ep} must return 403`);
+  }
+
+  // 8) Admin atomically saves a new vehicle arrival via /api/surat-jalan/arrivals/save -> 200, stock unchanged
+  const saveArr = await api('/api/surat-jalan/arrivals/save', {
+    method: 'POST',
+    token,
+    pinToken: adminPin,
+    body: {
+      warehouseId: 'gudang_baru',
+      draft: {
+        tgl: '2027-01-02',
+        vehiclePlate: 'B 5555 XYZ',
+        supplier: 'PT SUPPLIER UTAMA',
+        adminName: 'Admin Rina',
+        sjs: [
+          {
+            sjNumber: 'SJ-NEW-555',
+            pos: [{ poNumber: 'PO-555', items: [{ sku: 'SKU-C', qty: 25 }] }],
+          },
+        ],
+      },
+      actorName: 'Admin Rina',
+      idempotencyKey: 'http_save_arr_555',
+    },
+  });
+  assert.equal(saveArr.status, 200);
+  assert.equal(saveArr.json.ok, true);
+  assert.equal(saveArr.json.stockChanged, false);
+  const newArrId = String(saveArr.json.arrivalId);
+  assert.match(newArrId, /^RCV-20270102-/);
+
+  // Idempotent replay
+  const saveReplay = await api('/api/surat-jalan/arrivals/save', {
+    method: 'POST',
+    token,
+    pinToken: adminPin,
+    body: {
+      warehouseId: 'gudang_baru',
+      draft: {
+        tgl: '2027-01-02',
+        vehiclePlate: 'B 5555 XYZ',
+        supplier: 'PT SUPPLIER UTAMA',
+        adminName: 'Admin Rina',
+        sjs: [
+          {
+            sjNumber: 'SJ-NEW-555',
+            pos: [{ poNumber: 'PO-555', items: [{ sku: 'SKU-C', qty: 25 }] }],
+          },
+        ],
+      },
+      actorName: 'Admin Rina',
+      idempotencyKey: 'http_save_arr_555',
+    },
+  });
+  assert.equal(saveReplay.status, 200);
+  assert.equal(saveReplay.json.idempotentReplay, true);
+
+  // 9) Admin atomically deletes the open arrival -> 200, stock unchanged
+  const delArr = await api('/api/surat-jalan/arrivals/delete', {
+    method: 'POST',
+    token,
+    pinToken: adminPin,
+    body: {
+      warehouseId: 'gudang_baru',
+      arrivalKey: newArrId,
+      actorName: 'Admin Rina',
+      idempotencyKey: 'http_del_arr_555',
+    },
+  });
+  assert.equal(delArr.status, 200);
+  assert.equal(delArr.json.ok, true);
+  assert.equal(delArr.json.stockChanged, false);
+});
+
+test('Unified matching: Same-arrival cross-SJ matching resolves sibling SJ noDoc cleanly, extra receipts are never trapped, and qtyAktual=0 always blocks DONE', () => {
+  const wh: Record<string, unknown> = {
+    master: [
+      { sku: 'SKU-A', barcode: '8990001', nama: 'Item A' },
+      { sku: 'SKU-B', barcode: '8990002', nama: 'Item B' },
+      { sku: 'SKU-EXTRA', barcode: '8990099', nama: 'Item Extra' },
+    ],
+    inboundRegister: [
+      {
+        id: 'reg_sj1',
+        arrivalId: 'RCV-20270102-TRUCK1',
+        receivingId: 'RCV-20270102-TRUCK1',
+        tgl: '2027-01-02',
+        supplier: 'SUP A',
+        sjNumber: 'SJ-001',
+        noDoc: 'SJ-001',
+        poNumber: 'PO-001',
+        po_delivery_number: 'PO-001',
+        vehicle_plate_number: 'B 9359 BXA',
+        sku: 'SKU-A',
+        nama: 'Item A',
+        qty: 100,
+      },
+      {
+        id: 'reg_sj2',
+        arrivalId: 'RCV-20270102-TRUCK1',
+        receivingId: 'RCV-20270102-TRUCK1',
+        tgl: '2027-01-02',
+        supplier: 'SUP A',
+        sjNumber: 'SJ-002',
+        noDoc: 'SJ-002',
+        poNumber: 'PO-002',
+        po_delivery_number: 'PO-002',
+        vehicle_plate_number: 'B 9359 BXA',
+        sku: 'SKU-B',
+        nama: 'Item B',
+        qty: 200,
+      },
+      {
+        id: 'reg_other_arr',
+        arrivalId: 'RCV-20270102-TRUCK2',
+        receivingId: 'RCV-20270102-TRUCK2',
+        tgl: '2027-01-02',
+        supplier: 'SUP A',
+        sjNumber: 'SJ-003',
+        noDoc: 'SJ-003',
+        poNumber: 'PO-003',
+        po_delivery_number: 'PO-003',
+        vehicle_plate_number: 'B 939 BXA',
+        sku: 'SKU-EXTRA',
+        nama: 'Item Extra',
+        qty: 50,
+      },
+    ],
+    masuk: [
+      // Stockkeeper accidentally left SJ-001 as noDoc on SKU-B which belongs to SJ-002 on the EXACT SAME TRUCK!
+      {
+        id: 'm_cross_sj',
+        tgl: '2027-01-02',
+        noDoc: 'SJ-001',
+        sku: 'SKU-B',
+        nama: 'Item B',
+        qty: 200,
+        lok: 'A01',
+        by: 'Agung',
+        ancanthoDone: false,
+      },
+      // Extra receipt on TRUCK1 (not listed on TRUCK1, actually belongs to TRUCK2 SJ-003)
+      {
+        id: 'm_extra_untrapped',
+        tgl: '2027-01-02',
+        vehicle_plate_number: 'B 9359 BXA',
+        noDoc: '',
+        sku: 'SKU-EXTRA',
+        nama: 'Item Extra',
+        qty: 50,
+        lok: 'A02',
+        by: 'Agung',
+        ancanthoDone: false,
+      },
+    ],
+    auditLogs: [],
+  };
+
+  // 1) Cross-SJ on same truck matches SJ-002 100% automatically in BOTH frontend and backend!
+  const dk1 = datedKey({ noDoc: 'SJ-001', tgl: '2027-01-02' });
+  const dk2 = datedKey({ noDoc: 'SJ-002', tgl: '2027-01-02' });
+  const insp1 = inspectSuratJalanForCompletion(wh, 'gudang_baru', dk1, 'RCV-20270102-TRUCK1')!;
+  const insp2 = inspectSuratJalanForCompletion(wh, 'gudang_baru', dk2, 'RCV-20270102-TRUCK1')!;
+  assert.equal(insp2.qtyAktual, 200);
+  assert.equal(insp2.selisih, 0);
+  assert.equal(insp2.canComplete, true);
+
+  // 2) SJ-001 has qtyAktual=0 (only extra receipt on truck) -> MUST be blocked by ALL_UNRECEIVED on BOTH frontend and backend!
+  assert.equal(insp1.qtyAktual, 0);
+  assert.equal(insp1.canComplete, false);
+  assert.ok(insp1.blockers.some((b) => b.code === 'ALL_UNRECEIVED'));
+
+  const arrivals = buildVehicleArrivals(wh.inboundRegister as any[], wh.masuk as any[]);
+  const uiTruck1 = arrivals.find((a) => a.arrivalKey === 'RCV-20270102-TRUCK1')!;
+  const uiSj1 = uiTruck1.sjs.find((s) => s.sjNumber === 'SJ-001')!;
+  const uiSj2 = uiTruck1.sjs.find((s) => s.sjNumber === 'SJ-002')!;
+  assert.equal(uiSj1.canDoneAction, false);
+  assert.equal(uiSj2.totalReceivedQty, 200);
+  assert.equal(uiSj2.canDoneAction, true);
+
+  // 3) Extra receipt m_extra_untrapped is NOT trapped in usedReceiptIds -> Admin can link it cleanly to reg_other_arr!
+  const linkExtra = executeLinkReceiptToLine(wh, 'gudang_baru', {
+    ...BASE_OPTS,
+    receiptIds: ['m_extra_untrapped'],
+    targetLineId: 'reg_other_arr',
+    idempotencyKey: 'link_untrapped_extra_1',
+  });
+  assert.equal(linkExtra.ok, true);
+  if (linkExtra.ok) assert.equal(linkExtra.stockChanged, false);
 });

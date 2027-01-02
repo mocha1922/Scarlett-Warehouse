@@ -542,6 +542,15 @@ test('Plain Indonesian status labels and 3-step UI contract exist', () => {
   assert.match(uiSrc, /Barang Masuk Tanpa SJ/);
   assert.match(uiSrc, /Selesaikan Administratif/);
   assert.match(uiSrc, /Diperbarui oleh/);
+  assert.match(uiSrc, /data-arr-pill=/);
+  assert.match(uiSrc, /is-mobile-only/);
+  // Clutter & legacy redundant buttons must stay removed
+  assert.doesNotMatch(uiSrc, /data-sj-edit=/);
+  assert.doesNotMatch(uiSrc, /data-sj-delete=/);
+  assert.doesNotMatch(uiSrc, /id="sj-recap"/);
+  assert.doesNotMatch(uiSrc, /data-qty-stepper/);
+  assert.doesNotMatch(uiSrc, /data-review-investigate=/);
+  assert.doesNotMatch(uiSrc, /data-review-detail=/);
 });
 
 test('Live HTTP Express API: Stockkeeper gets 403 on all SJ line endpoints; Admin atomically adds, edits qty, deletes, and preserves stock', async (t) => {

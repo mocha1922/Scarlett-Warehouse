@@ -3,8 +3,6 @@ import {
   filterActiveRecords,
   formatWibDateTime,
   recordAuditEvent,
-  stampSoftDeleteMetadata,
-  stampUpdateMetadata,
 } from '../core/auditTimestamp.ts';
 import { isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import {
@@ -12,8 +10,6 @@ import {
   datedKey,
   documentNumber,
   extractArrivalIdFromScopedKey,
-  extractBaseDatedKey,
-  label,
   multiArrivalDocKeysFrom,
   receiptKeyFor,
 } from '../core/documentDates.ts';
@@ -65,7 +61,6 @@ import {
   iconSvg,
   mountInlineContainer,
   openInlineFormPanel,
-  openTransactionDetailModal,
   pageHeaderHtml,
   showToast,
 } from '../ui/feedback.ts';
@@ -213,7 +208,7 @@ function renderPlainStatusBadge(
   return '<span class="sj-st-badge sj-st-incomplete">' + esc(labelText || 'Belum Diterima') + '</span>';
 }
 
-function renderQtyStepperControl(opts: {
+function renderQtyInputControl(opts: {
   id?: string;
   dataAttr: string;
   value: number | '';
@@ -222,16 +217,12 @@ function renderQtyStepperControl(opts: {
 }): string {
   const valStr = opts.value !== '' && Number(opts.value) > 0 ? String(Math.floor(Number(opts.value))) : '';
   return (
-    '<div class="sj-qty-stepper" data-qty-stepper>' +
-    '<button type="button" class="sj-qty-btn" data-qty-dec aria-label="Kurangi qty">−</button>' +
-    '<input type="number" inputmode="numeric" min="0" step="1" class="sj-qty-input"' +
+    '<input type="number" inputmode="numeric" min="0" step="1" class="input num sj-qty-plain-input"' +
     (opts.id ? ' id="' + esc(opts.id) + '"' : '') +
     ' ' + opts.dataAttr +
     ' value="' + esc(valStr) + '"' +
     ' placeholder="' + esc(opts.placeholder ?? '0') + '"' +
-    ' aria-label="' + esc(opts.ariaLabel) + '" />' +
-    '<button type="button" class="sj-qty-btn" data-qty-inc aria-label="Tambah qty">+</button>' +
-    '</div>'
+    ' aria-label="' + esc(opts.ariaLabel) + '" />'
   );
 }
 
@@ -488,8 +479,6 @@ function buildArrivalCardsHtml(
     isSuperAdmin: boolean;
     emptyTitle: string;
     emptyDesc: string;
-    emptyCtaLabel?: string;
-    emptyCtaId?: string;
     suggestedByLineId?: Map<string, SuggestedReceiptCandidate[]>;
     whData?: any;
     warehouseId?: string;
@@ -498,10 +487,7 @@ function buildArrivalCardsHtml(
   if (list.length === 0) {
     return (
       '<div class="empty-state" style="padding:28px 16px">' +
-      '<p class="muted" style="margin:0 0 12px;font-size:14px">' + esc(opts.emptyDesc || opts.emptyTitle) + '</p>' +
-      (opts.emptyCtaLabel && opts.emptyCtaId
-        ? '<button type="button" class="btn btn-primary" id="' + esc(opts.emptyCtaId) + '">' + esc(opts.emptyCtaLabel) + '</button>'
-        : '') +
+      '<p class="muted" style="margin:0;font-size:14px">' + esc(opts.emptyDesc || opts.emptyTitle) + '</p>' +
       '</div>'
     );
   }
@@ -527,31 +513,28 @@ function buildArrivalCardsHtml(
             ? ' · Kurang ' + fmtNum(Math.abs(arr.totalVariance))
             : ' · Lebih ' + fmtNum(arr.totalVariance));
 
-    // LEVEL 1: KEDATANGAN (ID Kedatangan, Plat, Tanggal)
+    // LEVEL 1: KEDATANGAN (Clean header — entire row clickable, subtle chevron instead of redundant button)
     html +=
       '<div class="va-arrival-card" data-va-card="' + esc(arr.arrivalKey) + '">' +
-      '<div class="va-arrival-head" data-va-toggle="' + esc(arr.arrivalKey) + '">' +
+      '<div class="va-arrival-head" data-va-toggle="' + esc(arr.arrivalKey) + '" role="button" tabindex="0" aria-expanded="' + String(isExpanded) + '">' +
       '<div class="va-arrival-head-left">' +
       '<div class="va-arrival-title-row">' +
       '<span class="va-plate-badge">' + esc(arr.vehiclePlate || 'TANPA PLAT') + '</span>' +
-      '<span class="va-rcv-badge" title="ID unik kedatangan mobil">' + esc(arr.receivingId) + '</span>' +
       renderPlainStatusBadge(
         arrIsDone ? 'SELESAI' : arr.readinessCategory,
-        arrIsDone ? 'Selesai' : arr.readinessLabel,
+        arrIsDone ? (arr.hasForceCompleted ? 'Selesai Administratif' : 'Selesai') : arr.readinessLabel,
         arrIsDone
       ) +
-      (arr.hasAutoDraft && !arrIsDone ? '<span class="va-pill">Draft</span>' : '') +
-      (arr.hasForceCompleted ? '<span class="va-pill">Administratif</span>' : '') +
-      '<span class="va-pill is-sj">' + fmtNum(arr.totalSj) + ' SJ</span>' +
-      '<span class="va-pill">' + fmtNum(arr.totalLines) + ' Barang</span>' +
+      '<span class="muted mono" style="font-size:11.5px">' + esc(arr.receivingId) + '</span>' +
       '</div>' +
       '<div class="va-arrival-meta">' +
-      '<span>Tanggal: <strong>' + esc(formatDateId(arr.tgl)) + '</strong></span>' +
-      '<span>Supplier: <strong>' + esc(arr.suppliers.join(', ') || '—') + '</strong></span>' +
-      (arr.driverName ? '<span>Pengemudi: <strong>' + esc(arr.driverName) + '</strong></span>' : '') +
+      '<span>' + esc(formatDateId(arr.tgl)) + '</span>' +
+      '<span><strong>' + esc(arr.suppliers.join(', ') || '—') + '</strong></span>' +
+      '<span>' + fmtNum(arr.totalSj) + ' SJ · ' + fmtNum(arr.totalLines) + ' Barang</span>' +
+      (arr.driverName ? '<span>Pengemudi: ' + esc(arr.driverName) + '</span>' : '') +
       '</div>' +
       (arr.ambiguousCount > 0 && !arrIsDone
-        ? '<div class="muted" style="font-size:12px;color:#9a3412">⚠ ' + fmtNum(arr.ambiguousCount) + ' barang masuk cocok ke lebih dari 1 dokumen — periksa di bagian Perlu Diperiksa.</div>'
+        ? '<div class="muted" style="font-size:12px;color:#9a3412">⚠ ' + fmtNum(arr.ambiguousCount) + ' barang masuk cocok ke lebih dari 1 dokumen — cek Panel Perlu Pemeriksaan.</div>'
         : '') +
       '</div>' +
       '<div class="va-arrival-head-right">' +
@@ -559,9 +542,7 @@ function buildArrivalCardsHtml(
       '<div class="va-progress-nums"><span>' + esc(arrLineSummary) + '</span></div>' +
       '<div class="va-progress-track"><div class="va-progress-fill' + fillCls + '" style="width:' + arr.progressPct + '%"></div></div>' +
       '</div>' +
-      '<button type="button" class="btn btn-sm" data-va-toggle-btn="' + esc(arr.arrivalKey) + '">' +
-      (isExpanded ? 'Tutup' : 'Buka Detail') +
-      '</button>' +
+      '<span class="va-chevron' + (isExpanded ? ' is-open' : '') + '" aria-hidden="true">▸</span>' +
       '</div>' +
       '</div>';
 
@@ -656,27 +637,24 @@ function buildArrivalCardsHtml(
             '</div></div>';
         }
 
-        // Inline Add Line Panel (Fitur 1)
+        // Inline Add Line Panel (Fitur 1 — single Batal button)
         if (isAddingHere && !sj.allDone) {
           html +=
             '<div class="sj-line-panel" id="sj-add-line-panel">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">' +
-            '<strong style="font-size:14px">Tambah Barang ke SJ ' + esc(sj.sjNumber) + '</strong>' +
-            '<button type="button" class="btn btn-sm" id="sj-add-line-cancel">Batal</button>' +
-            '</div>' +
+            '<div style="margin-bottom:10px"><strong style="font-size:14px">Tambah Barang ke SJ ' + esc(sj.sjNumber) + '</strong></div>' +
             '<div class="form-grid">' +
             '<label class="field">Nomor PO *<input class="input mono" id="sj-al-po" list="sj-pos" value="' + esc(activeLineAddTarget!.defaultPo) + '" placeholder="Mis. PO-1001" /><div class="sj-field-error" id="sj-al-po-err"></div></label>' +
             '<label class="field">Cari Produk (Nama / SKU / Barcode) *<input class="input" id="sj-al-sku" list="sj-products-bc" placeholder="Ketik nama produk atau SKU…" /><div class="sj-field-error" id="sj-al-sku-err"></div></label>' +
-            '<div class="field"><span>Qty Dokumen (kosongkan jika belum tahu)</span>' +
-            renderQtyStepperControl({ id: 'sj-al-qty', dataAttr: 'data-al-qty', value: '', ariaLabel: 'Qty Dokumen barang baru', placeholder: 'Kosong' }) +
-            '<div class="sj-field-error" id="sj-al-qty-err"></div></div>' +
+            '<label class="field">Qty Dokumen (kosongkan jika belum tahu)' +
+            renderQtyInputControl({ id: 'sj-al-qty', dataAttr: 'data-al-qty', value: '', ariaLabel: 'Qty Dokumen barang baru', placeholder: 'Kosong' }) +
+            '<div class="sj-field-error" id="sj-al-qty-err"></div></label>' +
             (activeLineAddTarget!.requiresReason
               ? '<label class="field">Alasan Penambahan *<input class="input" id="sj-al-reason" maxlength="500" placeholder="Contoh: Susulan dari supplier, min. 5 karakter" /><div class="sj-field-error" id="sj-al-reason-err"></div></label>'
               : '<label class="field">Alasan (opsional)<input class="input" id="sj-al-reason" maxlength="500" placeholder="Opsional" /></label>') +
             '</div>' +
             '<div id="sj-al-general-err" class="sj-field-error" style="margin-top:4px"></div>' +
             '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;flex-wrap:wrap">' +
-            '<button type="button" class="btn" id="sj-add-line-cancel-2">Batal</button>' +
+            '<button type="button" class="btn" id="sj-add-line-cancel">Batal</button>' +
             '<button type="button" class="btn btn-primary" id="sj-add-line-submit">Simpan Barang</button>' +
             '</div></div>';
         }
@@ -850,22 +828,21 @@ function buildArrivalCardsHtml(
                 : '') +
               '</tr>';
 
-            // Inline Edit Qty Dokumen Panel with Before -> After Preview (Fitur 2)
+            // Inline Edit Qty Dokumen Panel with Before -> After Preview (Fitur 2 — single Batal button)
             if (opts.allowOperationalActions && !sj.allDone && activeLineEditId && activeLineEditId === ln.lineId && opts.whData && opts.warehouseId) {
               const prev = previewEditSuratJalanLineQty(opts.whData, opts.warehouseId, ln.lineId, ln.expectedQty);
               const reqReason = prev ? prev.requiresReason : true;
               html +=
                 '<tr><td colspan="' + colSpanTotal + '" style="padding:0;border-bottom:1.5px solid var(--accent-border)">' +
                 '<div class="sj-line-panel" id="sj-edit-qty-panel" style="margin:8px" data-edit-line-id="' + esc(ln.lineId) + '" data-edit-actual="' + esc(String(ln.receivedQty)) + '" data-edit-old-qty="' + esc(String(ln.expectedQty)) + '" data-edit-req-reason="' + (reqReason ? '1' : '0') + '">' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">' +
-                '<div><strong style="font-size:14px">Ubah Qty Dokumen — ' + esc(ln.line.nama || ln.line.sku) + '</strong>' +
-                '<div class="muted" style="font-size:12px">Hanya mengubah Qty Dokumen Surat Jalan. Qty Fisik (' + fmtNum(ln.receivedQty) + ') dan saldo stok tidak berubah.</div></div>' +
-                '<button type="button" class="btn btn-sm" id="sj-eq-cancel">Batal</button>' +
+                '<div style="margin-bottom:8px">' +
+                '<strong style="font-size:14px">Ubah Qty Dokumen — ' + esc(ln.line.nama || ln.line.sku) + '</strong>' +
+                '<div class="muted" style="font-size:12px">Hanya mengubah Qty Dokumen Surat Jalan. Qty Fisik (' + fmtNum(ln.receivedQty) + ') dan saldo stok tidak berubah.</div>' +
                 '</div>' +
                 '<div class="form-grid">' +
-                '<div class="field"><span>Qty Dokumen Baru (kosong / 0 = Data Belum Lengkap)</span>' +
-                renderQtyStepperControl({ id: 'sj-eq-qty', dataAttr: 'data-eq-qty', value: ln.expectedQty > 0 ? ln.expectedQty : '', ariaLabel: 'Qty Dokumen baru', placeholder: 'Kosong' }) +
-                '<div class="sj-field-error" id="sj-eq-qty-err"></div></div>' +
+                '<label class="field">Qty Dokumen Baru (kosong / 0 = Data Belum Lengkap)' +
+                renderQtyInputControl({ id: 'sj-eq-qty', dataAttr: 'data-eq-qty', value: ln.expectedQty > 0 ? ln.expectedQty : '', ariaLabel: 'Qty Dokumen baru', placeholder: 'Kosong' }) +
+                '<div class="sj-field-error" id="sj-eq-qty-err"></div></label>' +
                 '<label class="field">' + (reqReason ? 'Alasan Perubahan *' : 'Alasan Perubahan (opsional)') +
                 '<input class="input" id="sj-eq-reason" maxlength="500" placeholder="Contoh: Koreksi salah ketik dari kertas SJ (min. 5 karakter)" />' +
                 '<div class="sj-field-error" id="sj-eq-reason-err"></div></label>' +
@@ -883,7 +860,7 @@ function buildArrivalCardsHtml(
                 '</div>' +
                 '<div id="sj-eq-general-err" class="sj-field-error"></div>' +
                 '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;flex-wrap:wrap">' +
-                '<button type="button" class="btn" id="sj-eq-cancel-2">Batal</button>' +
+                '<button type="button" class="btn" id="sj-eq-cancel">Batal</button>' +
                 '<button type="button" class="btn btn-primary" id="sj-eq-submit">Simpan Perubahan</button>' +
                 '</div></div></td></tr>';
             }
@@ -913,11 +890,11 @@ function buildArrivalCardsHtml(
           '</tbody></table></div></div>';
       }
 
-      // Sticky bottom summary + primary CTA on mobile for the expanded open arrival
+      // Sticky bottom summary + primary CTA strictly on mobile (desktop already has 1 CTA in SJ header)
       if (opts.allowOperationalActions && !arrIsDone && arr.sjs.length > 0) {
         const primarySj = arr.sjs.find((s) => !s.allDone) || arr.sjs[0];
         html +=
-          '<div class="sj-sticky-bar">' +
+          '<div class="sj-sticky-bar is-mobile-only">' +
           '<div class="sj-line-summary">' + esc(arrLineSummary) + '</div>' +
           '<div class="sj-done-cta-wrap">' +
           '<button type="button" class="btn btn-primary" data-open-complete-sj="' + esc(primarySj.datedDocKey) + '" data-open-complete-arrival="' + esc(arr.arrivalKey) + '"' + (primarySj.canDoneAction ? '' : ' disabled') + '>Selesaikan Penerimaan</button>' +
@@ -1047,19 +1024,8 @@ export function renderDocumentComparison(root, d, _legacy) {
   const filteredActive = activeArrivalsAll.filter((arr) => {
     if (activeDateFrom && arr.tgl < activeDateFrom) return false;
     if (activeDateTo && arr.tgl > activeDateTo) return false;
-    if (activeStatusFilter !== 'all') {
-      if (activeStatusFilter === 'DRAFT_BARU') {
-        if (!arr.hasAutoDraft) return false;
-      } else if (
-        activeStatusFilter === 'SIAP_DONE' ||
-        activeStatusFilter === 'SIAP_DONE_SELISIH' ||
-        activeStatusFilter === 'DATA_BELUM_LENGKAP' ||
-        activeStatusFilter === 'BELUM_LENGKAP'
-      ) {
-        if (arr.readinessCategory !== activeStatusFilter) return false;
-      } else if (arr.simpleStatus !== activeStatusFilter) {
-        return false;
-      }
+    if (activeStatusFilter !== 'all' && arr.readinessCategory !== activeStatusFilter) {
+      return false;
     }
     return matchesArrivalQuery(arr, activeSearch);
   });
@@ -1069,13 +1035,6 @@ export function renderDocumentComparison(root, d, _legacy) {
     if (doneDateTo && arr.tgl > doneDateTo) return false;
     return matchesArrivalQuery(arr, doneSearch);
   });
-
-  const kpiMenunggu = activeArrivalsAll.filter((a) => a.simpleStatus === 'MENUNGGU').length;
-  const kpiProses = activeArrivalsAll.filter((a) => a.simpleStatus === 'PROSES').length;
-  const kpiReady = activeArrivalsAll.filter((a) => a.canSubmitAllDone).length;
-  const kpiPeriksa = activeArrivalsAll.filter((a) => a.simpleStatus === 'PERLU_PEMERIKSAAN').length;
-  const kpiSelesai = completedArrivalsAll.length;
-  const ambiguousGroupCount = unregisteredPlates.filter((u) => u.reviewKind === 'AMBIGUOUS_MATCH').length;
 
   const headerActions =
     suratJalanTab === 'aktif'
@@ -1148,14 +1107,6 @@ export function renderDocumentComparison(root, d, _legacy) {
     html += renderSimplifiedCreateFormHtml(builderState, warehouseName, master, masterByCode, register, receipts);
   }
 
-  html +=
-    '<div class="va-kpi-grid">' +
-    '<button type="button" class="va-kpi va-kpi-btn' + (activeStatusFilter === 'MENUNGGU' ? ' is-selected' : '') + '" data-kpi-status="MENUNGGU"><div class="va-kpi-label">Menunggu</div><div class="va-kpi-value num">' + fmtNum(kpiMenunggu) + '</div><div class="va-kpi-sub">Belum ada penerimaan</div></button>' +
-    '<button type="button" class="va-kpi va-kpi-btn is-info' + (activeStatusFilter === 'PROSES' ? ' is-selected' : '') + '" data-kpi-status="PROSES"><div class="va-kpi-label">Proses</div><div class="va-kpi-value num">' + fmtNum(kpiProses) + '</div><div class="va-kpi-sub">' + (kpiReady > 0 ? fmtNum(kpiReady) + ' siap diselesaikan' : 'Sedang diterima') + '</div></button>' +
-    '<button type="button" class="va-kpi va-kpi-btn is-warn' + (activeStatusFilter === 'PERLU_PEMERIKSAAN' ? ' is-selected' : '') + '" data-kpi-status="PERLU_PEMERIKSAAN"><div class="va-kpi-label">Perlu Pemeriksaan</div><div class="va-kpi-value num">' + fmtNum(kpiPeriksa) + '</div><div class="va-kpi-sub">' + (ambiguousGroupCount > 0 ? fmtNum(ambiguousGroupCount) + ' perlu tautan Admin' : 'Selisih / supplier / SKU') + '</div></button>' +
-    '<button type="button" class="va-kpi va-kpi-btn is-ok" data-kpi-tab="selesai"><div class="va-kpi-label">Selesai</div><div class="va-kpi-value num">' + fmtNum(kpiSelesai) + '</div><div class="va-kpi-sub">Lihat tab Selesai</div></button>' +
-    '</div>';
-
   // Precompute proactive "SKU Sudah Pernah Masuk" suggestions per open SJ line (never auto-counted!)
   const sharedAnalysisNow = analyzeWarehouseSuratJalan(d, warehouse);
   const suggestedByLineId = new Map<string, SuggestedReceiptCandidate[]>();
@@ -1171,27 +1122,34 @@ export function renderDocumentComparison(root, d, _legacy) {
   }
   const ignoredReceipts = buildIgnoredReceiptsList(d.masuk);
 
-  const kpiSiapDone = activeArrivalsAll.filter((a) => a.readinessCategory === 'SIAP_DONE').length;
-  const kpiSiapDoneSelisih = activeArrivalsAll.filter((a) => a.readinessCategory === 'SIAP_DONE_SELISIH').length;
-  const kpiDataBelumLengkap = activeArrivalsAll.filter((a) => a.readinessCategory === 'DATA_BELUM_LENGKAP').length;
-  const kpiDraftBaru = activeArrivalsAll.filter((a) => a.hasAutoDraft).length;
-  const kpiBelumLengkap = activeArrivalsAll.filter((a) => a.readinessCategory === 'BELUM_LENGKAP').length;
+  const cntSiapDone = activeArrivalsAll.filter((a) => a.readinessCategory === 'SIAP_DONE').length;
+  const cntSiapSelisih = activeArrivalsAll.filter((a) => a.readinessCategory === 'SIAP_DONE_SELISIH').length;
+  const cntPeriksa = activeArrivalsAll.filter((a) => a.readinessCategory === 'PERLU_PEMERIKSAAN').length;
+  const cntDataKurang = activeArrivalsAll.filter((a) => a.readinessCategory === 'DATA_BELUM_LENGKAP').length;
+  const cntBelumTerima = activeArrivalsAll.filter((a) => a.readinessCategory === 'BELUM_LENGKAP').length;
+
+  const activeFilterPills: Array<[string, string, number]> = [
+    ['all', 'Semua Aktif', activeArrivalsAll.length],
+    ['SIAP_DONE', 'Cocok', cntSiapDone],
+    ['SIAP_DONE_SELISIH', 'Selisih', cntSiapSelisih],
+    ['PERLU_PEMERIKSAAN', 'Perlu Diperiksa', cntPeriksa],
+    ['DATA_BELUM_LENGKAP', 'Data Belum Lengkap', cntDataKurang],
+    ['BELUM_LENGKAP', 'Belum Diterima', cntBelumTerima],
+  ];
 
   html +=
     '<div class="card">' +
+    '<div class="sj-filter-pills" role="group" aria-label="Filter status Surat Jalan aktif">' +
+    activeFilterPills
+      .map(
+        ([val, lbl, cnt]) =>
+          '<button type="button" class="sj-filter-pill' + (activeStatusFilter === val ? ' is-active' : '') + '" data-arr-pill="' + val + '">' +
+          '<span>' + lbl + '</span><span class="sj-filter-pill-count">(' + fmtNum(cnt) + ')</span></button>'
+      )
+      .join('') +
+    '</div>' +
     '<div class="toolbar">' +
-    '<div class="search-wrap" style="flex:1;min-width:220px"><input id="va-arr-search" type="search" class="input" placeholder="Cari ID Kedatangan, No. SJ, No. PO, SKU, plat, supplier…" value="' + esc(activeSearch) + '" /></div>' +
-    '<select id="va-arr-status" class="input filter-select" aria-label="Filter status aktif">' +
-    '<option value="all"' + (activeStatusFilter === 'all' ? ' selected' : '') + '>Semua Aktif (' + fmtNum(activeArrivalsAll.length) + ')</option>' +
-    '<option value="SIAP_DONE"' + (activeStatusFilter === 'SIAP_DONE' ? ' selected' : '') + '>Cocok (' + fmtNum(kpiSiapDone) + ')</option>' +
-    '<option value="SIAP_DONE_SELISIH"' + (activeStatusFilter === 'SIAP_DONE_SELISIH' ? ' selected' : '') + '>Kurang / Lebih (' + fmtNum(kpiSiapDoneSelisih) + ')</option>' +
-    '<option value="DATA_BELUM_LENGKAP"' + (activeStatusFilter === 'DATA_BELUM_LENGKAP' ? ' selected' : '') + '>Data Belum Lengkap (' + fmtNum(kpiDataBelumLengkap) + ')</option>' +
-    '<option value="DRAFT_BARU"' + (activeStatusFilter === 'DRAFT_BARU' ? ' selected' : '') + '>Draft SJ Baru (' + fmtNum(kpiDraftBaru) + ')</option>' +
-    '<option value="PERLU_PEMERIKSAAN"' + (activeStatusFilter === 'PERLU_PEMERIKSAAN' ? ' selected' : '') + '>Perlu Diperiksa (' + fmtNum(kpiPeriksa) + ')</option>' +
-    '<option value="BELUM_LENGKAP"' + (activeStatusFilter === 'BELUM_LENGKAP' ? ' selected' : '') + '>Belum Diterima (' + fmtNum(kpiBelumLengkap) + ')</option>' +
-    '<option value="MENUNGGU"' + (activeStatusFilter === 'MENUNGGU' ? ' selected' : '') + '>Menunggu</option>' +
-    '<option value="PROSES"' + (activeStatusFilter === 'PROSES' ? ' selected' : '') + '>Proses</option>' +
-    '</select>' +
+    '<div class="search-wrap" style="flex:1;min-width:220px"><input id="va-arr-search" type="search" class="input" placeholder="Cari No. SJ, No. PO, SKU, plat mobil, supplier…" value="' + esc(activeSearch) + '" /></div>' +
     '<input id="va-arr-from" type="date" class="input filter-date" value="' + esc(activeDateFrom) + '" aria-label="Dari tanggal" />' +
     '<input id="va-arr-to" type="date" class="input filter-date" value="' + esc(activeDateTo) + '" aria-label="Sampai tanggal" />' +
     '<button type="button" class="btn btn-sm" id="va-arr-export-btn">' + iconSvg('download') + '<span>Export Excel</span></button>' +
@@ -1201,8 +1159,6 @@ export function renderDocumentComparison(root, d, _legacy) {
       isSuperAdmin,
       emptyTitle: 'Belum ada Surat Jalan aktif.',
       emptyDesc: 'Belum ada Surat Jalan aktif yang cocok dengan filter ini.',
-      emptyCtaLabel: '+ Buat Surat Jalan',
-      emptyCtaId: 'va-empty-create-btn',
       suggestedByLineId,
       whData: d,
       warehouseId: warehouse,
@@ -1288,8 +1244,6 @@ export function renderDocumentComparison(root, d, _legacy) {
                 '<button type="button" class="btn btn-sm" data-link-receipt-to-sj="' + esc(r.id) + '">Hubungkan ke SJ</button>' +
                 '<details class="sj-more-menu"><summary class="sj-more-trigger" aria-label="Aksi lainnya">⋯</summary>' +
                 '<div class="sj-more-list">' +
-                '<button type="button" class="sj-more-item" data-review-detail="' + esc(r.id) + '"><span>Lihat Detail</span></button>' +
-                '<button type="button" class="sj-more-item is-warn" data-review-investigate="' + esc(r.id) + '"><span>' + (isInv ? 'Edit Catatan Investigasi' : 'Tandai Investigasi') + '</span></button>' +
                 '<button type="button" class="sj-more-item" data-review-ignore="' + esc(r.id) + '"><span>Abaikan dari Daftar SJ</span></button>' +
                 '</div></details></div></td></tr>'
               );
@@ -1342,11 +1296,12 @@ export function renderDocumentComparison(root, d, _legacy) {
                 '<td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td>' +
                 '<td>' + esc((r.by || '-') + (r.ket ? ' · ' + r.ket : '')) + '</td>' +
                 '<td class="right" style="white-space:nowrap">' +
-                '<button type="button" class="btn btn-primary btn-sm" data-link-receipt-to-sj="' + esc(r.id) + '">Hubungkan ke SJ</button> ' +
-                '<button type="button" class="btn btn-sm" data-review-detail="' + esc(r.id) + '">Detail</button> ' +
-                '<button type="button" class="btn btn-sm" data-review-investigate="' + esc(r.id) + '">' + (isInv ? 'Edit Catatan' : 'Investigasi') + '</button> ' +
-                '<button type="button" class="btn btn-sm" data-review-ignore="' + esc(r.id) + '">Abaikan</button>' +
-                '</td></tr>'
+                '<div style="display:inline-flex;align-items:center;gap:6px">' +
+                '<button type="button" class="btn btn-primary btn-sm" data-link-receipt-to-sj="' + esc(r.id) + '">Hubungkan ke SJ</button>' +
+                '<details class="sj-more-menu"><summary class="sj-more-trigger" aria-label="Aksi lainnya">⋯</summary>' +
+                '<div class="sj-more-list">' +
+                '<button type="button" class="sj-more-item" data-review-ignore="' + esc(r.id) + '"><span>Abaikan dari Daftar SJ</span></button>' +
+                '</div></details></div></td></tr>'
               );
             })
             .join('') +
@@ -1396,17 +1351,15 @@ export function renderDocumentComparison(root, d, _legacy) {
     '</div></div>';
 
   // =========================================================================
-  // TAB 3: RIWAYAT (FULL HISTORICAL LEDGER — SIMPLIFIED FOR ADMIN!)
+  // TAB 3: RIWAYAT (CLEAN READ-ONLY LEDGER + EXCEL EXPORT)
   // =========================================================================
   html += '<div class="card" data-sj-panel="riwayat"' + (suratJalanTab !== 'riwayat' ? ' hidden' : '') + '>';
   html +=
     '<div class="card-header">' +
     '<div><h2 class="card-title">Riwayat Surat Jalan</h2>' +
-    '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Telusuri seluruh riwayat Surat Jalan berdasarkan Nomor SJ, PO, SKU, status, dan rentang tanggal.</p></div>' +
-    '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+    '<p class="muted" style="margin:2px 0 0;font-size:12.5px">Telusuri seluruh riwayat Surat Jalan berdasarkan Nomor SJ, PO, SKU, plat, atau supplier.</p></div>' +
     '<button type="button" class="btn btn-sm" id="sj-export">' + iconSvg('download') + '<span>Download Excel</span></button>' +
-    '<button type="button" class="btn btn-sm" id="sj-recap" aria-expanded="false" aria-controls="sj-daily">Rekap Produk Harian</button>' +
-    '</div></div>';
+    '</div>';
 
   html +=
     '<div class="seg-group" role="tablist" aria-label="Filter status riwayat" style="margin-bottom:12px">' +
@@ -1420,50 +1373,10 @@ export function renderDocumentComparison(root, d, _legacy) {
 
   html +=
     '<div class="toolbar">' +
-    '<div class="search-wrap" style="flex:1;min-width:220px"><input id="sj-find" class="input" type="search" placeholder="Cari Nomor SJ, Nomor PO, SKU, atau nama barang…" /></div>' +
-    '<select id="sj-supplier-filter" class="input filter-select" aria-label="Filter supplier">' +
-    '<option value="">Semua Supplier</option>' +
-    suppliers.map((sup) => '<option value="' + esc(sup) + '">' + esc(sup) + '</option>').join('') +
-    '</select>' +
-    '<select id="sj-date-kind" class="input filter-select" aria-label="Jenis tanggal">' +
-    '<option value="all">Tanggal SJ atau Masuk</option>' +
-    '<option value="sj">Tanggal Surat Jalan</option>' +
-    '<option value="receipt">Tanggal Barang Masuk</option>' +
-    '</select>' +
+    '<div class="search-wrap" style="flex:1;min-width:220px"><input id="sj-find" class="input" type="search" placeholder="Cari No. SJ, No. PO, SKU, nama barang, plat, atau supplier…" /></div>' +
     '<input id="sj-date-from" class="input filter-date" type="date" aria-label="Dari tanggal" />' +
     '<input id="sj-date-to" class="input filter-date" type="date" aria-label="Sampai tanggal" />' +
-    '</div>' +
-    '<div class="table-wrap" id="sj-daily" hidden style="margin-bottom:12px"></div>';
-  const missingDocReceipts = receipts.filter((r) => !documentNumber(r));
-  if (missingDocReceipts.length) {
-    html +=
-      '<details style="margin:0 0 12px"><summary class="btn btn-sm">Barang Masuk Tanpa No. Dokumen (' +
-      fmtNum(missingDocReceipts.length) +
-      ')</summary>' +
-      '<div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Tanggal</th><th>Plat</th><th>SKU</th><th>Barang</th><th>Lokasi</th><th class="right">Qty</th><th>PIC</th></tr></thead><tbody>' +
-      [...missingDocReceipts]
-        .sort((a, b) => String(b.tgl || '').localeCompare(String(a.tgl || '')))
-        .map(
-          (row) =>
-            '<tr><td class="mono">' +
-            esc(row.tgl || '—') +
-            '</td><td class="mono">' +
-            esc(row.vehicle_plate_number || row.noPlat || '—') +
-            '</td><td class="mono">' +
-            esc(row.sku || row.barcode || '—') +
-            '</td><td>' +
-            esc(row.nama || '—') +
-            '</td><td>' +
-            esc(row.lok || '—') +
-            '</td><td class="right num">' +
-            fmtNum(row.qty || 0) +
-            '</td><td>' +
-            esc(row.by || '—') +
-            '</td></tr>'
-        )
-        .join('') +
-      '</tbody></table></div></details>';
-  }
+    '</div>';
   html +=
     '<p id="sj-filter-count" class="muted" style="font-size:12.5px;margin:0 0 10px" role="status"></p>' +
     '<div class="table-wrap"><table><thead><tr><th>No. Surat Jalan</th><th>Plat &amp; PO</th><th>Tgl. Surat Jalan</th><th>Tgl. Barang Masuk</th><th>Status</th></tr></thead><tbody>';
@@ -1525,9 +1438,9 @@ export function renderDocumentComparison(root, d, _legacy) {
     const docReceivingId =
       extractArrivalIdFromScopedKey(doc) ||
       String(documentLines[0]?.receivingId || documentLines[0]?.arrivalId || '');
-    const docBaseKey = extractBaseDatedKey(doc);
+    const docArrivalGroupKey = documentLines[0] ? getArrivalGroupKey(documentLines[0]) : '';
     html +=
-      '<tr data-sj-doc="' + esc(doc) + '" data-sj-queue="' + queueBucket + '" data-sj-suppliers="' + esc(docSuppliers.join('|')) + '">' +
+      '<tr data-sj-doc="' + esc(doc) + '" data-sj-queue="' + queueBucket + '">' +
       '<td><button type="button" class="btn btn-sm" data-sj-detail aria-expanded="false">' + esc(JSON.parse(doc)[0]) + '</button>' +
       (docReceivingId ? '<div class="muted mono" style="font-size:10.5px;margin-top:2px">' + esc(docReceivingId) + '</div>' : '') +
       '</td>' +
@@ -1555,13 +1468,8 @@ export function renderDocumentComparison(root, d, _legacy) {
               snapshot: compLine.sjCompletionSnapshot,
             })
           : '') +
-      (documentLines.length && !isClosedDoc
-        ? '<div class="toolbar" style="margin-bottom:8px"><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn btn-sm" data-sj-edit="' + esc(doc) + '">Edit SJ</button>' +
-          '<button type="button" class="btn btn-sm btn-danger" data-sj-delete="' + esc(doc) + '">Hapus SJ</button></div>' +
-          '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-          '<button type="button" class="btn ' + (matched ? 'btn-primary ' : '') + 'btn-sm" data-open-complete-sj="' + esc(docBaseKey) + '" data-open-complete-arrival="' + esc(docReceivingId) + '">Selesaikan Penerimaan</button>' +
-          (isSuperAdmin ? '<button type="button" class="btn btn-sm btn-force-complete" data-force-complete-sj="' + esc(docBaseKey) + '" data-force-complete-arrival="' + esc(docReceivingId) + '">Selesaikan Administratif</button>' : '') +
-          '</div></div>'
+      (documentLines.length && !isClosedDoc && docArrivalGroupKey
+        ? '<div style="display:flex;justify-content:flex-end;margin-bottom:8px"><button type="button" class="btn btn-sm" data-jump-active-arrival="' + esc(docArrivalGroupKey) + '">Kelola di Tab Aktif →</button></div>'
         : '') +
       [...new Set(documentLines.filter((r) => r.created_by).map((r) => String(r.created_by)))]
         .map((name) => '<p class="muted" style="margin:0 0 6px;font-size:12px">Admin penginput: <strong>' + esc(name) + '</strong></p>')
@@ -1603,41 +1511,6 @@ export function renderDocumentComparison(root, d, _legacy) {
   html += '</div>';
 
   root.innerHTML = html;
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-note-line]').forEach(button => {
-    const id = button.dataset.noteLine;
-    const original = register.find(r => r.id === id);
-    const previous = String(original?.productNote || '');
-    button.onclick = async () => {
-      if (!original || !id || warehouse !== appState.W.cur || !['admin','super_admin'].includes(getEffectiveRole())) return;
-      const input = button.closest('details')?.querySelector('textarea');
-      if (!input) return;
-      const note = input.value.trim().slice(0,500);
-      if (note === previous) return showToast('Keterangan belum berubah.', 'warn');
-      if (!note) {
-        const ok = await confirmActionModal({
-          title: 'Hapus Keterangan Produk',
-          message: 'Hapus keterangan untuk SKU ' + original.sku + ' (' + (original.nama || original.sku) + ')?',
-          impact: 'Saldo stok dan Qty Surat Jalan tidak berubah. Perubahan tercatat di Audit Log.',
-          confirmLabel: 'Ya, Hapus',
-          danger: true,
-        });
-        if (!ok) return;
-      }
-      const data = curData();
-      const row = filterActiveRecords(data.inboundRegister).find(r => r.id === id);
-      if (!row || row.forceCompleted || row.sku !== original.sku || String(row.productNote || '') !== previous)
-        return showToast('Data berubah. Buka ulang detail SJ.', 'warn');
-      const before = {...row};
-      if (note) row.productNote = note;
-      else delete row.productNote;
-      stampUpdateMetadata(row,before);
-      recordAuditEvent(data,{module:'SURAT_JALAN',action:'UPDATE_PRODUCT_NOTE',entityId:id,
-        entityLabel:row.noDoc + ' · ' + row.sku,summary:(note ? 'Simpan' : 'Hapus') + ' keterangan produk ' + row.sku,before,after:row});
-      writeWarehouseData(warehouse,data);
-      renderApp();
-      showToast(note ? 'Keterangan produk disimpan.' : 'Keterangan produk dihapus.', 'ok');
-    };
-  });
   if (warehouse === 'gp1') {
     const savePackingInline = async (id: string, remove: boolean, triggerBtn?: HTMLButtonElement) => {
       const original = register.find(r => r.id === id);
@@ -1721,16 +1594,9 @@ export function renderDocumentComparison(root, d, _legacy) {
   (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-link-receipt-to-sj]').forEach(button => {
     button.onclick = () => openTargetLinePickerForReceipt(warehouse, button.dataset.linkReceiptToSj!, button);
   });
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-review-detail]').forEach((button) => {
-    button.onclick = () => {
-      const rid = button.dataset.reviewDetail || '';
-      const row = filterActiveRecords(curData().masuk).find((r: any) => String(r.id) === String(rid));
-      if (row) openTransactionDetailModal(row, { moduleLabel: 'BARANG MASUK' });
-    };
-  });
   const submitReceiptReview = async (
     receiptId: string,
-    status: 'ignored' | 'investigate' | 'open',
+    status: 'ignored' | 'open',
     note: string
   ) => {
     const actor = String(window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin');
@@ -1756,47 +1622,10 @@ export function renderDocumentComparison(root, d, _legacy) {
     showToast(
       status === 'ignored'
         ? 'Transaksi diabaikan dari rekonsiliasi SJ (stok tidak berubah).'
-        : status === 'investigate'
-          ? 'Catatan investigasi disimpan.'
-          : 'Transaksi dipulihkan ke panel pemeriksaan.',
+        : 'Transaksi dipulihkan ke panel pemeriksaan.',
       'ok'
     );
   };
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-review-investigate]').forEach((btn) => {
-    btn.onclick = () => {
-      const rid = btn.dataset.reviewInvestigate || '';
-      const row = filterActiveRecords(curData().masuk).find((r: any) => String(r.id) === String(rid));
-      if (!rid || !row) return;
-      openInlineFormPanel({
-        anchor: btn,
-        fallbackContainer: root,
-        groupScope: btn.closest('.card') || root,
-        panelKey: 'review-inv-' + rid,
-        mode: 'table-row',
-        tone: 'warn',
-        title: 'Catatan Investigasi SKU',
-        subtitle: 'Tandai transaksi Barang Masuk ini untuk penelusuran Admin sebelum dihubungkan ke Surat Jalan.',
-        metaItems: [
-          { label: 'SKU', value: String(row.sku || '-'), mono: true },
-          { label: 'Nama Produk', value: String(row.nama || '-') },
-          { label: 'Qty Aktual', value: '+' + fmtNum(row.qty || 0) + ' PCS', mono: true },
-          { label: 'Plat / Tgl', value: String(row.vehicle_plate_number || row.noPlat || '—') + ' · ' + formatDateId(row.tgl || ''), mono: true },
-        ],
-        impact: 'Menyimpan catatan investigasi tidak mengubah saldo stok dan tercatat otomatis di Audit Log.',
-        fieldLabel: 'Alasan / Catatan Investigasi (min. 3 karakter)',
-        fieldType: 'textarea',
-        placeholder: 'Contoh: Plat berbeda dari dokumen SJ, sedang konfirmasi dengan PIC bongkar…',
-        initialValue: String(row.reconciliationNote || ''),
-        required: true,
-        minLength: 3,
-        maxLength: 500,
-        confirmLabel: 'Simpan Catatan',
-        onSubmit: async (note) => {
-          await submitReceiptReview(rid, 'investigate', note);
-        },
-      });
-    };
-  });
   (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-review-ignore]').forEach((btn) => {
     btn.onclick = () => {
       const rid = btn.dataset.reviewIgnore || '';
@@ -1816,7 +1645,7 @@ export function renderDocumentComparison(root, d, _legacy) {
           { label: 'Nama Produk', value: String(row.nama || '-') },
           { label: 'Qty Aktual', value: '+' + fmtNum(row.qty || 0) + ' PCS', mono: true },
         ],
-        impact: 'Stok gudang tetap utuh dan transaksi tetap tersimpan di histori. Anda dapat memulihkannya kapan saja lewat drawer Transaksi Diabaikan.',
+        impact: 'Stok gudang tetap utuh dan transaksi tetap tersimpan di histori. Anda dapat memulihkannya kapan saja lewat Transaksi Diabaikan.',
         impactTone: 'warn',
         fieldLabel: 'Alasan Diabaikan (opsional)',
         fieldType: 'textarea',
@@ -1846,16 +1675,10 @@ export function renderDocumentComparison(root, d, _legacy) {
       }
     };
   });
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-kpi-status]').forEach((btn) => {
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-arr-pill]').forEach((btn) => {
     btn.onclick = () => {
-      const targetStatus = btn.dataset.kpiStatus || 'all';
-      activeStatusFilter = activeStatusFilter === targetStatus ? 'all' : targetStatus;
-      renderApp();
-    };
-  });
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-kpi-tab]').forEach((btn) => {
-    btn.onclick = () => {
-      suratJalanTab = (btn.dataset.kpiTab || 'selesai') as SuratJalanTab;
+      const targetVal = btn.dataset.arrPill || 'all';
+      activeStatusFilter = targetVal;
       renderApp();
     };
   });
@@ -1870,6 +1693,20 @@ export function renderDocumentComparison(root, d, _legacy) {
 
   (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-tab]').forEach((btn) => {
     btn.onclick = () => switchTab((btn.dataset.sjTab || 'aktif') as SuratJalanTab);
+  });
+
+  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-jump-active-arrival]').forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.jumpActiveArrival || '';
+      if (!key) return;
+      activeStatusFilter = 'all';
+      activeSearch = '';
+      activeDateFrom = '';
+      activeDateTo = '';
+      expandedArrivalKeys.add(key);
+      suratJalanTab = 'aktif';
+      renderApp();
+    };
   });
 
   const toggleCreateBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-toggle-create-btn');
@@ -1895,38 +1732,6 @@ export function renderDocumentComparison(root, d, _legacy) {
       renderApp();
     };
   }
-  const emptyCreateBtn = (root as HTMLElement).querySelector<HTMLButtonElement>('#va-empty-create-btn');
-  if (emptyCreateBtn) {
-    emptyCreateBtn.onclick = () => {
-      builderState = createEmptyBuilderState();
-      createWizardStep = 1;
-      wizardErrors = {};
-      autoFillState = null;
-      showCreateForm = true;
-      suratJalanTab = 'aktif';
-      renderApp();
-    };
-  }
-
-  // =========================================================================
-  // QTY STEPPER (- / +) HANDLERS (ALL STEPPERS: WIZARD, AUTO-FILL, ADD/EDIT)
-  // =========================================================================
-  (root as HTMLElement).querySelectorAll<HTMLElement>('[data-qty-stepper]').forEach((wrap) => {
-    const inp = wrap.querySelector<HTMLInputElement>('input');
-    const dec = wrap.querySelector<HTMLButtonElement>('[data-qty-dec]');
-    const inc = wrap.querySelector<HTMLButtonElement>('[data-qty-inc]');
-    if (!inp) return;
-    const stepBy = (delta: number) => {
-      const cur = Number(inp.value);
-      const base = Number.isFinite(cur) && cur > 0 ? Math.floor(cur) : 0;
-      const next = Math.max(0, base + delta);
-      inp.value = next > 0 ? String(next) : '';
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-      inp.focus();
-    };
-    if (dec) dec.onclick = () => stepBy(-1);
-    if (inc) inc.onclick = () => stepBy(1);
-  });
 
   // =========================================================================
   // FITUR 1 & 2: TAMBAH BARANG, UBAH QTY DOKUMEN (LIVE PREVIEW), HAPUS BARIS & RIWAYAT
@@ -1978,7 +1783,6 @@ export function renderDocumentComparison(root, d, _legacy) {
       renderApp();
     };
     addLinePanel.querySelector<HTMLButtonElement>('#sj-add-line-cancel')?.addEventListener('click', closeAddLine);
-    addLinePanel.querySelector<HTMLButtonElement>('#sj-add-line-cancel-2')?.addEventListener('click', closeAddLine);
     const submitAddBtn = addLinePanel.querySelector<HTMLButtonElement>('#sj-add-line-submit');
     if (submitAddBtn) {
       const addIdemKey = 'addln_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9);
@@ -2128,7 +1932,6 @@ export function renderDocumentComparison(root, d, _legacy) {
       renderApp();
     };
     editQtyPanel.querySelector<HTMLButtonElement>('#sj-eq-cancel')?.addEventListener('click', closeEditQty);
-    editQtyPanel.querySelector<HTMLButtonElement>('#sj-eq-cancel-2')?.addEventListener('click', closeEditQty);
 
     const refreshEditPreview = () => {
       if (!qtyEl || !afterBox) return;
@@ -2299,172 +2102,6 @@ export function renderDocumentComparison(root, d, _legacy) {
   });
 
   // =========================================================================
-  // NORMAL OPERATIONAL SUBMIT DONE (SCOPED BY RECEIVING ID / ARRIVAL KEY)
-  // =========================================================================
-  function submitDone(selected: string[], arrivalScopeKey?: string) {
-    if (warehouse !== appState.W.cur) return;
-    const data = curData();
-    const activeReg = filterActiveRecords(data.inboundRegister);
-    const resolve = receiptKeyFor(activeReg);
-    const freshArrivals = buildVehicleArrivals(data.inboundRegister, data.masuk);
-    const activeMasukById = new Map(filterActiveRecords(data.masuk).map((r) => [String(r.id), r]));
-    const cleanScope = String(arrivalScopeKey || '').trim();
-    const approvals: Array<{
-      doc: string;
-      header: any;
-      targets: any[];
-      plateMatchedIds: Set<string>;
-      lineMetaByReceiptId: Map<string, { sjNumber: string; poNumber: string; arrivalId: string; inboundLineId: string }>;
-    }> = [];
-    const selectedSet = new Set(selected.map(extractBaseDatedKey));
-    const registerByDoc = new Map<string, any[]>();
-    const receiptByDoc = new Map<string, any[]>();
-    const plateMatchedByDoc = new Map<
-      string,
-      { rows: any[]; ids: Set<string>; meta: Map<string, { sjNumber: string; poNumber: string; arrivalId: string; inboundLineId: string }> }
-    >();
-
-    for (const row of activeReg) {
-      const doc = datedKey(row);
-      if (!selectedSet.has(doc)) continue;
-      if (cleanScope && getArrivalGroupKey(row) !== cleanScope) continue;
-      const lines = registerByDoc.get(doc) || [];
-      lines.push(row);
-      registerByDoc.set(doc, lines);
-    }
-    for (const row of [...filterActiveRecords(data.masuk), ...packingReceipts(activeReg)]) {
-      const doc = resolve(row);
-      if (!selectedSet.has(doc)) continue;
-      if (cleanScope) {
-        const rArr = String(row.arrivalId || row.receivingId || '').trim();
-        if (rArr && rArr !== cleanScope) continue;
-      }
-      const lines = receiptByDoc.get(doc) || [];
-      lines.push(row);
-      receiptByDoc.set(doc, lines);
-    }
-
-    for (const arr of freshArrivals) {
-      if (cleanScope && arr.arrivalKey !== cleanScope) continue;
-      for (const sj of arr.sjs) {
-        if (!selectedSet.has(sj.datedDocKey)) continue;
-        const existingDocRows = receiptByDoc.get(sj.datedDocKey) || [];
-        const existingIds = new Set(existingDocRows.map((r) => String(r.id)));
-        const bucket = plateMatchedByDoc.get(sj.datedDocKey) || { rows: [], ids: new Set<string>(), meta: new Map() };
-        for (const po of sj.pos) {
-          for (const ln of po.lines) {
-            for (const rec of ln.receipts) {
-              const isSplitAlloc = Boolean(rec._allocatedFromId);
-              const rid = String(rec._allocatedFromId || rec.id || '');
-              if (!rid || existingIds.has(rid) || bucket.ids.has(rid)) continue;
-              const realRow = activeMasukById.get(rid);
-              if (!realRow || documentNumber(realRow)) continue;
-              bucket.ids.add(rid);
-              bucket.rows.push(realRow);
-              bucket.meta.set(rid, {
-                sjNumber: sj.sjNumber,
-                poNumber: isSplitAlloc ? '' : po.poNumber,
-                arrivalId: arr.arrivalId || arr.receivingId || '',
-                inboundLineId: isSplitAlloc ? '' : ln.lineId,
-              });
-            }
-          }
-        }
-        plateMatchedByDoc.set(sj.datedDocKey, bucket);
-      }
-    }
-
-    for (const doc of selectedSet) {
-      const registerRows = registerByDoc.get(doc) || [];
-      const pm = plateMatchedByDoc.get(doc);
-      const receiptRows = [...(receiptByDoc.get(doc) || []), ...(pm ? pm.rows : [])];
-      const targets = receiptRows.filter((row) => !isMasukAncanthoDone(row));
-      const expectedBySku = new Map<string, number>();
-      const actualBySku = new Map<string, number>();
-      for (const r of registerRows) {
-        const sku = normSku(r.sku || r.barcode);
-        if (sku) expectedBySku.set(sku, (expectedBySku.get(sku) || 0) + Number(r.qty || 0));
-      }
-      for (const r of receiptRows) {
-        const sku = normSku(r.sku || r.barcode);
-        if (sku) actualBySku.set(sku, (actualBySku.get(sku) || 0) + Number(r.qty || 0));
-      }
-      const allSkusMatched =
-        expectedBySku.size > 0 &&
-        expectedBySku.size === actualBySku.size &&
-        [...expectedBySku.entries()].every(([sku, qty]) => qty > 0 && actualBySku.get(sku) === qty);
-      if (!allSkusMatched || !registerRows[0] || !targets.length || hasSupplierMismatch(registerRows, receiptRows)) {
-        showToast('Periksa kembali qty, supplier, atau status ' + label(doc) + ' sebelum Selesaikan Penerimaan.', 'warn');
-        return;
-      }
-      approvals.push({
-        doc,
-        header: registerRows[0],
-        targets,
-        plateMatchedIds: pm ? pm.ids : new Set(),
-        lineMetaByReceiptId: pm ? pm.meta : new Map(),
-      });
-    }
-    if (!approvals.length) return;
-    const actor = appState.masukAdminName || appState.W.user;
-    for (const { doc, header, targets, plateMatchedIds, lineMetaByReceiptId } of approvals) {
-      for (const row of targets) {
-        const before = { ...row };
-        if (row.packingLine) {
-          const source = activeReg.find(r => r.id === row.packingLine)!;
-          const previous = {...source};
-          source.gp1Packing = {...source.gp1Packing,done:true};
-          stampUpdateMetadata(source,previous,{actor});
-          continue;
-        }
-        const linkedMeta = plateMatchedIds.has(String(row.id)) ? lineMetaByReceiptId.get(String(row.id)) : undefined;
-        Object.assign(row, {
-          ...(linkedMeta
-            ? {
-                noDoc: documentNumber(header),
-                sjNumber: linkedMeta.sjNumber,
-                ...(linkedMeta.poNumber ? { poNumber: linkedMeta.poNumber } : {}),
-                arrivalId: linkedMeta.arrivalId,
-                ...(linkedMeta.inboundLineId ? { inboundLineId: linkedMeta.inboundLineId } : {}),
-              }
-            : {}),
-          inboundQty: row.qty,
-          sjApprovalDocument: documentNumber(header),
-          sjApprovalDate: header.tgl,
-          ancanthoDone: true,
-          ancanthoBy: actor,
-          ancanthoAt: formatWibDateTime(),
-          supplier: header.supplier,
-          vehicle_plate_number: header.vehicle_plate_number,
-          noPlat: header.vehicle_plate_number,
-          driver_name: header.driver_name,
-          driver: header.driver_name,
-          po_delivery_number: row.po_delivery_number || linkedMeta?.poNumber || header.po_delivery_number,
-        });
-        stampUpdateMetadata(row, before, { actor });
-      }
-      recordAuditEvent(data, {
-        module: 'SURAT_JALAN',
-        action: 'SUBMIT_DONE',
-        entityId: doc,
-        entityLabel: doc,
-        actor,
-        summary: 'Submit Selesai dokumen ' + label(doc),
-        after: { ids: targets.map((row) => row.id) },
-      });
-    }
-    writeWarehouseData(warehouse, data);
-    renderApp();
-    showToast(approvals.length + ' dokumen Surat Jalan ditandai Selesai', 'ok');
-  }
-
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-done]').forEach((button) => {
-    button.onclick = () => {
-      if (button.dataset.done) submitDone([button.dataset.done], button.dataset.doneArrival || '');
-    };
-  });
-
-  // =========================================================================
   // ADMIN & SUPER ADMIN: ATOMIC SELESAIKAN PENERIMAAN (NORMAL + CONFIRMED VARIANCE)
   // =========================================================================
   function buildSuperAdminHeaders(withJson = false): Record<string, string> {
@@ -2624,10 +2261,9 @@ export function renderDocumentComparison(root, d, _legacy) {
         '</tbody></table></div>';
 
       dialog.innerHTML =
-        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px">' +
-        '<div><h2 style="margin:0;font-size:17px">Selesaikan Penerimaan — ' + esc(inspection.sjNumber) + '</h2>' +
-        '<div class="muted" style="font-size:12.5px;margin-top:2px">' + esc(inspection.receivingId) + ' · Plat <strong class="mono">' + esc(inspection.vehiclePlate || '—') + '</strong> · ' + esc(inspection.supplier || '—') + ' · PO: <strong class="mono">' + esc(inspection.poNumbers.join(', ') || '—') + '</strong></div></div>' +
-        '<button type="button" class="btn btn-sm" data-cmp-close>Batal</button>' +
+        '<div style="margin-bottom:10px">' +
+        '<h2 style="margin:0;font-size:17px">Selesaikan Penerimaan — ' + esc(inspection.sjNumber) + '</h2>' +
+        '<div class="muted" style="font-size:12.5px;margin-top:2px">' + esc(inspection.receivingId) + ' · Plat <strong class="mono">' + esc(inspection.vehiclePlate || '—') + '</strong> · ' + esc(inspection.supplier || '—') + ' · PO: <strong class="mono">' + esc(inspection.poNumbers.join(', ') || '—') + '</strong></div>' +
         '</div>' +
         '<div class="sj-fc-qty-grid">' +
         '<div class="sj-fc-qty-box"><label>SKU Dokumen</label><strong>' + fmtNum(inspection.totalSku) + '</strong><span class="muted" style="font-size:11px">Sesuai ' + fmtNum(inspection.matchedSku) + ' · Kurang ' + fmtNum(inspection.shortSku) + ' · Lebih ' + fmtNum(inspection.overSku) + ' · Belum ' + fmtNum(inspection.unreceivedSku) + '</span></div>' +
@@ -2910,10 +2546,9 @@ export function renderDocumentComparison(root, d, _legacy) {
         : '';
 
     dialog.innerHTML =
-      '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px">' +
-      '<div><h2 style="margin:0;font-size:17px">Selesaikan Administratif</h2>' +
-      '<div class="muted" style="font-size:12.5px;margin-top:2px">Penutupan Administratif Khusus Super Admin untuk Dokumen Lama / Tertahan</div></div>' +
-      '<button type="button" class="btn btn-sm" data-fc-close>Batal</button>' +
+      '<div style="margin-bottom:10px">' +
+      '<h2 style="margin:0;font-size:17px">Selesaikan Administratif</h2>' +
+      '<div class="muted" style="font-size:12.5px;margin-top:2px">Penutupan Administratif Khusus Super Admin untuk Dokumen Lama / Tertahan</div>' +
       '</div>' +
       '<div class="inline-alert warn" style="margin:0 0 10px"><strong>Penting — Tidak Mengubah Stok:</strong> ' + esc(inspection.stockImpactNotice) + '</div>' +
       '<div class="' + condBannerCls + '">' +
@@ -3067,8 +2702,6 @@ export function renderDocumentComparison(root, d, _legacy) {
   bindSearchInput('#va-arr-search', (v) => { activeSearch = v; });
   bindSearchInput('#va-done-search', (v) => { doneSearch = v; });
 
-  const arrStatusEl = (root as HTMLElement).querySelector<HTMLSelectElement>('#va-arr-status');
-  if (arrStatusEl) arrStatusEl.onchange = () => { activeStatusFilter = arrStatusEl.value; renderApp(); };
   const arrFromEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-arr-from');
   if (arrFromEl) arrFromEl.onchange = () => { activeDateFrom = arrFromEl.value; renderApp(); };
   const arrToEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-arr-to');
@@ -3080,60 +2713,23 @@ export function renderDocumentComparison(root, d, _legacy) {
   if (doneToEl) doneToEl.onchange = () => { doneDateTo = doneToEl.value; renderApp(); };
 
   (root as HTMLElement).querySelectorAll<HTMLElement>('[data-va-toggle]').forEach((head) => {
-    head.onclick = (ev) => {
-      const targetEl = ev.target as HTMLElement | null;
-      if (targetEl?.closest('button') && !targetEl.closest('[data-va-toggle-btn]')) return;
+    const toggleCard = () => {
       const key = head.dataset.vaToggle || '';
       if (!key) return;
       if (expandedArrivalKeys.has(key)) expandedArrivalKeys.delete(key);
       else expandedArrivalKeys.add(key);
       renderApp();
     };
-  });
-
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-va-done-arrival]').forEach((btn) => {
-    btn.onclick = () => {
-      const key = btn.dataset.vaDoneArrival || '';
-      const arr = arrivals.find((a) => a.arrivalKey === key);
-      if (!arr || !arr.readySjDocKeys.length) return;
-      if (arr.readySjDocKeys.length === 1) {
-        void openCompleteReceivingDialog(arr.readySjDocKeys[0], arr.arrivalKey, btn);
-        return;
+    head.onclick = (ev) => {
+      const targetEl = ev.target as HTMLElement | null;
+      if (targetEl?.closest('button, a, input, select, summary, details')) return;
+      toggleCard();
+    };
+    head.onkeydown = (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        toggleCard();
       }
-      void confirmActionModal({
-        title: 'Selesaikan Penerimaan (' + fmtNum(arr.readySjDocKeys.length) + ' SJ)',
-        message:
-          '<p style="margin:0">Selesaikan <strong>' + fmtNum(arr.readySjDocKeys.length) + '</strong> Surat Jalan cocok pada kedatangan <strong>' + esc(arr.receivingId) + '</strong> (mobil <strong class="mono">' + esc(arr.vehiclePlate) + '</strong>) secara atomik di server?</p>',
-        isHtml: true,
-        impact: 'Dokumen & transaksi tertaut akan dikunci sebagai Selesai. Saldo stok tidak berubah.',
-        confirmLabel: 'Konfirmasi Selesai',
-        onConfirm: async () => {
-          const actorName = String(window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin');
-          let okCount = 0;
-          let failMsg = '';
-          for (const dk of arr.readySjDocKeys) {
-            const resp = await fetch('/api/surat-jalan/complete', {
-              method: 'POST',
-              credentials: 'include',
-              headers: buildSuperAdminHeaders(true),
-              body: JSON.stringify({
-                warehouseId: warehouse,
-                docKey: dk,
-                arrivalId: arr.arrivalKey,
-                actorName,
-                idempotencyKey: 'done_arr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-              }),
-            });
-            const json = await resp.json().catch(() => ({}));
-            if (resp.ok && json?.ok) okCount++;
-            else if (!failMsg) failMsg = String(json?.error || 'Sebagian SJ gagal diselesaikan.');
-          }
-          try { await pullSharedWarehouseState(true); } catch { /* SSE fallback */ }
-          renderApp();
-          if (failMsg) showToast(okCount + ' SJ selesai. Kendala: ' + failMsg, 'warn');
-          else showToast(okCount + ' dokumen Surat Jalan selesai.', 'ok');
-        },
-      });
     };
   });
 
@@ -3357,22 +2953,18 @@ export function renderDocumentComparison(root, d, _legacy) {
   }
 
   // =========================================================================
-  // TAB 3 (RIWAYAT) HANDLERS — CLEAN ADMIN EXPERIENCE (NO LEGACY BULK CONTROLS)
+  // TAB 3 (RIWAYAT) HANDLERS — CLEAN READ-ONLY LEDGER + EXCEL EXPORT
   // =========================================================================
   const find = root.querySelector('#sj-find') as HTMLInputElement;
-  const supFilter = root.querySelector('#sj-supplier-filter') as HTMLSelectElement | null;
-  const kind = root.querySelector('#sj-date-kind') as HTMLSelectElement;
   const from = root.querySelector('#sj-date-from') as HTMLInputElement;
   const to = root.querySelector('#sj-date-to') as HTMLInputElement;
   const statusButtons = root.querySelectorAll('[data-sj-status]') as NodeListOf<HTMLButtonElement>;
-  const daily = root.querySelector('#sj-daily') as HTMLElement;
-  const recap = root.querySelector('#sj-recap') as HTMLButtonElement;
 
   function filteredDailyRows() {
     const query = find.value.trim().toLowerCase();
     const dailyTotals = new Map<
       string,
-      { date: string; sku: string; name: string; sj: number; masuk: number; hasSj: boolean; hasMasuk: boolean }
+      { date: string; sku: string; name: string; sj: number; masuk: number }
     >();
     for (const [source, side] of [
       [register, 'sj'],
@@ -3382,23 +2974,15 @@ export function renderDocumentComparison(root, d, _legacy) {
         const date = parseDate(row.tgl);
         const sku = normSku(row.sku || row.barcode);
         if (!date || !sku) continue;
-        if (query && ![documentNumber(row), sku, String(row.nama || '')].some((v) => v.toLowerCase().includes(query))) continue;
+        if (query && ![documentNumber(row), sku, String(row.nama || ''), String(row.supplier || '')].some((v) => v.toLowerCase().includes(query))) continue;
         const key = JSON.stringify([date, sku]);
-        const total = dailyTotals.get(key) || { date, sku, name: row.nama || sku, sj: 0, masuk: 0, hasSj: false, hasMasuk: false };
+        const total = dailyTotals.get(key) || { date, sku, name: row.nama || sku, sj: 0, masuk: 0 };
         total[side] += Number(row.qty || 0);
-        if (side === 'sj') total.hasSj = true;
-        else total.hasMasuk = true;
         dailyTotals.set(key, total);
       }
     }
     return [...dailyTotals.values()]
-      .filter(
-        (row) =>
-          (!from.value || row.date >= from.value) &&
-          (!to.value || row.date <= to.value) &&
-          (kind.value !== 'sj' || row.hasSj) &&
-          (kind.value !== 'receipt' || row.hasMasuk)
-      )
+      .filter((row) => (!from.value || row.date >= from.value) && (!to.value || row.date <= to.value))
       .sort((a, b) => b.date.localeCompare(a.date) || a.name.localeCompare(b.name));
   }
 
@@ -3418,18 +3002,12 @@ export function renderDocumentComparison(root, d, _legacy) {
       const productMatch = items.map((item) =>
         [item.cells[0].textContent, item.cells[1].textContent].some((value) => value?.toLowerCase().includes(query))
       );
-      const dates = [
-        ...(kind.value === 'receipt' ? [] : sjDates.get(doc) || []),
-        ...(kind.value === 'sj' ? [] : receiptDates.get(doc) || []),
-      ];
+      const dates = [...(sjDates.get(doc) || []), ...(receiptDates.get(doc) || [])];
       const dateMatch =
         (!from.value && !to.value) ||
         dates.some((date) => (!from.value || date >= from.value) && (!to.value || date <= to.value));
-      const wantedSup = supFilter ? supFilter.value : '';
-      const rowSups = (row.dataset.sjSuppliers || '').split('|').filter(Boolean);
-      const supMatch = !wantedSup || rowSups.includes(wantedSup);
       const queue = row.dataset.sjQueue as HistoryQueueFilter;
-      const filterMatch = dateMatch && supMatch && (!query || docMatch || productMatch.some(Boolean));
+      const filterMatch = dateMatch && (!query || docMatch || productMatch.some(Boolean));
       if (filterMatch) {
         counts[queue]++;
         counts.all++;
@@ -3451,17 +3029,6 @@ export function renderDocumentComparison(root, d, _legacy) {
       button.querySelector('span')!.textContent = '(' + fmtNum(counts[key]) + ')';
     });
 
-    if (!daily.hidden) {
-      daily.innerHTML =
-        '<table><thead><tr><th>Tanggal</th><th>SKU</th><th>Produk</th><th class="right">Qty SJ</th><th class="right">Qty Masuk</th><th class="right">Selisih</th></tr></thead><tbody>' +
-        (filteredDailyRows()
-          .map(
-            (row) =>
-              '<tr><td class="mono">' + esc(row.date.split('-').reverse().join('/')) + '</td><td class="mono">' + esc(row.sku) + '</td><td>' + esc(row.name) + '</td><td class="right num">' + fmtNum(row.sj) + '</td><td class="right num">' + fmtNum(row.masuk) + '</td><td class="right num">' + (row.masuk > row.sj ? '+' : '') + fmtNum(row.masuk - row.sj) + '</td></tr>'
-          )
-          .join('') || '<tr><td colspan="6" class="muted" style="text-align:center;padding:18px">Tidak ada produk yang cocok.</td></tr>') +
-        '</tbody></table>';
-    }
     root.querySelector('#sj-filter-count')!.textContent = visible
       ? fmtNum(visible) + ' dokumen ditemukan'
       : 'Tidak ada dokumen yang cocok dengan filter ini.';
@@ -3473,13 +3040,7 @@ export function renderDocumentComparison(root, d, _legacy) {
       filterDocuments();
     };
   });
-  recap.onclick = () => {
-    daily.hidden = !daily.hidden;
-    recap.setAttribute('aria-expanded', String(!daily.hidden));
-    filterDocuments();
-  };
-  [find, supFilter, kind, from, to].forEach((input) => input?.addEventListener('input', filterDocuments));
-  supFilter?.addEventListener('change', filterDocuments);
+  [find, from, to].forEach((input) => input?.addEventListener('input', filterDocuments));
   filterDocuments();
 
   (root as HTMLElement).querySelector<HTMLButtonElement>('#sj-export')!.onclick = () => {
@@ -3574,230 +3135,6 @@ export function renderDocumentComparison(root, d, _legacy) {
       const detail = row.nextElementSibling as HTMLTableRowElement;
       detail.hidden = !detail.hidden;
       button.setAttribute('aria-expanded', String(!detail.hidden));
-    };
-  });
-
-  function editableDocument(doc: string) {
-    if (appState.W.cur !== warehouse) return;
-    const data = curData();
-    const activeReg = filterActiveRecords(data.inboundRegister);
-    const multiDocs = multiArrivalDocKeysFrom(activeReg);
-    const match = receiptKeyFor(activeReg);
-    const baseKey = extractBaseDatedKey(doc);
-    const arrScope = extractArrivalIdFromScopedKey(doc);
-    if (
-      filterActiveRecords(data.masuk).some((r) => {
-        if (!isMasukAncanthoDone(r)) return false;
-        if (match(r) !== baseKey) return false;
-        if (arrScope) {
-          const rArr = String(r.arrivalId || r.receivingId || '').trim();
-          if (rArr && rArr !== arrScope) return false;
-        }
-        return true;
-      })
-    ) {
-      showToast('Dokumen ini sudah Selesai dan terkunci.', 'warn');
-      return;
-    }
-    const lines = activeReg.filter((r) => arrivalScopedDocKey(r, multiDocs) === doc);
-    if (lines.some((r) => r.forceCompleted === true)) {
-      showToast('Dokumen ini sudah diselesaikan secara administratif oleh Super Admin dan terkunci.', 'warn');
-      return;
-    }
-    if (lines.length) return { data, lines };
-    showToast('Surat jalan sudah berubah. Muat ulang daftar.', 'warn');
-  }
-
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-delete]').forEach((button) => {
-    button.onclick = () => {
-      const doc = button.dataset.sjDelete!;
-      void confirmActionModal({
-        title: 'Hapus Surat Jalan',
-        message: 'Hapus Surat Jalan ' + label(doc) + ' beserta semua baris SKU?',
-        impact: 'Transaksi Barang Masuk dan saldo stok gudang tetap tercatat.',
-        impactTone: 'warn',
-        confirmLabel: 'Ya, Hapus SJ',
-        danger: true,
-        onConfirm: () => {
-          const current = editableDocument(doc);
-          if (!current) return;
-          for (const row of current.lines) {
-            const before = { ...row };
-            stampSoftDeleteMetadata(row);
-            recordAuditEvent(current.data, {
-              module: 'SURAT_JALAN',
-              action: 'SOFT_DELETE',
-              entityId: row.id,
-              entityLabel: label(doc),
-              summary: 'Hapus baris Surat Jalan ' + label(doc),
-              before,
-              after: row,
-            });
-          }
-          writeWarehouseData(warehouse, current.data);
-          renderApp();
-          showToast('Surat Jalan dihapus', 'ok');
-        },
-      });
-    };
-  });
-
-  (root as HTMLElement).querySelectorAll<HTMLButtonElement>('[data-sj-edit]').forEach((button) => {
-    button.onclick = () => {
-      const doc = button.dataset.sjEdit!;
-      const current = editableDocument(doc);
-      if (!current) return;
-      const original = JSON.stringify(current.lines);
-      const first = current.lines[0];
-      const mounted = mountInlineContainer({
-        anchor: button.closest<HTMLElement>('td') || root,
-        fallbackContainer: root,
-        groupScope: root,
-        panelKey: 'sj-edit-' + doc,
-        mode: 'block',
-        toggleIfOpen: true,
-      });
-      if (!mounted) return;
-      const dialog = mounted.panel;
-      const closePanel = mounted.close;
-      const attr = (value) => 'value="' + esc(value ?? '') + '"';
-      const field = (name, lbl, type = 'text', attrs = '') =>
-        '<label class="field">' + lbl + '<input class="input" name="' + name + '" type="' + type + '" required ' + attrs + ' /></label>';
-      dialog.innerHTML =
-        '<div class="app-inline-head"><h3 class="app-inline-title">Edit Surat Jalan — ' + esc(documentNumber(first)) + '</h3><button type="button" class="btn btn-sm" data-cancel>Tutup</button></div>' +
-        '<form><div class="form-grid">' +
-        field('doc', 'No. Surat Jalan', 'text', attr(documentNumber(first)) + ' maxlength="128"') +
-        field('tgl', 'Tanggal Surat Jalan', 'date', attr(first.tgl)) +
-        field('supplier', 'Supplier', 'text', attr(first.supplier)) +
-        field('plate', 'Plat Kendaraan', 'text', attr(first.vehicle_plate_number || first.noPlat)) +
-        '<label class="field">Nama Pengemudi (opsional)<input class="input" name="driver" type="text" maxlength="128" ' + attr(first.driver_name || first.driver) + ' /></label>' +
-        '<label class="field">Keterangan (opsional)<textarea name="ket" class="input" maxlength="500">' + esc(first.ket || '') + '</textarea></label></div>' +
-        '<p class="muted" style="margin:8px 0 0;font-size:12.5px">Jika nomor dokumen diubah, cocokkan juga No. Dokumen di Barang Masuk.</p>' +
-        '<div class="table-wrap" style="margin:12px 0"><table><thead><tr><th>PO</th><th>SKU</th><th>Qty Surat Jalan</th><th>Aksi</th></tr></thead><tbody>' +
-        current.lines
-          .map(
-            (row) =>
-              '<tr><td class="mono">' + esc(row.poNumber || row.po_delivery_number || '—') + '</td><td>' + esc(row.sku) + ' · ' + esc(row.nama) + '</td><td><input class="input" type="number" min="1" step="1" required aria-label="Qty ' + esc(row.sku) + '" data-sj-qty ' + attr(row.qty) + '></td><td><button type="button" class="btn btn-sm btn-danger" data-remove-sku aria-pressed="false">Hapus SKU</button></td></tr>'
-          )
-          .join('') +
-        '</tbody></table></div><div class="app-inline-actions"><button type="button" class="btn" data-cancel>Batal</button><button class="btn btn-primary" type="submit">Simpan Perubahan</button></div></form>';
-      dialog.querySelectorAll<HTMLButtonElement>('[data-cancel]').forEach((b) => { b.onclick = () => closePanel(); });
-      const editor = dialog.querySelector('form')!;
-      const removeButtons = Array.from(dialog.querySelectorAll<HTMLButtonElement>('[data-remove-sku]'));
-      const removed = new Set<number>();
-      removeButtons.forEach((rmBtn, index) => {
-        rmBtn.onclick = () => {
-          if (!removed.delete(index)) {
-            if (removed.size === removeButtons.length - 1) {
-              showToast('Sisakan minimal satu SKU atau hapus dokumen.', 'warn');
-              return;
-            }
-            removed.add(index);
-          }
-          const marked = removed.has(index);
-          rmBtn.textContent = marked ? 'Urungkan' : 'Hapus SKU';
-          rmBtn.setAttribute('aria-pressed', String(marked));
-          rmBtn.closest('tr')!.querySelector<HTMLInputElement>('[data-sj-qty]')!.disabled = marked;
-        };
-      });
-      editor.onsubmit = (event) => {
-        event.preventDefault();
-        const latest = editableDocument(doc);
-        if (!latest || JSON.stringify(latest.lines) !== original) {
-          showToast('Data berubah. Buka ulang editor.', 'warn');
-          return;
-        }
-        const values = new FormData(editor);
-        const nextDoc = documentNumber({ noDoc: values.get('doc') });
-        const header = validateSuratJalanHeader({
-          tgl: values.get('tgl'),
-          supplier: values.get('supplier'),
-          noDoc: nextDoc,
-          po_delivery_number: nextDoc,
-          vehicle_plate_number: values.get('plate'),
-          driver_name: values.get('driver'),
-        });
-        if (header.ok === false) {
-          showToast(header.error, 'warn');
-          return;
-        }
-        const target = datedKey(header.data);
-        const currentBaseDoc = extractBaseDatedKey(doc);
-        const currentArrivalKey = getArrivalGroupKey(latest.lines[0]);
-        const editingIds = new Set(latest.lines.map((r) => r.id));
-        const sameArrivalOthers = filterActiveRecords(latest.data.inboundRegister).filter(
-          (r) => !editingIds.has(r.id) && getArrivalGroupKey(r) === currentArrivalKey
-        );
-        const resolve = receiptKeyFor([...filterActiveRecords(latest.data.inboundRegister).filter((r) => !editingIds.has(r.id)), header.data]);
-        if (
-          target !== currentBaseDoc &&
-          (sameArrivalOthers.some((r) => datedKey(r) === target) ||
-            filterActiveRecords(latest.data.masuk).some((r) => {
-              if (!isMasukAncanthoDone(r) || resolve(r) !== target) return false;
-              const rArr = String(r.arrivalId || r.receivingId || '').trim();
-              return !rArr || rArr === currentArrivalKey;
-            }))
-        ) {
-          showToast('Nomor dokumen pada kedatangan ini sudah dipakai atau sudah Selesai.', 'warn');
-          return;
-        }
-        const quantities = Array.from(dialog.querySelectorAll<HTMLInputElement>('[data-sj-qty]'), (input) => Number(input.value));
-        if (quantities.some((qty, index) => !removed.has(index) && (!Number.isSafeInteger(qty) || qty <= 0))) {
-          showToast('Qty harus bilangan bulat positif.', 'warn');
-          return;
-        }
-        latest.lines.forEach((row, index) => {
-          const before = { ...row };
-          if (removed.has(index)) {
-            stampSoftDeleteMetadata(row);
-            recordAuditEvent(latest.data, {
-              module: 'SURAT_JALAN',
-              action: 'SOFT_DELETE',
-              entityId: row.id,
-              entityLabel: label(doc),
-              summary: 'Hapus SKU ' + row.sku + ' dari Surat Jalan ' + label(doc),
-              before,
-              after: row,
-            });
-            return;
-          }
-          const preservedPo = row.poNumber || (row.po_delivery_number !== row.noDoc ? row.po_delivery_number : '') || nextDoc;
-          Object.assign(
-            row,
-            buildSuratJalanRecord(
-              {
-                ...header.data,
-                arrivalId: row.arrivalId,
-                receivingId: row.receivingId,
-                arrivalTime: row.arrivalTime,
-                poTargetQty: row.poTargetQty,
-                sjNumber: nextDoc,
-                poNumber: preservedPo,
-                noDoc: nextDoc,
-                po_delivery_number: preservedPo,
-                qty: quantities[index],
-              },
-              row,
-              row
-            ),
-            { ket: String(values.get('ket') || '').trim().slice(0, 500) }
-          );
-          recordAuditEvent(latest.data, {
-            module: 'SURAT_JALAN',
-            action: 'UPDATE',
-            entityId: row.id,
-            entityLabel: nextDoc,
-            summary: 'Koreksi Surat Jalan ' + label(doc),
-            before,
-            after: row,
-          });
-        });
-        writeWarehouseData(warehouse, latest.data);
-        closePanel();
-        renderApp();
-        showToast('Surat Jalan diperbarui', 'ok');
-      };
-      setTimeout(() => dialog.querySelector<HTMLInputElement>('input[name="doc"]')?.focus(), 20);
     };
   });
 }
@@ -3896,7 +3233,6 @@ function renderSimplifiedCreateFormHtml(
       '<label class="field">Tanggal *<input class="input" id="va-b-tgl" type="date" value="' + esc(state.tgl || todayISO()) + '" required />' + errHtml('tgl') + '</label>' +
       '<label class="field">Plat Mobil *<input class="input mono" id="va-b-plate" list="sj-plates" autocapitalize="characters" maxlength="64" placeholder="Mis. B 1234 ABC" value="' + esc(state.vehiclePlate) + '" required />' + errHtml('plate') + '</label>' +
       '<label class="field">Supplier *<input class="input" id="va-b-supplier" list="sj-suppliers" maxlength="128" placeholder="Pilih atau ketik supplier" value="' + esc(state.supplier) + '" required />' + errHtml('supplier') + '</label>' +
-      '<label class="field">Nama Admin *<input class="input" id="va-b-admin" maxlength="120" value="' + esc(state.adminName) + '" required />' + errHtml('admin') + '</label>' +
       '<label class="field">Pengemudi (opsional)<input class="input" id="va-b-driver" maxlength="128" placeholder="Opsional" value="' + esc(state.driverName) + '" /></label>' +
       '<label class="field">Catatan (opsional)<input class="input" id="va-b-ket" maxlength="500" placeholder="Opsional" value="' + esc(state.ket || '') + '" /></label>' +
       '</div>';
@@ -3912,9 +3248,11 @@ function renderSimplifiedCreateFormHtml(
         '<input class="input mono" data-b-sj-no="' + si + '" maxlength="128" placeholder="Mis. SJ-2026-001" value="' + esc(sj.sjNumber) + '" required />' +
         errHtml('sj:' + si) +
         '</label>' +
-        '<label class="field" style="flex:1;min-width:170px;margin:0">Supplier Khusus SJ (opsional)' +
-        '<input class="input" list="sj-suppliers" data-b-sj-sup="' + si + '" maxlength="128" placeholder="Ikuti: ' + esc(state.supplier || 'Supplier di atas') + '" value="' + esc(sj.supplier || '') + '" />' +
-        '</label>' +
+        (state.sjs.length > 1
+          ? '<label class="field" style="flex:1;min-width:170px;margin:0">Supplier Khusus SJ (opsional)' +
+            '<input class="input" list="sj-suppliers" data-b-sj-sup="' + si + '" maxlength="128" placeholder="Ikuti: ' + esc(state.supplier || 'Supplier di atas') + '" value="' + esc(sj.supplier || '') + '" />' +
+            '</label>'
+          : '') +
         '</div>' +
         (state.sjs.length > 1
           ? '<button type="button" class="btn btn-sm btn-danger" data-b-del-sj="' + si + '">Hapus SJ</button>'
@@ -3939,17 +3277,16 @@ function renderSimplifiedCreateFormHtml(
     }
     html += '</div>';
 
-    // Sticky footer Step 1: 1 secondary ("Batal") + 1 primary ("Lanjut ke Daftar Barang")
+    // Sticky footer Step 1: 1 primary CTA only (top Tutup exits cleanly)
     html +=
-      '<div class="sj-sticky-bar">' +
-      '<button type="button" class="btn" id="va-w-cancel">Batal</button>' +
+      '<div class="sj-sticky-bar" style="justify-content:flex-end">' +
       '<button type="button" class="btn btn-primary" id="va-w-next-2">Lanjut ke Daftar Barang →</button>' +
       '</div>';
 
     // Excel import neatly collapsed at bottom of Step 1
     html +=
       '<details style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)"><summary class="btn btn-sm">Impor Surat Jalan dari Excel / CSV</summary>' +
-      '<p class="muted" style="margin:8px 0;font-size:12.5px">Satu baris per No. Dokumen, tanggal SJ, dan SKU. Isi Nama Admin di kolom terakhir.</p>' +
+      '<p class="muted" style="margin:8px 0;font-size:12.5px">Satu baris per No. Dokumen, tanggal SJ, dan SKU.</p>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
       '<button type="button" class="btn btn-sm" id="sj-bulk-template">Download Template Excel</button>' +
       '<input type="file" accept=".xlsx,.csv" id="sj-bulk-file" aria-label="File Impor Surat Jalan" />' +
@@ -3990,10 +3327,9 @@ function renderSimplifiedCreateFormHtml(
           (sj.pos.length > 1 ? '<button type="button" class="btn btn-sm btn-danger" data-b-del-po="' + si + ':' + pi + '">Hapus PO</button>' : '') +
           '</div></div>' +
           '<div class="table-wrap"><table><thead><tr>' +
-          '<th style="min-width:190px">Cari Produk (Nama / SKU / Barcode) *</th>' +
-          '<th style="min-width:190px">Produk Terpilih</th>' +
-          '<th style="min-width:185px">Qty Dokumen *</th>' +
-          '<th style="min-width:150px">Catatan (opsional)</th>' +
+          '<th style="min-width:210px">Cari Produk (Nama / SKU / Barcode) *</th>' +
+          '<th style="min-width:200px">Produk Terpilih</th>' +
+          '<th style="width:140px">Qty Dokumen *</th>' +
           '<th style="width:52px" class="right"></th>' +
           '</tr></thead><tbody>';
 
@@ -4014,14 +3350,13 @@ function renderSimplifiedCreateFormHtml(
             errHtml('sku:' + itemKey) + '</td>' +
             '<td data-b-item-name="' + itemKey + '">' + nameCell + '</td>' +
             '<td>' +
-            renderQtyStepperControl({
+            renderQtyInputControl({
               dataAttr: 'data-b-item-qty="' + itemKey + '"',
               value: qn > 0 ? qn : '',
               ariaLabel: 'Qty Dokumen baris ' + (ii + 1),
               placeholder: '0',
             }) +
             errHtml('qty:' + itemKey) + '</td>' +
-            '<td><input class="input" type="text" maxlength="500" aria-label="Catatan barang" placeholder="Opsional" data-b-note="' + itemKey + '" value="' + esc(it.productNote || '') + '" /></td>' +
             '<td class="right">' +
             (po.items.length > 1
               ? '<button type="button" class="sj-icon-btn is-danger" data-b-del-item="' + itemKey + '" title="Hapus baris" aria-label="Hapus baris">' + trashIconSvg() + '</button>'
@@ -4157,13 +3492,11 @@ function bindCreateFormHandlers(
     const tglEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-tgl');
     const drvEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-driver');
     const supEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-supplier');
-    const admEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-admin');
     const ketEl = (root as HTMLElement).querySelector<HTMLInputElement>('#va-b-ket');
     if (plateEl) builderState.vehiclePlate = normalizeVehiclePlate(plateEl.value);
     if (tglEl) builderState.tgl = tglEl.value;
     if (drvEl) builderState.driverName = drvEl.value.trim();
     if (supEl) builderState.supplier = supEl.value.trim();
-    if (admEl) builderState.adminName = admEl.value.trim();
     if (ketEl) builderState.ket = ketEl.value.trim();
 
     builderState.sjs.forEach((sj, si) => {
@@ -4176,8 +3509,6 @@ function bindCreateFormHandlers(
         if (poNoEl) po.poNumber = poNoEl.value.trim();
         po.items.forEach((it, ii) => {
           const skuEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-item-sku="' + si + ':' + pi + ':' + ii + '"]');
-          const noteEl = (root as HTMLElement).querySelector<HTMLInputElement | HTMLTextAreaElement>('[data-b-note="' + si + ':' + pi + ':' + ii + '"]');
-          if (noteEl) it.productNote = noteEl.value.trim();
           const qtyEl = (root as HTMLElement).querySelector<HTMLInputElement>('[data-b-item-qty="' + si + ':' + pi + ':' + ii + '"]');
           if (skuEl) {
             const raw = skuEl.value.trim();
@@ -4201,7 +3532,12 @@ function bindCreateFormHandlers(
     if (!builderState.tgl) errs['tgl'] = 'Tanggal wajib diisi.';
     if (!normalizeVehiclePlate(builderState.vehiclePlate)) errs['plate'] = 'Plat mobil wajib diisi.';
     if (!normalizeSupplierName(builderState.supplier)) errs['supplier'] = 'Supplier wajib diisi.';
-    if (!builderState.adminName.trim()) errs['admin'] = 'Nama Admin wajib diisi.';
+    if (!builderState.adminName.trim()) {
+      const signedInUser = window.__sgpCloud?.getUser?.();
+      builderState.adminName =
+        String((signedInUser && signedInUser.displayName) || appState.masukAdminName || appState.W.user || '').trim() ||
+        'Admin Gudang';
+    }
     const seenSj = new Set<string>();
     builderState.sjs.forEach((sj, si) => {
       const ref = normalizeDocRef(sj.sjNumber);
@@ -4314,13 +3650,6 @@ function bindCreateFormHandlers(
   (root as HTMLElement).querySelector<HTMLButtonElement>('#va-w-prev-2')?.addEventListener('click', () => {
     wizardErrors = {};
     createWizardStep = 2;
-    renderApp();
-  });
-  (root as HTMLElement).querySelector<HTMLButtonElement>('#va-w-cancel')?.addEventListener('click', () => {
-    builderState = createEmptyBuilderState();
-    createWizardStep = 1;
-    wizardErrors = {};
-    showCreateForm = false;
     renderApp();
   });
 
@@ -4558,7 +3887,9 @@ function bindCreateFormHandlers(
     }
     const seen = new Set<string>();
     const docHeaders = new Map<string, string>();
-    const fallbackAdmin = ((root as HTMLElement).querySelector<HTMLInputElement>('#va-b-admin')?.value || appState.W.user || '').trim();
+    const fallbackAdmin = String(
+      window.__sgpCloud?.getUser?.()?.displayName || appState.masukAdminName || appState.W.user || 'Admin Gudang'
+    ).trim();
     return uploaded.slice(1).flatMap((cells, index) => {
       if (!cells.some((cell) => String(cell ?? '').trim())) return [];
       const [number, date, supplier, plate, driver, skuRaw, quantity] = cells;
@@ -4745,7 +4076,7 @@ function openReceiptPicker(warehouse: string, lineId: string, triggerBtn?: HTMLE
     '<div class="app-inline-head">' +
     '<div><h4 class="app-inline-title">Hubungkan Barang Masuk ke Baris SJ</h4>' +
     '<p class="app-inline-sub">Pilih transaksi Barang Masuk existing yang cocok. Saldo stok tidak ditambahkan lagi.</p></div>' +
-    '<button type="button" class="btn btn-sm" data-pk-cancel>Tutup</button></div>' +
+    '</div>' +
     '<div class="app-inline-meta">' +
     '<span><span class="muted">SJ / PO:</span> <strong class="mono">' + esc(target.sjNumber + ' · ' + target.poNumber) + '</strong></span>' +
     '<span><span class="muted">SKU:</span> <strong class="mono">' + esc(line.sku) + '</strong></span>' +
@@ -4928,8 +4259,8 @@ function openTargetLinePickerForReceipt(warehouse: string, receiptId: string, tr
   dlg.innerHTML =
     '<div class="app-inline-head">' +
     '<div><h4 class="app-inline-title">Hubungkan Barang Masuk ke Surat Jalan</h4>' +
-    '<p class="app-inline-sub">Pilih baris Surat Jalan tujuan dan tambahkan catatan investigasi jika diperlukan.</p></div>' +
-    '<button type="button" class="btn btn-sm" data-cancel>Tutup</button></div>' +
+    '<p class="app-inline-sub">Pilih baris Surat Jalan tujuan dan tambahkan catatan jika diperlukan.</p></div>' +
+    '</div>' +
     '<div class="app-inline-meta">' +
     '<span><span class="muted">SKU:</span> <strong class="mono">' + esc(receipt.sku || '-') + '</strong></span>' +
     '<span><span class="muted">Nama Produk:</span> <strong>' + esc(receipt.nama || '-') + '</strong></span>' +
@@ -5124,7 +4455,6 @@ function renderAutoFillArrivalPanelHtml(state: AutoFillFormState, warehouseName:
     '<label class="field">Supplier ' + (state.preview.supplierAutoFilled ? '<span class="sj-st-badge sj-st-ok" style="font-size:10px;padding:1px 6px;margin-left:4px">Otomatis</span>' : '*') + '<input class="input" id="va-af-supplier" list="sj-suppliers" maxlength="128" placeholder="Pilih atau ketik supplier" value="' + esc(state.supplier) + '" /><div class="sj-field-error" id="va-af-sup-err"></div></label>' +
     '<label class="field">Nomor Surat Jalan *<input class="input mono" id="va-af-sj" maxlength="128" placeholder="Masukkan No. Surat Jalan fisik…" value="' + esc(state.sjNumber) + '" required /><div class="sj-field-error" id="va-af-sj-err"></div></label>' +
     '<label class="field">Nomor PO *<input class="input mono" id="va-af-po" list="sj-pos" maxlength="128" placeholder="Masukkan No. PO (boleh kosong untuk Draft)" value="' + esc(state.poNumber) + '" /><div class="sj-field-error" id="va-af-po-err"></div></label>' +
-    '<label class="field">Nama Admin *<input class="input" id="va-af-admin" maxlength="120" value="' + esc(state.adminName) + '" required /></label>' +
     '<label class="field">Pengemudi (opsional)<input class="input" id="va-af-driver" maxlength="128" placeholder="Opsional" value="' + esc(state.driverName) + '" /></label>' +
     '<label class="field">Catatan (opsional)<input class="input" id="va-af-ket" maxlength="500" placeholder="Opsional" value="' + esc(state.ket) + '" /></label>' +
     '</div></div>';
@@ -5137,9 +4467,8 @@ function renderAutoFillArrivalPanelHtml(state: AutoFillFormState, warehouseName:
     '<th>Barang &amp; SKU</th>' +
     '<th>Lokasi</th>' +
     '<th class="right">Qty Fisik</th>' +
-    '<th style="min-width:185px">Qty Dokumen SJ</th>' +
+    '<th style="width:140px">Qty Dokumen SJ</th>' +
     '<th>Status</th>' +
-    '<th style="min-width:140px">Catatan (opsional)</th>' +
     '</tr></thead><tbody>';
 
   state.lines.forEach((ln, idx) => {
@@ -5160,7 +4489,7 @@ function renderAutoFillArrivalPanelHtml(state: AutoFillFormState, warehouseName:
       '<td>' + esc(ln.locations.join(', ') || '—') + '<div class="muted" style="font-size:11px">' + fmtNum(ln.receiptCount) + ' catatan masuk</div></td>' +
       '<td class="right num"><strong>' + fmtNum(ln.actualQty) + '</strong> <span class="muted" style="font-size:11px">PCS</span></td>' +
       '<td>' +
-      renderQtyStepperControl({
+      renderQtyInputControl({
         dataAttr: 'data-af-doc-qty="' + idx + '"',
         value: dq > 0 ? dq : '',
         ariaLabel: 'Qty Dokumen SJ untuk ' + ln.sku,
@@ -5168,7 +4497,6 @@ function renderAutoFillArrivalPanelHtml(state: AutoFillFormState, warehouseName:
       }) +
       '</td>' +
       '<td data-af-diff="' + idx + '">' + diffHtml + '</td>' +
-      '<td><input type="text" class="input" maxlength="500" data-af-note="' + idx + '" placeholder="Opsional" value="' + esc(ln.productNote || '') + '" aria-label="Catatan ' + esc(ln.sku) + '" /></td>' +
       '</tr>';
   });
 
@@ -5197,7 +4525,6 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
   const tglEl = panel.querySelector<HTMLInputElement>('#va-af-tgl');
   const plateEl = panel.querySelector<HTMLInputElement>('#va-af-plate');
   const supEl = panel.querySelector<HTMLInputElement>('#va-af-supplier');
-  const admEl = panel.querySelector<HTMLInputElement>('#va-af-admin');
   const drvEl = panel.querySelector<HTMLInputElement>('#va-af-driver');
   const ketEl = panel.querySelector<HTMLInputElement>('#va-af-ket');
   const sjEl = panel.querySelector<HTMLInputElement>('#va-af-sj');
@@ -5226,7 +4553,6 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
     if (tglEl) autoFillState.tgl = tglEl.value.trim();
     if (plateEl) autoFillState.vehiclePlate = normalizeVehiclePlate(plateEl.value);
     if (supEl) autoFillState.supplier = normalizeSupplierName(supEl.value);
-    if (admEl) autoFillState.adminName = admEl.value.trim();
     if (drvEl) autoFillState.driverName = drvEl.value.trim();
     if (ketEl) autoFillState.ket = ketEl.value.trim();
     if (sjEl) autoFillState.sjNumber = normalizeDocRef(sjEl.value);
@@ -5237,12 +4563,6 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
         const raw = inp.value.trim();
         const num = raw === '' ? 0 : Math.floor(Number(raw));
         autoFillState.lines[idx].docQty = Number.isFinite(num) && num > 0 ? num : 0;
-      }
-    });
-    panel!.querySelectorAll<HTMLInputElement>('[data-af-note]').forEach((inp) => {
-      const idx = Number(inp.dataset.afNote);
-      if (autoFillState && autoFillState.lines[idx]) {
-        autoFillState.lines[idx].productNote = inp.value.trim();
       }
     });
   }
@@ -5288,10 +4608,10 @@ function bindAutoFillArrivalHandlers(root: HTMLElement, warehouse: string): void
     }
   }
 
-  [tglEl, plateEl, supEl, admEl, drvEl, ketEl, sjEl, poEl].forEach((el) => {
+  [tglEl, plateEl, supEl, drvEl, ketEl, sjEl, poEl].forEach((el) => {
     el?.addEventListener('input', updateLiveFeedback);
   });
-  panel.querySelectorAll<HTMLInputElement>('[data-af-doc-qty], [data-af-note]').forEach((inp) => {
+  panel.querySelectorAll<HTMLInputElement>('[data-af-doc-qty]').forEach((inp) => {
     inp.addEventListener('input', updateLiveFeedback);
   });
 
